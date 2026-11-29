@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro - Independent Cloud Leak Scanner (GitHub Actions)
+// Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
 // متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.7.0-beta
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
@@ -118,7 +118,7 @@ async function kvPutJson(key, valueObj, ttlSeconds = KV_LOCK_TTL_SECONDS) {
   }
 }
 
-async function sendTelegramAlert(alertKey, title, mediaType, badgeLabel, year = "", posterPath = "") {
+async function sendTelegramAlert(alertKey, title, mediaType, badgeLabel, year = "", posterPath = "", headerText = "🚨 <b>اكتشاف نسخة مبكرة جديدة!</b>") {
   if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return false;
 
   const dedupeKey = `${LOCK_NAMESPACE}:tg_sent:${alertKey}:${badgeLabel}`;
@@ -131,7 +131,7 @@ async function sendTelegramAlert(alertKey, title, mediaType, badgeLabel, year = 
   const yearText = year ? ` (${escapeTelegramHtml(year)})` : "";
 
   const message = [
-    `🚨 <b>اكتشاف نسخة مبكرة جديدة!</b>`,
+    headerText,
     ``,
     `${typeEmoji}: <b>${safeTitle}</b>${yearText}`,
     `🏷️ الشارة: <b>${safeBadge}</b>`,
@@ -448,7 +448,7 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
   }
 }
 
-async function scanMovie(movieId, todayStr) {
+async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
   const lockKey = `${LOCK_NAMESPACE}:movie:${movieId}`;
   const existingLock = await kvGetJson(lockKey);
   if (existingLock && existingLock.filterVer === "strict-v3") return { scanned: false, reason: "already_locked" };
@@ -461,19 +461,25 @@ async function scanMovie(movieId, todayStr) {
   const imdbId = details.external_ids?.imdb_id;
   if (!imdbId) return { scanned: false };
 
-  let hasHomeRelease = false;
+  let earliestDigitalDate = "";
   for (const country of details.release_dates?.results || []) {
     for (const rel of country.release_dates || []) {
       const d = rel.release_date ? rel.release_date.split("T")[0] : "";
       if (d && d <= todayStr && (rel.type === 4 || rel.type === 5 || rel.type === 6)) {
-        hasHomeRelease = true;
-        break;
+        if (!earliestDigitalDate || d < earliestDigitalDate) {
+          earliestDigitalDate = d;
+        }
       }
     }
-    if (hasHomeRelease) break;
   }
-  if (hasHomeRelease) return { scanned: false, reason: "home_released" };
 
+  const hasHomeRelease = Boolean(earliestDigitalDate);
+  // إذا كان الفيلم قد صدر رقمياً منذ أكثر من 14 يوماً، نتجاهله
+  if (hasHomeRelease && earliestDigitalDate < recentDigitalCutoffStr) {
+    return { scanned: false, reason: "old_home_release" };
+  }
+
+  const isNewDigital = hasHomeRelease && earliestDigitalDate >= recentDigitalCutoffStr;
   const releaseYear = details.release_date ? parseInt(details.release_date.split("-")[0], 10) : 2026;
   const isUnreleased = Boolean(details.release_date && details.release_date > todayStr);
   const candidateTitles = getAllCandidateTitles(details, true);
@@ -487,17 +493,31 @@ async function scanMovie(movieId, todayStr) {
   });
 
   if (check.found) {
+    const label = isNewDigital ? "جديد رقمي 🆕" : "نسخة مبكرة";
+    const headerText = isNewDigital
+      ? `🆕 <b>إصدار رقمي جديد متوفر الآن!</b>`
+      : `🚨 <b>اكتشاف نسخة مبكرة جديدة!</b>`;
+
     const payload = {
-      label: "نسخة مبكرة",
-      pillColor: "f43f5e",
-      textColor: "f43f5e",
-      isDynamicEarly: true,
+      label,
+      pillColor: isNewDigital ? "10b981" : "f43f5e",
+      textColor: isNewDigital ? "10b981" : "f43f5e",
+      isDynamicEarly: !isNewDigital,
+      isNewDigital,
       filterVer: "strict-v3"
     };
     await kvPutJson(lockKey, payload);
     const title = details.title || details.original_title || `Movie #${movieId}`;
-    const alerted = await sendTelegramAlert(`movie:${movieId}`, title, "movie", payload.label, String(releaseYear), details.poster_path || "");
-    console.log(`🎯 LEAK DETECTED [Movie]: ${title} (${releaseYear}) | Telegram: ${alerted}`);
+    const alerted = await sendTelegramAlert(
+      `movie:${movieId}`,
+      title,
+      "movie",
+      label,
+      String(releaseYear),
+      details.poster_path || "",
+      headerText
+    );
+    console.log(`🎯 DETECTED [Movie - ${isNewDigital ? "NEW" : "LEAK"}]: ${title} (${releaseYear}) | Telegram: ${alerted}`);
     return { scanned: true, leak: true, alerted };
   }
 
@@ -633,19 +653,28 @@ async function main() {
   const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const next90Days = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const past60Days = new Date(now.getTime() - 60 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
+  const past14Days = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const next21Days = new Date(now.getTime() + 21 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
 
-  console.log(`🚀 Starting Nuvio Cloud Leak Scan at ${now.toISOString()}...`);
+  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan at ${now.toISOString()}...`);
 
   const urls = [
+    // 1. أفلام قادمة خلال 90 يوماً (لرصد النسخ المبكرة)
     ...[1, 2, 3, 4].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&primary_release_date.gte=${tomorrow}&primary_release_date.lte=${next90Days}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=popularity.desc&page=${p}`
     })),
+    // 2. أفلام معروضة في السينما خلال آخر 60 يوماً (لرصد النسخ المبكرة)
     ...[1, 2, 3].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_release_type=2|3&release_date.gte=${past60Days}&release_date.lte=${today}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=popularity.desc&page=${p}`
     })),
+    // 3. أفلام صدرت رقمياً/منزلياً حديثاً خلال آخر 14 يوماً (لرصد الجديد الرقمي)
+    ...[1, 2, 3].map((p) => ({
+      type: "movie",
+      url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_release_type=4|5|6&release_date.gte=${past14Days}&release_date.lte=${today}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=popularity.desc&page=${p}`
+    })),
+    // 4. مسلسلات قادمة خلال 21 يوماً (لرصد الحلقات المبكرة)
     ...[1, 2, 3].map((p) => ({
       type: "series",
       url: `https://api.themoviedb.org/3/discover/tv?api_key=${TMDB_API_KEY}&air_date.gte=${today}&air_date.lte=${next21Days}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&without_genres=10763,10764,10767&sort_by=popularity.desc&page=${p}`
@@ -666,7 +695,7 @@ async function main() {
 
   console.log(`📋 Collected ${movieIds.size} unique movies & ${seriesIds.size} unique series to check.`);
 
-  const movieResults = await runPool([...movieIds], 8, (id) => scanMovie(id, today));
+  const movieResults = await runPool([...movieIds], 8, (id) => scanMovie(id, today, past14Days));
   const seriesResults = await runPool([...seriesIds], 8, (id) => scanSeries(id, today, next21Days));
 
   const all = [...movieResults, ...seriesResults].filter(Boolean);
@@ -675,7 +704,7 @@ async function main() {
   const alertsCount = all.filter((r) => r.alerted).length;
   const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
 
-  console.log(`✅ Scan finished in ${elapsedSec}s | Scanned: ${scannedCount} | New Leaks: ${leaksCount} | Telegram Alerts Sent: ${alertsCount}`);
+  console.log(`✅ Scan finished in ${elapsedSec}s | Scanned: ${scannedCount} | Detected: ${leaksCount} | Telegram Alerts Sent: ${alertsCount}`);
 }
 
 main();
