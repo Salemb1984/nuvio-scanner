@@ -1,5 +1,5 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.7.0 (الإصدار الرسمي المستقر)
+// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.7.1 (الإصدار الرسمي المستقر)
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const KV_LOCK_TTL_SECONDS = 7776000; // 90 يوماً
