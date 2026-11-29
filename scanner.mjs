@@ -1,5 +1,5 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.7.0-beta
+// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.7.0 (الإصدار الرسمي المستقر)
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const KV_LOCK_TTL_SECONDS = 7776000; // 90 يوماً
@@ -474,7 +474,6 @@ async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
   }
 
   const hasHomeRelease = Boolean(earliestDigitalDate);
-  // إذا كان الفيلم قد صدر رقمياً منذ أكثر من 14 يوماً، نتجاهله
   if (hasHomeRelease && earliestDigitalDate < recentDigitalCutoffStr) {
     return { scanned: false, reason: "old_home_release" };
   }
@@ -659,22 +658,18 @@ async function main() {
   console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan at ${now.toISOString()}...`);
 
   const urls = [
-    // 1. أفلام قادمة خلال 90 يوماً (لرصد النسخ المبكرة)
     ...[1, 2, 3, 4].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&primary_release_date.gte=${tomorrow}&primary_release_date.lte=${next90Days}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=popularity.desc&page=${p}`
     })),
-    // 2. أفلام معروضة في السينما خلال آخر 60 يوماً (لرصد النسخ المبكرة)
     ...[1, 2, 3].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_release_type=2|3&release_date.gte=${past60Days}&release_date.lte=${today}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=popularity.desc&page=${p}`
     })),
-    // 3. أفلام صدرت رقمياً/منزلياً حديثاً خلال آخر 14 يوماً (لرصد الجديد الرقمي)
     ...[1, 2, 3].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_release_type=4|5|6&release_date.gte=${past14Days}&release_date.lte=${today}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=popularity.desc&page=${p}`
     })),
-    // 4. مسلسلات قادمة خلال 21 يوماً (لرصد الحلقات المبكرة)
     ...[1, 2, 3].map((p) => ({
       type: "series",
       url: `https://api.themoviedb.org/3/discover/tv?api_key=${TMDB_API_KEY}&air_date.gte=${today}&air_date.lte=${next21Days}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&without_genres=10763,10764,10767&sort_by=popularity.desc&page=${p}`
