@@ -118,7 +118,7 @@ async function kvPutJson(key, valueObj, ttlSeconds = KV_LOCK_TTL_SECONDS) {
   }
 }
 
-async function sendTelegramAlert(alertKey, title, mediaType, badgeLabel, year = "") {
+async function sendTelegramAlert(alertKey, title, mediaType, badgeLabel, year = "", posterPath = "") {
   if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return false;
 
   const dedupeKey = `${LOCK_NAMESPACE}:tg_sent:${alertKey}:${badgeLabel}`;
@@ -137,6 +137,30 @@ async function sendTelegramAlert(alertKey, title, mediaType, badgeLabel, year = 
     `🏷️ الشارة: <b>${safeBadge}</b>`,
     `☁️ الرصد: GitHub Actions Cloud Scanner`
   ].join("\n");
+
+  if (posterPath) {
+    const posterUrl = posterPath.startsWith("http")
+      ? posterPath
+      : `https://image.tmdb.org/t/p/w500${posterPath}`;
+    try {
+      const photoRes = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: TELEGRAM_CHAT_ID,
+          photo: posterUrl,
+          caption: message,
+          parse_mode: "HTML"
+        }),
+        signal: AbortSignal.timeout(8000)
+      });
+      const photoData = await photoRes.json().catch(() => ({}));
+      if (photoRes.ok && photoData.ok) {
+        await kvPutJson(dedupeKey, { sentAt: new Date().toISOString() }, KV_LOCK_TTL_SECONDS);
+        return true;
+      }
+    } catch {}
+  }
 
   try {
     const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
@@ -472,7 +496,7 @@ async function scanMovie(movieId, todayStr) {
     };
     await kvPutJson(lockKey, payload);
     const title = details.title || details.original_title || `Movie #${movieId}`;
-    const alerted = await sendTelegramAlert(`movie:${movieId}`, title, "movie", payload.label, String(releaseYear));
+    const alerted = await sendTelegramAlert(`movie:${movieId}`, title, "movie", payload.label, String(releaseYear), details.poster_path || "");
     console.log(`🎯 LEAK DETECTED [Movie]: ${title} (${releaseYear}) | Telegram: ${alerted}`);
     return { scanned: true, leak: true, alerted };
   }
@@ -584,7 +608,7 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
     await kvPutJson(seasonLockKey, payload);
   }
 
-  const alerted = await sendTelegramAlert(`series:${tvId}`, title, "series", label, year);
+  const alerted = await sendTelegramAlert(`series:${tvId}`, title, "series", label, year, details.poster_path || "");
   console.log(`🎯 LEAK DETECTED [Series]: ${title} -> ${label} | Locked: ${shouldLock} | Telegram: ${alerted}`);
   return { scanned: true, leak: true, alerted };
 }
