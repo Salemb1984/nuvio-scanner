@@ -1,5 +1,5 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker (مصادر: Meteor + Torrentio + AnimeSub | بدون تيليجرام)
+// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.7.0 (الإصدار الرسمي المستقر)
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const KV_LOCK_TTL_SECONDS = 7776000; // 90 يوماً
@@ -10,7 +10,6 @@ const {
   TMDB_API_KEY,
   TORBOX_API_KEY,
   ANIMESUB_KEY,
-  STRICT_SIZE_MODE,
   CF_ACCOUNT_ID,
   CF_KV_NAMESPACE_ID,
   CF_API_TOKEN
@@ -20,8 +19,6 @@ if (!TMDB_API_KEY || !CF_ACCOUNT_ID || !CF_KV_NAMESPACE_ID || !CF_API_TOKEN) {
   console.error("❌ Missing required secrets (TMDB_API_KEY or Cloudflare KV credentials).");
   process.exit(1);
 }
-
-const REQUIRE_KNOWN_SIZE = String(STRICT_SIZE_MODE || "").toLowerCase() === "true";
 
 function toBase64Url(str) {
   return Buffer.from(str, "utf8")
@@ -112,34 +109,14 @@ async function kvPutJson(key, valueObj, ttlSeconds = KV_LOCK_TTL_SECONDS) {
   }
 }
 
-async function kvDeleteKey(key) {
-  try {
-    const res = await fetch(`${KV_BASE_URL}/${encodeURIComponent(key)}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${CF_API_TOKEN}` },
-      signal: AbortSignal.timeout(6000)
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
 async function fetchTmdb(url) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
-      if (res.status === 429) {
-        await new Promise((r) => setTimeout(r, 1200));
-        continue;
-      }
-      if (!res.ok) return null;
-      return await res.json();
-    } catch {
-      if (attempt === 1) return null;
-    }
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
   }
-  return null;
 }
 
 function getAllCandidateTitles(details, isMovie) {
@@ -259,10 +236,9 @@ function matchesMovieYearStrict(text, releaseYear, requireYear = false) {
 
 function matchesMovieDigitalRelease(text, releaseYear, sizeBytes, movieTitles = [], isUnreleased = false) {
   if (!text) return false;
-  if (REQUIRE_KNOWN_SIZE && sizeBytes <= 0) return false;
   if (sizeBytes > 0 && sizeBytes < 900 * 1024 * 1024) return false;
 
-  const camNoise = /(?<![a-z0-9])(?:cam|hdcam|camrip|cam[\s._-]*rip|hqcam|newcam|clean[\s._-]*cam|hdts|tsrip|telesync|tele[\s._-]*sync|telecine|tc|scr|screener|dvdscr|workprint|line[\s._-]*audio|clean[\s._-]*audio|mic[\s._-]*dubbed|soundtrack|ost|album|flac|mp3|trailer|teaser|sample|preview)(?![a-z0-9])|(?<![a-z0-9])ts[\s._-]+(?:1080p|720p|480p|x264|x265|hevc|aac|ac3|rip)(?![a-z0-9])|трейлер/i;
+  const camNoise = /(?<![a-z0-9])(?:cam|hdcam|camrip|cam[\s._-]*rip|hqcam|newcam|clean[\s._-]*cam|hdts|tsrip|telesync|tele[\s._-]*sync|telecine|scr|screener|dvdscr|workprint|line[\s._-]*audio|clean[\s._-]*audio|mic[\s._-]*dubbed|soundtrack|ost|album|flac|mp3|trailer|teaser|sample|preview)(?![a-z0-9])|(?<![a-z0-9])ts[\s._-]+(?:1080p|720p|480p|x264|x265|hevc|aac|ac3|rip)(?![a-z0-9])|трейлер/i;
   if (camNoise.test(text)) return false;
 
   if (!matchesTitleInStream(text, movieTitles, false)) return false;
@@ -276,12 +252,11 @@ function matchesMovieDigitalRelease(text, releaseYear, sizeBytes, movieTitles = 
     /(?<![a-z0-9])(?:hd|vod)[\s._-]*rip(?![a-z0-9])/i,
     /(?<![a-z0-9])(?:uhd[\s._-]*)?blu[\s._-]*ray(?![a-z0-9])/i,
     /(?<![a-z0-9])(?:bd|br)[\s._-]*rip(?![a-z0-9])/i,
-    /(?<![a-z0-9])(?:bd[\s._-]*)?remux(?![a-z0-9])/i,
-    /(?<![a-z0-9])(?:pl)?dub(?![a-z0-9])/i
+    /(?<![a-z0-9])(?:bd[\s._-]*)?remux(?![a-z0-9])/i
   ];
   if (directDigital.some((rx) => rx.test(text))) return true;
 
-  const hasTechQuality = /(?<![a-z0-9])(?:2160p|1080p|720p|4k|uhd|x264|x265|h264|h265|hevc|av1|hdr|hdr10|dv|dolby[\s._-]*vision|ddp|eac3|truehd|dts[\s._-]*hd|dts)(?![a-z0-9])/i.test(text);
+  const hasTechQuality = /(?<![a-z0-9])(?:2160p|1080p|720p|4k|uhd|x264|x265|h264|h265|hevc|av1|hdr|dv|dolby[\s._-]*vision|ddp|eac3|truehd|dts)(?![a-z0-9])/i.test(text);
   if (hasTechQuality) {
     return /(?<![a-z0-9])(?:amzn|netflix|dsnp|disney\+|atvp|hmax|hulu|pcok|peacock|pmtp|paramount\+|itunes|vudu)(?![a-z0-9])/i.test(text);
   }
@@ -290,11 +265,12 @@ function matchesMovieDigitalRelease(text, releaseYear, sizeBytes, movieTitles = 
 
 function isFullSeasonPackText(title, season, totalSeasonEps = null) {
   if (!title) return false;
-  if (totalSeasonEps === null || Number(totalSeasonEps) < 2) return false;
+  if (totalSeasonEps !== null && Number(totalSeasonEps) < 2) return false;
   const s = Number(season);
-  const total = Number(totalSeasonEps);
   const sFlex = s < 10 ? `(?:0?${s})` : `${s}`;
-  const endRangePattern = total < 10 ? `0?${total}` : `${total}`;
+  const endRangePattern = totalSeasonEps && Number(totalSeasonEps) >= 2
+    ? (Number(totalSeasonEps) < 10 ? `0?${Number(totalSeasonEps)}` : `${Number(totalSeasonEps)}`)
+    : `(?:0?[6-9]|1[0-9]|2[0-9]|30)`;
 
   return [
     new RegExp(`(?<![a-z0-9])(?:s${sFlex}|season\\s*${sFlex})[\\s._-]*(?:complete|full|pack|all[\\s._-]*episodes)(?![0-9])`, "i"),
@@ -346,7 +322,7 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
     : [`/stream/movie/${imdbId}.json`];
 
   const minSeriesBytes = 100 * 1024 * 1024;
-  const maxBytes = type === "series" ? 150 * 1024 * 1024 * 1024 : 85 * 1024 * 1024 * 1024;
+  const maxBytes = type === "series" ? 120 * 1024 * 1024 * 1024 : 65 * 1024 * 1024 * 1024;
 
   const tasks = [];
   for (const src of EARLY_SOURCES) {
@@ -370,7 +346,6 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
             if (sizeBytes > maxBytes) continue;
 
             if (type === "series") {
-              if (REQUIRE_KNOWN_SIZE && sizeBytes <= 0) continue;
               if (sizeBytes > 0 && sizeBytes < minSeriesBytes) continue;
               if (/(?<![a-z0-9])(?:cam|hdts|tsrip|telesync|hdcam|screener|workprint|telecine|hdrip)(?![a-z0-9])/i.test(text)) continue;
               if (matchesEpisodePattern(text, season, episode, absoluteEpisode, candidateTitles, sizeBytes, isAnime)) {
@@ -403,6 +378,7 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
 async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
   const lockKey = `${LOCK_NAMESPACE}:movie:${movieId}`;
   const existingLock = await kvGetJson(lockKey);
+  if (existingLock && existingLock.filterVer === "strict-v3") return { scanned: false, reason: "already_locked" };
 
   const details = await fetchTmdb(
     `https://api.themoviedb.org/3/movie/${movieId}?api_key=${TMDB_API_KEY}&language=en-US&append_to_response=release_dates,external_ids,alternative_titles`
@@ -425,23 +401,8 @@ async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
   }
 
   const hasHomeRelease = Boolean(earliestDigitalDate);
-
-  // إزالة القفل المنتهي إذا صدر الفيلم منزلياً وتجاوز فترة "جديد رقمي"
   if (hasHomeRelease && earliestDigitalDate < recentDigitalCutoffStr) {
-    if (existingLock) {
-      await kvDeleteKey(lockKey);
-    }
     return { scanned: false, reason: "old_home_release" };
-  }
-
-  // إذا كان القفل صالحاً ومحدثاً لنفس الحالة نتجاوزه
-  if (existingLock && existingLock.filterVer === "strict-v4") {
-    if (!hasHomeRelease && existingLock.isDynamicEarly) {
-      return { scanned: false, reason: "already_locked" };
-    }
-    if (hasHomeRelease && existingLock.isNewDigital) {
-      return { scanned: false, reason: "already_locked" };
-    }
   }
 
   const isNewDigital = hasHomeRelease && earliestDigitalDate >= recentDigitalCutoffStr;
@@ -459,14 +420,14 @@ async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
 
   if (check.found) {
     const label = isNewDigital ? "جديد رقمي 🆕" : "نسخة مبكرة";
+
     const payload = {
       label,
       pillColor: isNewDigital ? "10b981" : "f43f5e",
       textColor: isNewDigital ? "10b981" : "f43f5e",
       isDynamicEarly: !isNewDigital,
       isNewDigital,
-      earliestDigitalDate: earliestDigitalDate || null,
-      filterVer: "strict-v4"
+      filterVer: "strict-v3"
     };
     await kvPutJson(lockKey, payload);
     const title = details.title || details.original_title || `Movie #${movieId}`;
@@ -495,7 +456,7 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
 
   const seasonLockKey = `${LOCK_NAMESPACE}:tv:${tvId}:s${season}:range`;
   const existingLock = await kvGetJson(seasonLockKey);
-  if (existingLock && existingLock.isFullSeason && existingLock.seriesLockVer === "seq-v7") {
+  if (existingLock && existingLock.isFullSeason && existingLock.seriesLockVer === "seq-v6") {
     return { scanned: false, reason: "full_season_locked" };
   }
 
@@ -525,12 +486,12 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
   if (!firstCheck.found) return { scanned: true, leak: false };
 
   const origStartEp = existingLock?.startEp ? Math.min(existingLock.startEp, startEp) : startEp;
-  const canBeFullSeason = Boolean(totalSeasonEps && totalSeasonEps >= 2);
+  const canBeFullSeason = totalSeasonEps && totalSeasonEps >= 2;
   let highestEp = startEp;
   let packFound = firstCheck.isSeasonPack;
 
   if (!packFound) {
-    const cap = totalSeasonEps ? Math.min(totalSeasonEps, startEp + 30) : startEp + 16;
+    const cap = totalSeasonEps ? Math.min(totalSeasonEps, startEp + 16) : startEp + 12;
     for (let ep = startEp + 1; ep <= cap; ep++) {
       const nextRes = await checkStreams({
         imdbId,
@@ -575,7 +536,7 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
       startEp: origStartEp,
       maxEp: isFullSeason ? totalSeasonEps : highestEp,
       isFullSeason,
-      seriesLockVer: "seq-v7"
+      seriesLockVer: "seq-v6"
     };
     await kvPutJson(seasonLockKey, payload);
   }
@@ -607,7 +568,7 @@ async function main() {
   const past14Days = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const next21Days = new Date(now.getTime() + 21 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
 
-  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan at ${now.toISOString()} | Sources: ${EARLY_SOURCES.map((s) => s.name).join(", ")}`);
+  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan at ${now.toISOString()}...`);
 
   const urls = [
     ...[1, 2, 3, 4].map((p) => ({
