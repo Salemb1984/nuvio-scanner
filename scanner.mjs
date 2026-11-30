@@ -1,5 +1,5 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.8.5 (مصادر: Meteor + Torrentio + AnimeSub)
+// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.8.6 (مصادر: Meteor + Torrentio + AnimeSub)
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const KV_LOCK_TTL_SECONDS = 7776000; // 90 يوماً
@@ -214,7 +214,6 @@ function normalizeStreamText(str) {
     .trim();
 }
 
-// تطبيع أساسي يحافظ على العناوين القصيرة والرقمية (Us, 2012, 1917) دون تفريغها
 function normalizeTitleCore(str) {
   if (!str) return "";
   const base = str
@@ -228,7 +227,6 @@ function normalizeTitleCore(str) {
 
 const COUNTRY_SUFFIX_SET = new Set(["us", "uk", "au", "ca", "kr", "jp"]);
 
-// مطابقة بادئة المسلسل مع التحقق الصارم من السنة والبلد لمنع دمج المسلسلات الشقيقة (Yellowstone vs 1923, Ghosts vs Ghosts UK)
 function matchesSeriesPrefixWithMeta(rawPrefix, candidateTitles = [], seriesMeta = {}) {
   const cleanedPrefix = rawPrefix
     .replace(/^\[[^\]]+\]\s*/g, "")
@@ -245,18 +243,15 @@ function matchesSeriesPrefixWithMeta(rawPrefix, candidateTitles = [], seriesMeta
   let extractedYear = null;
   let extractedCountry = null;
 
-  // استخراج السنة من نهاية البادئة (مثل Yellowstone 1923 أو Show Name 2019)
   if (prefixTokens.length >= 2 && /^(?:19|20)\d{2}$/.test(prefixTokens[prefixTokens.length - 1])) {
     extractedYear = Number(prefixTokens[prefixTokens.length - 1]);
   }
 
-  // استخراج رمز البلد من نهاية البادئة (مثل Ghosts UK أو Show Name US)
   const checkCountryIdx = extractedYear !== null ? prefixTokens.length - 2 : prefixTokens.length - 1;
   if (checkCountryIdx >= 1 && COUNTRY_SUFFIX_SET.has(prefixTokens[checkCountryIdx])) {
     extractedCountry = prefixTokens[checkCountryIdx];
   }
 
-  // بناء مرشحي البادئة: البادئة الكاملة دائماً، والبادئة المجردة فقط إذا طابقت السنة/البلد بيانات TMDB
   const prefixVariants = new Set();
   const fullNormPrefix = normalizeTitleCore(prefixTokens.join(" "));
   if (fullNormPrefix) prefixVariants.add(fullNormPrefix);
@@ -268,7 +263,6 @@ function matchesSeriesPrefixWithMeta(rawPrefix, candidateTitles = [], seriesMeta
     if (firstAirYear && (extractedYear === firstAirYear || extractedYear === firstAirYear - 1)) {
       strippedTokens.pop();
     } else {
-      // السنة في الستريم لا تطابق سنة المسلسل في TMDB (مثلاً 1923 لمسلسل Yellowstone 2018)
       stripAllowed = false;
     }
   }
@@ -277,7 +271,6 @@ function matchesSeriesPrefixWithMeta(rawPrefix, candidateTitles = [], seriesMeta
     if (originCountries.has(extractedCountry)) {
       strippedTokens.pop();
     } else {
-      // البلد في الستريم لا يطابق بلد المسلسل في TMDB (مثلاً UK لمسلسل أمريكي)
       stripAllowed = false;
     }
   }
@@ -313,7 +306,7 @@ function matchesTitleInStream(text, candidateTitles = [], isSeries = false, seri
     const segmentsToTest = lines.length > 0 ? lines : [text];
 
     return segmentsToTest.some((seg) => {
-      const epSplit = seg.split(/(?<![a-z0-9])(?:s0?\d{1,2}[\s._-]*e0?\d{1,3}|season\s*\d{1,2}|\d{1,2}x\d{1,3}|ep?\.?\s*0?\d{1,3})(?![a-z0-9])/i);
+      const epSplit = seg.split(/(?<![a-z0-9])(?:s0?\d{1,2}[\s._-]*e0?\d{1,3}(?:[\s._-]*-?[\s._-]*e0?\d{1,3})*|season\s*\d{1,2}|\d{1,2}x\d{1,3}|ep?\.?\s*0?\d{1,3})(?![a-z0-9])/i);
       const rawPrefix = epSplit[0] || seg;
       return matchesSeriesPrefixWithMeta(rawPrefix, validTitles, seriesMeta);
     });
@@ -341,11 +334,11 @@ function matchesMovieYearStrict(text, releaseYear, requireYear = false) {
   const targetYear = Number(releaseYear);
   if (!targetYear) return !requireYear;
 
-  const yearsFound = text.match(/(?:^|[^0-9])(19[5-9]\d|20[0-3]\d)(?:[^0-9]|$)/g);
+  const yearsFound = text.match(/(?<![0-9])(?:19[5-9]\d|20[0-3]\d)(?![0-9])/g);
   if (!yearsFound || yearsFound.length === 0) return !requireYear;
 
   return yearsFound.some((rawMatch) => {
-    const numY = Number(rawMatch.replace(/\D/g, ""));
+    const numY = Number(rawMatch);
     return numY === targetYear || numY === targetYear - 1;
   });
 }
@@ -533,7 +526,6 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
 }
 
 async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
-  // التحقق من علامة الرفض المؤقتة التي يضعها الـ Worker لمنع حلقة الكتابة والحذف
   const rejState = await kvGetState(`${LOCK_NAMESPACE}:rejected:movie:${movieId}`);
   if (rejState.status === "ok") return { scanned: false, reason: "rejected_by_worker" };
 
@@ -819,7 +811,6 @@ async function main() {
   const totalErrors = Object.values(sourceStats).reduce((acc, s) => acc + s.errors, 0);
   const allSourcesFailed = EARLY_SOURCES.length > 0 && totalOk === 0 && totalErrors > 0;
 
-  // مفتاح النبض المتطابق مع Worker 8.8.0
   const heartbeatKey = `${LOCK_NAMESPACE}:scanner:heartbeat`;
   const prevHbState = await kvGetState(heartbeatKey);
   const prevConsecutive = prevHbState.status === "ok" ? Number(prevHbState.data?.consecutiveAllFailed || 0) : 0;
