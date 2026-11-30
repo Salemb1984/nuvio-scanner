@@ -1,5 +1,5 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.8.0 (مصادر: Meteor + Torrentio + AnimeSub)
+// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.8.1 (مصادر: Meteor + Torrentio + AnimeSub)
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const KV_LOCK_TTL_SECONDS = 7776000; // 90 يوماً
@@ -79,7 +79,6 @@ function buildEarlySources() {
 
 const EARLY_SOURCES = buildEarlySources();
 
-// إحصائيات المصادر لقياس الفشل والتقييد
 const sourceStats = Object.fromEntries(
   EARLY_SOURCES.map((s) => [s.name, { ok: 0, errors: 0, rateLimited: 0 }])
 );
@@ -103,8 +102,12 @@ async function kvGetState(key) {
         }
         return { status: "error", data: null };
       }
-      const data = await res.json();
-      return { status: "ok", data };
+      const text = await res.text();
+      try {
+        return { status: "ok", data: JSON.parse(text) };
+      } catch {
+        return { status: "ok", data: text };
+      }
     } catch {
       if (attempt === 0) {
         await sleep(800);
@@ -203,21 +206,105 @@ function extractStreamSizeBytes(stream, text) {
   return 0;
 }
 
-// تنظيف موحد للعناوين: يزيل السنة والبلد و"the" من الطرفين لحل Boys/The Boys و Show.Name.2019 / Show.Name.US
-function normalizeTitleCore(str) {
+function normalizeStreamText(str) {
   if (!str) return "";
   return str
     .toLowerCase()
-    .replace(/\((?:19|20)\d{2}\)/g, " ")
-    .replace(/\((?:us|uk|au|ca|kr|jp|fr|de|es|it|br|mx|tr|ar)\)/gi, " ")
     .replace(/[^a-z0-9\u0600-\u06FF\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FAF\uAC00-\uD7AF]+/g, " ")
-    .replace(/\s+(?:19|20)\d{2}$/g, "")
-    .replace(/\s+(?:us|uk|au|ca|kr|jp)$/i, "")
-    .replace(/^the\s+/i, "")
     .trim();
 }
 
-function matchesTitleInStream(text, candidateTitles = [], isSeries = false) {
+// تطبيع أساسي يحافظ على العناوين القصيرة والرقمية (Us, 2012, 1917) دون تفريغها
+function normalizeTitleCore(str) {
+  if (!str) return "";
+  const base = str
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0600-\u06FF\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FAF\uAC00-\uD7AF]+/g, " ")
+    .trim();
+  if (!base) return "";
+  const withoutThe = base.replace(/^the\s+(.+)$/i, "$1").trim();
+  return withoutThe || base;
+}
+
+const COUNTRY_SUFFIX_SET = new Set(["us", "uk", "au", "ca", "kr", "jp"]);
+
+// مطابقة بادئة المسلسل مع التحقق الصارم من السنة والبلد لمنع دمج المسلسلات الشقيقة (Yellowstone vs 1923, Ghosts vs Ghosts UK)
+function matchesSeriesPrefixWithMeta(rawPrefix, candidateTitles = [], seriesMeta = {}) {
+  const cleanedPrefix = rawPrefix
+    .replace(/^\[[^\]]+\]\s*/g, "")
+    .replace(/[^a-z0-9\u0600-\u06FF\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FAF\uAC00-\uD7AF]+/gi, " ")
+    .trim();
+
+  if (!cleanedPrefix || cleanedPrefix.length < 2) return false;
+
+  const firstAirYear = seriesMeta.firstAirYear ? Number(seriesMeta.firstAirYear) : null;
+  const originCountries = new Set((seriesMeta.originCountries || []).map((c) => String(c).toLowerCase()));
+  if (originCountries.has("gb")) originCountries.add("uk");
+
+  let prefixTokens = cleanedPrefix.toLowerCase().split(/\s+/).filter(Boolean);
+  let extractedYear = null;
+  let extractedCountry = null;
+
+  // استخراج السنة من نهاية البادئة (مثل Yellowstone 1923 أو Show Name 2019)
+  if (prefixTokens.length >= 2 && /^(?:19|20)\d{2}$/.test(prefixTokens[prefixTokens.length - 1])) {
+    extractedYear = Number(prefixTokens[prefixTokens.length - 1]);
+  }
+
+  // استخراج رمز البلد من نهاية البادئة (مثل Ghosts UK أو Show Name US)
+  const checkCountryIdx = extractedYear !== null ? prefixTokens.length - 2 : prefixTokens.length - 1;
+  if (checkCountryIdx >= 1 && COUNTRY_SUFFIX_SET.has(prefixTokens[checkCountryIdx])) {
+    extractedCountry = prefixTokens[checkCountryIdx];
+  }
+
+  // بناء مرشحي البادئة: البادئة الكاملة دائماً، والبادئة المجردة فقط إذا طابقت السنة/البلد بيانات TMDB
+  const prefixVariants = new Set();
+  const fullNormPrefix = normalizeTitleCore(prefixTokens.join(" "));
+  if (fullNormPrefix) prefixVariants.add(fullNormPrefix);
+
+  let strippedTokens = [...prefixTokens];
+  let stripAllowed = true;
+
+  if (extractedYear !== null) {
+    if (firstAirYear && (extractedYear === firstAirYear || extractedYear === firstAirYear - 1)) {
+      strippedTokens.pop();
+    } else {
+      // السنة في الستريم لا تطابق سنة المسلسل في TMDB (مثلاً 1923 لمسلسل Yellowstone 2018)
+      stripAllowed = false;
+    }
+  }
+
+  if (stripAllowed && extractedCountry !== null && strippedTokens.length >= 2) {
+    if (originCountries.has(extractedCountry)) {
+      strippedTokens.pop();
+    } else {
+      // البلد في الستريم لا يطابق بلد المسلسل في TMDB (مثلاً UK لمسلسل أمريكي)
+      stripAllowed = false;
+    }
+  }
+
+  if (stripAllowed && strippedTokens.length > 0) {
+    const strippedNorm = normalizeTitleCore(strippedTokens.join(" "));
+    if (strippedNorm) prefixVariants.add(strippedNorm);
+  }
+
+  return candidateTitles.some((title) => {
+    const normTitle = normalizeTitleCore(title);
+    if (!normTitle) return false;
+
+    for (const pVar of prefixVariants) {
+      if (pVar === normTitle || pVar.endsWith(` ${normTitle}`)) return true;
+      if (title.includes(":")) {
+        const subPart = normalizeTitleCore(title.split(":").slice(1).join(" "));
+        if (subPart.length >= 4 && (pVar === subPart || pVar.endsWith(` ${subPart}`))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  });
+}
+
+function matchesTitleInStream(text, candidateTitles = [], isSeries = false, seriesMeta = {}) {
   const validTitles = candidateTitles.filter((t) => t && t.trim().length >= 2);
   if (validTitles.length === 0) return false;
 
@@ -227,27 +314,12 @@ function matchesTitleInStream(text, candidateTitles = [], isSeries = false) {
 
     return segmentsToTest.some((seg) => {
       const epSplit = seg.split(/(?<![a-z0-9])(?:s0?\d{1,2}[\s._-]*e0?\d{1,3}|season\s*\d{1,2}|\d{1,2}x\d{1,3}|ep?\.?\s*0?\d{1,3})(?![a-z0-9])/i);
-      const rawPrefix = (epSplit[0] || seg).replace(/^\[[^\]]+\]\s*/g, "");
-
-      const normPrefix = normalizeTitleCore(rawPrefix);
-      if (!normPrefix || normPrefix.length < 2) return false;
-
-      return validTitles.some((title) => {
-        const normTitle = normalizeTitleCore(title);
-        if (!normTitle) return false;
-        if (normPrefix === normTitle || normPrefix.endsWith(` ${normTitle}`)) return true;
-        if (title.includes(":")) {
-          const subPart = normalizeTitleCore(title.split(":").slice(1).join(" "));
-          if (subPart.length >= 4 && (normPrefix === subPart || normPrefix.endsWith(` ${subPart}`))) {
-            return true;
-          }
-        }
-        return false;
-      });
+      const rawPrefix = epSplit[0] || seg;
+      return matchesSeriesPrefixWithMeta(rawPrefix, validTitles, seriesMeta);
     });
   }
 
-  const normalizedStream = ` ${normalizeTitleCore(text)} `;
+  const normalizedStream = ` ${normalizeStreamText(text)} `;
   return validTitles.some((title) => {
     const normTitle = normalizeTitleCore(title);
     if (!normTitle) return false;
@@ -323,14 +395,14 @@ function isFullSeasonPackText(title, season, totalSeasonEps = null) {
   ].some((rx) => rx.test(title));
 }
 
-function matchesEpisodePattern(title, season, episode, absoluteEpisode = null, seriesTitles = [], sizeBytes = 0, isAnime = false) {
+function matchesEpisodePattern(title, season, episode, absoluteEpisode = null, seriesTitles = [], sizeBytes = 0, isAnime = false, seriesMeta = {}) {
   if (!title) return false;
   if (/(?<![a-z0-9])(?:sample|trailer|teaser|preview|soundtrack|ost|album|flac|mp3|360p|240p|0?1[\s._~-]+(?:170|100|50))(?![a-z0-9])|\.avi(?![a-z0-9])|трейлер/i.test(title)) {
     return false;
   }
   const hasVideo = /(?<![a-z0-9])(?:2160p|1080p|720p|480p|4k|web[\s._-]*dl|webdl|web[\s._-]*rip|webrip|blu[\s._-]*ray|hdtv|x264|x265|h264|h265|hevc|avc|10bit|aac|ddp|eac3)(?![a-z0-9])|\.(?:mkv|mp4)(?![a-z0-9])/i;
   if (!hasVideo.test(title) && sizeBytes < 120 * 1024 * 1024) return false;
-  if (!matchesTitleInStream(title, seriesTitles, true)) return false;
+  if (!matchesTitleInStream(title, seriesTitles, true, seriesMeta)) return false;
 
   const s = Number(season);
   const e = Number(episode);
@@ -398,7 +470,7 @@ async function fetchSourceStreamsWithRetry(src, endpoint) {
   return null;
 }
 
-async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnreleased, season, episode, absoluteEpisode, isAnime, totalSeasonEps }) {
+async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnreleased, season, episode, absoluteEpisode, isAnime, totalSeasonEps, seriesMeta }) {
   if (!imdbId || EARLY_SOURCES.length === 0) return { found: false, isSeasonPack: false, hadSourceError: false };
 
   const endpoints = type === "series"
@@ -433,7 +505,7 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
             if (type === "series") {
               if (sizeBytes > 0 && sizeBytes < minSeriesBytes) continue;
               if (/(?<![a-z0-9])(?:cam|hdts|tsrip|telesync|hdcam|screener|workprint|telecine|hdrip)(?![a-z0-9])/i.test(text)) continue;
-              if (matchesEpisodePattern(text, season, episode, absoluteEpisode, candidateTitles, sizeBytes, isAnime)) {
+              if (matchesEpisodePattern(text, season, episode, absoluteEpisode, candidateTitles, sizeBytes, isAnime, seriesMeta)) {
                 matchedAny = true;
                 if (isFullSeasonPackText(text, season, totalSeasonEps)) {
                   matchedPack = true;
@@ -461,10 +533,13 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
 }
 
 async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
+  // التحقق من علامة الرفض المؤقتة التي يضعها الـ Worker لمنع حلقة الكتابة والحذف
+  const rejState = await kvGetState(`${LOCK_NAMESPACE}:rejected:movie:${movieId}`);
+  if (rejState.status === "ok") return { scanned: false, reason: "rejected_by_worker" };
+
   const lockKey = `${LOCK_NAMESPACE}:movie:${movieId}`;
   const lockState = await kvGetState(lockKey);
 
-  // إذا فشل اتصال KV لا نغامر بالكتابة فوق قفل موجود
   if (lockState.status === "error") return { scanned: false, reason: "kv_read_error" };
 
   const existingLock = lockState.data;
@@ -546,10 +621,12 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
   const startEp = Number(nextEp.episode_number);
   if (season < 1 || startEp < 1) return { scanned: false };
 
+  const rejState = await kvGetState(`${LOCK_NAMESPACE}:rejected:tv:${tvId}:s${season}`);
+  if (rejState.status === "ok") return { scanned: false, reason: "rejected_by_worker" };
+
   const seasonLockKey = `${LOCK_NAMESPACE}:tv:${tvId}:s${season}:range`;
   const lockState = await kvGetState(seasonLockKey);
 
-  // حماية القفل الموجود من التخفيض عند فشل قراءة KV
   if (lockState.status === "error") return { scanned: false, reason: "kv_read_error" };
 
   const existingLock = lockState.data;
@@ -560,6 +637,12 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
   const seasonObj = (details.seasons || []).find((s) => Number(s.season_number) === season);
   const totalSeasonEps = seasonObj && seasonObj.episode_count > 0 ? Number(seasonObj.episode_count) : null;
   const isAnime = details.original_language === "ja" && Array.isArray(details.genres) && details.genres.some((g) => g.id === 16);
+
+  const firstAirYear = details.first_air_date ? parseInt(details.first_air_date.split("-")[0], 10) : null;
+  const seriesMeta = {
+    firstAirYear,
+    originCountries: Array.isArray(details.origin_country) ? details.origin_country : []
+  };
 
   let priorEps = 0;
   if (isAnime) {
@@ -577,7 +660,8 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
     episode: startEp,
     absoluteEpisode: isAnime && priorEps > 0 ? priorEps + startEp : null,
     isAnime,
-    totalSeasonEps
+    totalSeasonEps,
+    seriesMeta
   });
 
   if (!firstCheck.found) return { scanned: true, leak: false };
@@ -602,7 +686,8 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
         episode: ep,
         absoluteEpisode: isAnime && priorEps > 0 ? priorEps + ep : null,
         isAnime,
-        totalSeasonEps
+        totalSeasonEps,
+        seriesMeta
       });
       if (!nextRes.found) break;
       highestEp = ep;
@@ -613,7 +698,6 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
     }
   }
 
-  // الرفع فقط: لا نخفض maxEp أبداً ولا ننزل isFullSeason من true إلى false
   const isFullSeason = Boolean(oldIsFull || (canBeFullSeason && (packFound || highestEp >= totalSeasonEps)));
   const finalMaxEp = isFullSeason && totalSeasonEps
     ? Math.max(oldMaxEp, totalSeasonEps)
@@ -633,7 +717,6 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
   const title = details.name || details.original_name || `Series #${tvId}`;
 
   if (shouldLock) {
-    // المقارنة بالقفل الحالي: لا نكتب إلى KV إلا إذا تغيرت البيانات فعلياً
     const hasChanged =
       !existingLock ||
       existingLock.seriesLockVer !== "seq-v6" ||
@@ -680,14 +763,15 @@ async function runPool(items, concurrency, workerFn) {
 async function main() {
   const t0 = Date.now();
   const now = new Date();
-  const today = now.toISOString().split("T")[0];
+  const startedAt = now.toISOString();
+  const today = startedAt.split("T")[0];
   const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const next90Days = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const past60Days = new Date(now.getTime() - 60 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const past14Days = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const next21Days = new Date(now.getTime() + 21 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
 
-  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan at ${now.toISOString()}...`);
+  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan at ${startedAt}...`);
 
   const urls = [
     ...[1, 2, 3, 4].map((p) => ({
@@ -722,31 +806,38 @@ async function main() {
 
   console.log(`📋 Collected ${movieIds.size} unique movies & ${seriesIds.size} unique series to check.`);
 
-  // تقليل التوازي إلى 5 لتجنب 429 من Torrentio / Meteor
   const movieResults = await runPool([...movieIds], 5, (id) => scanMovie(id, today, past14Days));
   const seriesResults = await runPool([...seriesIds], 5, (id) => scanSeries(id, today, next21Days));
 
   const all = [...movieResults, ...seriesResults].filter(Boolean);
   const scannedCount = all.filter((r) => r.scanned).length;
   const leaksCount = all.filter((r) => r.leak).length;
+  const finishedAt = new Date().toISOString();
   const elapsedSec = Number(((Date.now() - t0) / 1000).toFixed(1));
 
   const totalOk = Object.values(sourceStats).reduce((acc, s) => acc + s.ok, 0);
   const totalErrors = Object.values(sourceStats).reduce((acc, s) => acc + s.errors, 0);
   const allSourcesFailed = EARLY_SOURCES.length > 0 && totalOk === 0 && totalErrors > 0;
 
-  // تسجيل نبض الماسح في KV ليقرأه /status في الـ Worker
-  const heartbeatKey = `${LOCK_NAMESPACE}:scanner:lastRun`;
+  // مفتاح النبض المتطابق مع Worker 8.8.0
+  const heartbeatKey = `${LOCK_NAMESPACE}:scanner:heartbeat`;
+  const prevHbState = await kvGetState(heartbeatKey);
+  const prevConsecutive = prevHbState.status === "ok" ? Number(prevHbState.data?.consecutiveAllFailed || 0) : 0;
+  const consecutiveAllFailed = allSourcesFailed ? prevConsecutive + 1 : 0;
+
   await kvPutJson(
     heartbeatKey,
     {
-      ranAt: new Date().toISOString(),
+      startedAt,
+      finishedAt,
+      ranAt: finishedAt,
       elapsedSec,
       scannedCount,
       leaksCount,
       kvWritesCount,
       sources: sourceStats,
-      allSourcesFailed
+      allSourcesFailed,
+      consecutiveAllFailed
     },
     SCANNER_HEARTBEAT_TTL_SECONDS
   );
@@ -754,8 +845,8 @@ async function main() {
   console.log(`📊 Source Stats: ${JSON.stringify(sourceStats)}`);
   console.log(`✅ Scan finished in ${elapsedSec}s | Scanned: ${scannedCount} | Detected: ${leaksCount} | KV Writes: ${kvWritesCount}`);
 
-  if (allSourcesFailed) {
-    console.error("❌ CRITICAL: All stream sources failed completely during this scan.");
+  if (consecutiveAllFailed >= 2) {
+    console.error(`❌ CRITICAL: All stream sources failed for ${consecutiveAllFailed} consecutive runs.`);
     process.exit(1);
   }
 }
