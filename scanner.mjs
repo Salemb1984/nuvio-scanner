@@ -1,8 +1,9 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.7.1 (الإصدار الرسمي المستقر)
+// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.8.0 (مصادر: Meteor + Torrentio + AnimeSub)
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const KV_LOCK_TTL_SECONDS = 7776000; // 90 يوماً
+const SCANNER_HEARTBEAT_TTL_SECONDS = 604800; // 7 أيام
 const EXCLUDED_INDIAN_LANGS = new Set(["hi", "ta", "ml", "te", "kn", "mr", "bn", "pa", "gu", "or", "as"]);
 const EXCLUDED_INDIAN_LANGS_PARAM = "hi|ta|ml|te|kn|mr|bn|pa|gu|or|as";
 
@@ -19,6 +20,8 @@ if (!TMDB_API_KEY || !CF_ACCOUNT_ID || !CF_KV_NAMESPACE_ID || !CF_API_TOKEN) {
   console.error("❌ Missing required secrets (TMDB_API_KEY or Cloudflare KV credentials).");
   process.exit(1);
 }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function toBase64Url(str) {
   return Buffer.from(str, "utf8")
@@ -76,20 +79,41 @@ function buildEarlySources() {
 
 const EARLY_SOURCES = buildEarlySources();
 
-// --- التفاعل المباشر مع Cloudflare KV API ---
-const KV_BASE_URL = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_KV_NAMESPACE_ID}/values`;
+// إحصائيات المصادر لقياس الفشل والتقييد
+const sourceStats = Object.fromEntries(
+  EARLY_SOURCES.map((s) => [s.name, { ok: 0, errors: 0, rateLimited: 0 }])
+);
 
-async function kvGetJson(key) {
-  try {
-    const res = await fetch(`${KV_BASE_URL}/${encodeURIComponent(key)}`, {
-      headers: { Authorization: `Bearer ${CF_API_TOKEN}` },
-      signal: AbortSignal.timeout(6000)
-    });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
+// --- التفاعل المباشر مع Cloudflare KV API مع التمييز بين 404 وأخطاء الشبكة ---
+const KV_BASE_URL = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_KV_NAMESPACE_ID}/values`;
+let kvWritesCount = 0;
+
+async function kvGetState(key) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(`${KV_BASE_URL}/${encodeURIComponent(key)}`, {
+        headers: { Authorization: `Bearer ${CF_API_TOKEN}` },
+        signal: AbortSignal.timeout(6000)
+      });
+      if (res.status === 404) return { status: "missing", data: null };
+      if (!res.ok) {
+        if (attempt === 0) {
+          await sleep(800);
+          continue;
+        }
+        return { status: "error", data: null };
+      }
+      const data = await res.json();
+      return { status: "ok", data };
+    } catch {
+      if (attempt === 0) {
+        await sleep(800);
+        continue;
+      }
+      return { status: "error", data: null };
+    }
   }
+  return { status: "error", data: null };
 }
 
 async function kvPutJson(key, valueObj, ttlSeconds = KV_LOCK_TTL_SECONDS) {
@@ -103,20 +127,35 @@ async function kvPutJson(key, valueObj, ttlSeconds = KV_LOCK_TTL_SECONDS) {
       body: JSON.stringify(valueObj),
       signal: AbortSignal.timeout(6000)
     });
-    return res.ok;
+    if (res.ok) {
+      kvWritesCount++;
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
 }
 
 async function fetchTmdb(url) {
-  try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(6500) });
+      if (res.status === 429 && attempt === 0) {
+        await sleep(1200);
+        continue;
+      }
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      if (attempt === 0) {
+        await sleep(800);
+        continue;
+      }
+      return null;
+    }
   }
+  return null;
 }
 
 function getAllCandidateTitles(details, isMovie) {
@@ -164,15 +203,23 @@ function extractStreamSizeBytes(stream, text) {
   return 0;
 }
 
+// تنظيف موحد للعناوين: يزيل السنة والبلد و"the" من الطرفين لحل Boys/The Boys و Show.Name.2019 / Show.Name.US
+function normalizeTitleCore(str) {
+  if (!str) return "";
+  return str
+    .toLowerCase()
+    .replace(/\((?:19|20)\d{2}\)/g, " ")
+    .replace(/\((?:us|uk|au|ca|kr|jp|fr|de|es|it|br|mx|tr|ar)\)/gi, " ")
+    .replace(/[^a-z0-9\u0600-\u06FF\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FAF\uAC00-\uD7AF]+/g, " ")
+    .replace(/\s+(?:19|20)\d{2}$/g, "")
+    .replace(/\s+(?:us|uk|au|ca|kr|jp)$/i, "")
+    .replace(/^the\s+/i, "")
+    .trim();
+}
+
 function matchesTitleInStream(text, candidateTitles = [], isSeries = false) {
   const validTitles = candidateTitles.filter((t) => t && t.trim().length >= 2);
   if (validTitles.length === 0) return false;
-
-  const normalize = (str) =>
-    str
-      .toLowerCase()
-      .replace(/[^a-z0-9\u0600-\u06FF\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FAF\uAC00-\uD7AF]+/g, " ")
-      .trim();
 
   if (isSeries) {
     const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -180,20 +227,17 @@ function matchesTitleInStream(text, candidateTitles = [], isSeries = false) {
 
     return segmentsToTest.some((seg) => {
       const epSplit = seg.split(/(?<![a-z0-9])(?:s0?\d{1,2}[\s._-]*e0?\d{1,3}|season\s*\d{1,2}|\d{1,2}x\d{1,3}|ep?\.?\s*0?\d{1,3})(?![a-z0-9])/i);
-      const rawPrefix = (epSplit[0] || seg)
-        .replace(/^\[[^\]]+\]\s*/g, "")
-        .replace(/\((?:19|20)\d{2}\)/g, "")
-        .replace(/(?<![a-z0-9])(?:19|20)\d{2}$/g, "");
+      const rawPrefix = (epSplit[0] || seg).replace(/^\[[^\]]+\]\s*/g, "");
 
-      const normPrefix = normalize(rawPrefix);
+      const normPrefix = normalizeTitleCore(rawPrefix);
       if (!normPrefix || normPrefix.length < 2) return false;
 
       return validTitles.some((title) => {
-        const normTitle = normalize(title);
+        const normTitle = normalizeTitleCore(title);
         if (!normTitle) return false;
         if (normPrefix === normTitle || normPrefix.endsWith(` ${normTitle}`)) return true;
         if (title.includes(":")) {
-          const subPart = normalize(title.split(":").slice(1).join(" "));
+          const subPart = normalizeTitleCore(title.split(":").slice(1).join(" "));
           if (subPart.length >= 4 && (normPrefix === subPart || normPrefix.endsWith(` ${subPart}`))) {
             return true;
           }
@@ -203,9 +247,9 @@ function matchesTitleInStream(text, candidateTitles = [], isSeries = false) {
     });
   }
 
-  const normalizedStream = ` ${normalize(text)} `;
+  const normalizedStream = ` ${normalizeTitleCore(text)} `;
   return validTitles.some((title) => {
-    const normTitle = normalize(title);
+    const normTitle = normalizeTitleCore(title);
     if (!normTitle) return false;
     if (normalizedStream.includes(` ${normTitle} `)) return true;
 
@@ -314,8 +358,48 @@ function matchesEpisodePattern(title, season, episode, absoluteEpisode = null, s
   return patterns.some((rx) => rx.test(title));
 }
 
+async function fetchSourceStreamsWithRetry(src, endpoint) {
+  const url = `${src.base}${endpoint}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(12000),
+        headers: { "User-Agent": "Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X)" }
+      });
+      if (res.status === 429) {
+        if (attempt === 0) {
+          await sleep(1000);
+          continue;
+        }
+        sourceStats[src.name].rateLimited++;
+        sourceStats[src.name].errors++;
+        return null;
+      }
+      if (!res.ok) {
+        if (attempt === 0 && res.status >= 500) {
+          await sleep(1000);
+          continue;
+        }
+        sourceStats[src.name].errors++;
+        return null;
+      }
+      const data = await res.json();
+      sourceStats[src.name].ok++;
+      return Array.isArray(data?.streams) ? data.streams : [];
+    } catch {
+      if (attempt === 0) {
+        await sleep(1000);
+        continue;
+      }
+      sourceStats[src.name].errors++;
+      return null;
+    }
+  }
+  return null;
+}
+
 async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnreleased, season, episode, absoluteEpisode, isAnime, totalSeasonEps }) {
-  if (!imdbId || EARLY_SOURCES.length === 0) return { found: false, isSeasonPack: false };
+  if (!imdbId || EARLY_SOURCES.length === 0) return { found: false, isSeasonPack: false, hadSourceError: false };
 
   const endpoints = type === "series"
     ? [`/stream/series/${imdbId}:${season}:${episode}.json`, ...(isAnime && absoluteEpisode && season > 1 ? [`/stream/series/${imdbId}:1:${absoluteEpisode}.json`] : [])]
@@ -324,23 +408,24 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
   const minSeriesBytes = 100 * 1024 * 1024;
   const maxBytes = type === "series" ? 120 * 1024 * 1024 * 1024 : 65 * 1024 * 1024 * 1024;
 
+  let hadSourceError = false;
   const tasks = [];
+
   for (const src of EARLY_SOURCES) {
     for (const ep of endpoints) {
       tasks.push(
         (async () => {
-          const res = await fetch(`${src.base}${ep}`, {
-            signal: AbortSignal.timeout(12000),
-            headers: { "User-Agent": "Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X)" }
-          });
-          if (!res.ok) throw new Error("Not OK");
-          const data = await res.json();
-          if (!Array.isArray(data?.streams) || data.streams.length === 0) throw new Error("Empty");
+          const streams = await fetchSourceStreamsWithRetry(src, ep);
+          if (streams === null) {
+            hadSourceError = true;
+            throw new Error("Source Error");
+          }
+          if (streams.length === 0) throw new Error("Empty");
 
           let matchedAny = false;
           let matchedPack = false;
 
-          for (const stream of data.streams) {
+          for (const stream of streams) {
             const text = extractFullStreamText(stream);
             const sizeBytes = extractStreamSizeBytes(stream, text);
             if (sizeBytes > maxBytes) continue;
@@ -361,7 +446,7 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
             }
           }
 
-          if (matchedAny) return { found: true, isSeasonPack: matchedPack };
+          if (matchedAny) return { found: true, isSeasonPack: matchedPack, hadSourceError };
           throw new Error("No match");
         })()
       );
@@ -371,14 +456,21 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
   try {
     return await Promise.any(tasks);
   } catch {
-    return { found: false, isSeasonPack: false };
+    return { found: false, isSeasonPack: false, hadSourceError };
   }
 }
 
 async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
   const lockKey = `${LOCK_NAMESPACE}:movie:${movieId}`;
-  const existingLock = await kvGetJson(lockKey);
-  if (existingLock && existingLock.filterVer === "strict-v3") return { scanned: false, reason: "already_locked" };
+  const lockState = await kvGetState(lockKey);
+
+  // إذا فشل اتصال KV لا نغامر بالكتابة فوق قفل موجود
+  if (lockState.status === "error") return { scanned: false, reason: "kv_read_error" };
+
+  const existingLock = lockState.data;
+  if (existingLock && existingLock.filterVer === "strict-v3") {
+    return { scanned: false, reason: "already_locked" };
+  }
 
   const details = await fetchTmdb(
     `https://api.themoviedb.org/3/movie/${movieId}?api_key=${TMDB_API_KEY}&language=en-US&append_to_response=release_dates,external_ids,alternative_titles`
@@ -419,14 +511,14 @@ async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
   });
 
   if (check.found) {
-    const label = isNewDigital ? "جديد رقمي 🆕" : "نسخة مبكرة";
-
+    const label = isNewDigital ? "جديد رقمي" : "نسخة مبكرة";
     const payload = {
       label,
       pillColor: isNewDigital ? "10b981" : "f43f5e",
       textColor: isNewDigital ? "10b981" : "f43f5e",
       isDynamicEarly: !isNewDigital,
       isNewDigital,
+      detectedAt: new Date().toISOString(),
       filterVer: "strict-v3"
     };
     await kvPutJson(lockKey, payload);
@@ -455,7 +547,12 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
   if (season < 1 || startEp < 1) return { scanned: false };
 
   const seasonLockKey = `${LOCK_NAMESPACE}:tv:${tvId}:s${season}:range`;
-  const existingLock = await kvGetJson(seasonLockKey);
+  const lockState = await kvGetState(seasonLockKey);
+
+  // حماية القفل الموجود من التخفيض عند فشل قراءة KV
+  if (lockState.status === "error") return { scanned: false, reason: "kv_read_error" };
+
+  const existingLock = lockState.data;
   if (existingLock && existingLock.isFullSeason && existingLock.seriesLockVer === "seq-v6") {
     return { scanned: false, reason: "full_season_locked" };
   }
@@ -485,8 +582,12 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
 
   if (!firstCheck.found) return { scanned: true, leak: false };
 
-  const origStartEp = existingLock?.startEp ? Math.min(existingLock.startEp, startEp) : startEp;
-  const canBeFullSeason = totalSeasonEps && totalSeasonEps >= 2;
+  const oldStartEp = existingLock?.startEp ? Number(existingLock.startEp) : startEp;
+  const oldMaxEp = existingLock?.maxEp ? Number(existingLock.maxEp) : startEp;
+  const oldIsFull = Boolean(existingLock?.isFullSeason);
+
+  const origStartEp = Math.min(oldStartEp, startEp);
+  const canBeFullSeason = Boolean(totalSeasonEps && totalSeasonEps >= 2);
   let highestEp = startEp;
   let packFound = firstCheck.isSeasonPack;
 
@@ -512,36 +613,54 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
     }
   }
 
-  const isFullSeason = Boolean(canBeFullSeason && (packFound || highestEp >= totalSeasonEps));
+  // الرفع فقط: لا نخفض maxEp أبداً ولا ننزل isFullSeason من true إلى false
+  const isFullSeason = Boolean(oldIsFull || (canBeFullSeason && (packFound || highestEp >= totalSeasonEps)));
+  const finalMaxEp = isFullSeason && totalSeasonEps
+    ? Math.max(oldMaxEp, totalSeasonEps)
+    : Math.max(oldMaxEp, highestEp);
+
   let label = `حلقة ${origStartEp} مبكرة`;
   let shouldLock = false;
 
   if (isFullSeason) {
-    label = origStartEp <= 3 ? "الموسم كامل مبكراً" : `حلقات ${origStartEp}-${totalSeasonEps} مبكرة`;
+    label = origStartEp <= 3 ? "الموسم كامل مبكراً" : `حلقات ${origStartEp}-${finalMaxEp} مبكرة`;
     shouldLock = true;
-  } else if (highestEp > origStartEp) {
-    label = `حلقات ${origStartEp}-${highestEp} مبكرة`;
+  } else if (finalMaxEp > origStartEp) {
+    label = `حلقات ${origStartEp}-${finalMaxEp} مبكرة`;
     shouldLock = true;
   }
 
   const title = details.name || details.original_name || `Series #${tvId}`;
 
   if (shouldLock) {
-    const payload = {
-      label,
-      pillColor: "f43f5e",
-      textColor: "f43f5e",
-      isDynamicEarly: true,
-      season,
-      startEp: origStartEp,
-      maxEp: isFullSeason ? totalSeasonEps : highestEp,
-      isFullSeason,
-      seriesLockVer: "seq-v6"
-    };
-    await kvPutJson(seasonLockKey, payload);
+    // المقارنة بالقفل الحالي: لا نكتب إلى KV إلا إذا تغيرت البيانات فعلياً
+    const hasChanged =
+      !existingLock ||
+      existingLock.seriesLockVer !== "seq-v6" ||
+      existingLock.label !== label ||
+      Number(existingLock.startEp) !== origStartEp ||
+      Number(existingLock.maxEp) !== finalMaxEp ||
+      Boolean(existingLock.isFullSeason) !== isFullSeason;
+
+    if (hasChanged) {
+      const payload = {
+        label,
+        pillColor: "f43f5e",
+        textColor: "f43f5e",
+        isDynamicEarly: true,
+        season,
+        startEp: origStartEp,
+        maxEp: finalMaxEp,
+        isFullSeason,
+        seriesLockVer: "seq-v6"
+      };
+      await kvPutJson(seasonLockKey, payload);
+      console.log(`🎯 LEAK UPDATED [Series]: ${title} -> ${label} (KV Written)`);
+    }
+  } else if (!existingLock) {
+    console.log(`🎯 LEAK DETECTED [Series - Single Ep]: ${title} -> ${label}`);
   }
 
-  console.log(`🎯 LEAK DETECTED [Series]: ${title} -> ${label} | Locked: ${shouldLock}`);
   return { scanned: true, leak: true };
 }
 
@@ -603,15 +722,42 @@ async function main() {
 
   console.log(`📋 Collected ${movieIds.size} unique movies & ${seriesIds.size} unique series to check.`);
 
-  const movieResults = await runPool([...movieIds], 8, (id) => scanMovie(id, today, past14Days));
-  const seriesResults = await runPool([...seriesIds], 8, (id) => scanSeries(id, today, next21Days));
+  // تقليل التوازي إلى 5 لتجنب 429 من Torrentio / Meteor
+  const movieResults = await runPool([...movieIds], 5, (id) => scanMovie(id, today, past14Days));
+  const seriesResults = await runPool([...seriesIds], 5, (id) => scanSeries(id, today, next21Days));
 
   const all = [...movieResults, ...seriesResults].filter(Boolean);
   const scannedCount = all.filter((r) => r.scanned).length;
   const leaksCount = all.filter((r) => r.leak).length;
-  const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+  const elapsedSec = Number(((Date.now() - t0) / 1000).toFixed(1));
 
-  console.log(`✅ Scan finished in ${elapsedSec}s | Scanned: ${scannedCount} | Detected: ${leaksCount}`);
+  const totalOk = Object.values(sourceStats).reduce((acc, s) => acc + s.ok, 0);
+  const totalErrors = Object.values(sourceStats).reduce((acc, s) => acc + s.errors, 0);
+  const allSourcesFailed = EARLY_SOURCES.length > 0 && totalOk === 0 && totalErrors > 0;
+
+  // تسجيل نبض الماسح في KV ليقرأه /status في الـ Worker
+  const heartbeatKey = `${LOCK_NAMESPACE}:scanner:lastRun`;
+  await kvPutJson(
+    heartbeatKey,
+    {
+      ranAt: new Date().toISOString(),
+      elapsedSec,
+      scannedCount,
+      leaksCount,
+      kvWritesCount,
+      sources: sourceStats,
+      allSourcesFailed
+    },
+    SCANNER_HEARTBEAT_TTL_SECONDS
+  );
+
+  console.log(`📊 Source Stats: ${JSON.stringify(sourceStats)}`);
+  console.log(`✅ Scan finished in ${elapsedSec}s | Scanned: ${scannedCount} | Detected: ${leaksCount} | KV Writes: ${kvWritesCount}`);
+
+  if (allSourcesFailed) {
+    console.error("❌ CRITICAL: All stream sources failed completely during this scan.");
+    process.exit(1);
+  }
 }
 
 main();
