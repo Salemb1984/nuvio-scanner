@@ -236,6 +236,7 @@ function matchesSeriesPrefixWithMeta(rawPrefix, candidateTitles = [], seriesMeta
   if (!cleanedPrefix || cleanedPrefix.length < 2) return false;
 
   const firstAirYear = seriesMeta.firstAirYear ? Number(seriesMeta.firstAirYear) : null;
+  const lastAirYear = seriesMeta.lastAirYear ? Number(seriesMeta.lastAirYear) : firstAirYear;
   const originCountries = new Set((seriesMeta.originCountries || []).map((c) => String(c).toLowerCase()));
   if (originCountries.has("gb")) originCountries.add("uk");
 
@@ -260,7 +261,9 @@ function matchesSeriesPrefixWithMeta(rawPrefix, candidateTitles = [], seriesMeta
   let stripAllowed = true;
 
   if (extractedYear !== null) {
-    if (firstAirYear && (extractedYear === firstAirYear || extractedYear === firstAirYear - 1)) {
+    const minValidYear = firstAirYear ? firstAirYear - 1 : null;
+    const maxValidYear = lastAirYear ? lastAirYear + 1 : null;
+    if (minValidYear !== null && maxValidYear !== null && extractedYear >= minValidYear && extractedYear <= maxValidYear) {
       strippedTokens.pop();
     } else {
       stripAllowed = false;
@@ -631,8 +634,10 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
   const isAnime = details.original_language === "ja" && Array.isArray(details.genres) && details.genres.some((g) => g.id === 16);
 
   const firstAirYear = details.first_air_date ? parseInt(details.first_air_date.split("-")[0], 10) : null;
+  const lastAirYear = details.last_air_date ? parseInt(details.last_air_date.split("-")[0], 10) : firstAirYear;
   const seriesMeta = {
     firstAirYear,
+    lastAirYear,
     originCountries: Array.isArray(details.origin_country) ? details.origin_country : []
   };
 
