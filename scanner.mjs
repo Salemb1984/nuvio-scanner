@@ -1,5 +1,5 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.8.6 (مصادر: Meteor + Torrentio + AnimeSub)
+// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.8.7 (مصادر: Meteor + Torrentio + AnimeSub)
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const KV_LOCK_TTL_SECONDS = 7776000; // 90 يوماً
@@ -663,11 +663,10 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
 
   if (!firstCheck.found) return { scanned: true, leak: false };
 
-  const oldStartEp = existingLock?.startEp ? Number(existingLock.startEp) : startEp;
   const oldMaxEp = existingLock?.maxEp ? Number(existingLock.maxEp) : startEp;
   const oldIsFull = Boolean(existingLock?.isFullSeason);
 
-  const origStartEp = Math.min(oldStartEp, startEp);
+  const origStartEp = startEp; // أول حلقة لم تصدر بعد
   const canBeFullSeason = Boolean(totalSeasonEps && totalSeasonEps >= 2);
   let highestEp = startEp;
   let packFound = firstCheck.isSeasonPack;
@@ -704,7 +703,7 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
   let shouldLock = false;
 
   if (isFullSeason) {
-    label = origStartEp <= 3 ? "الموسم كامل مبكراً" : `حلقات ${origStartEp}-${finalMaxEp} مبكرة`;
+    label = origStartEp === 1 ? "الموسم كامل مبكراً" : `حلقات ${origStartEp}-${finalMaxEp} مبكرة`;
     shouldLock = true;
   } else if (finalMaxEp > origStartEp) {
     label = `حلقات ${origStartEp}-${finalMaxEp} مبكرة`;
