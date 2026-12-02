@@ -1,4 +1,4 @@
-Name: Nuvio Scanner
+name: Nuvio Scanner
 
 on:
   schedule:
