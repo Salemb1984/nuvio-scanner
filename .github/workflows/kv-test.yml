@@ -1,4 +1,4 @@
-Name: Cloudflare KV Test
+name: Cloudflare KV Test
 
 on:
   workflow_dispatch:
