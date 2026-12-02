@@ -1,24 +1,36 @@
-name: Nuvio Early Leak Scanner
+Name: Nuvio Scanner
 
 on:
   schedule:
-        - cron: "0,30 * * * *"
+- cron: "0,30 * * * *"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
 
-      - name: Setup Node.js
+    steps:
+- name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+
+- name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
-      - name: Run Early Leak Scanner
+
+- name: Validate JavaScript syntax
+        run: node --check scanner.mjs
+
+
+- name: Run Scanner
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           TORBOX_API_KEY: ${{ secrets.TORBOX_API_KEY }}
