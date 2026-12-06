@@ -1,5 +1,5 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.9.1 (مصادر: Meteor + Torrentio + AnimeSub)
+// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.9.2 (مصادر: Meteor + Torrentio + AnimeSub)
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const KV_LOCK_TTL_SECONDS = 7776000; // 90 يوماً
@@ -177,6 +177,24 @@ function getAllCandidateTitles(details, isMovie) {
     }
   }
   return [...titles].filter((t) => t && t.trim().length >= 2);
+}
+
+// كشف رسائل الخطأ والتنبيه الوهمية التي تُرسلها بعض الإضافات بدل الروابط الحقيقية
+function isFakeNoticeStream(stream, text) {
+  if (!stream || !text) return true;
+  if (!stream.url && !stream.infoHash && !stream.externalUrl) return true;
+
+  const fakePatterns = [
+    /not\s+released\s+yet/i,
+    /no\s+digital\s+release/i,
+    /nothing\s+to\s+stream/i,
+    /once\s+releases\s+appear/i,
+    /will\s+pick\s+it\s+up\s+automatically/i,
+    /donate\s+to\s+meteor/i,
+    /issues\s+affecting\s+addon/i,
+    /no\s+streams\s+found/i
+  ];
+  return fakePatterns.some((rx) => rx.test(text));
 }
 
 function extractFullStreamText(stream) {
@@ -495,6 +513,8 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
 
           for (const stream of streams) {
             const text = extractFullStreamText(stream);
+            if (isFakeNoticeStream(stream, text)) continue;
+
             const sizeBytes = extractStreamSizeBytes(stream, text);
             if (sizeBytes > maxBytes) continue;
 
@@ -666,7 +686,7 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
   const oldMaxEp = existingLock?.maxEp ? Number(existingLock.maxEp) : startEp;
   const oldIsFull = Boolean(existingLock?.isFullSeason);
 
-  const origStartEp = startEp; // أول حلقة لم تصدر بعد
+  const origStartEp = startEp;
   const canBeFullSeason = Boolean(totalSeasonEps && totalSeasonEps >= 2);
   let highestEp = startEp;
   let packFound = firstCheck.isSeasonPack;
