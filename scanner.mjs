@@ -1,11 +1,17 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.9.2 (مصادر: Meteor + Torrentio + AnimeSub)
+// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.9.3 (مصادر: Meteor + Torrentio + AnimeSub)
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
+const MOVIE_FILTER_VER = "strict-v4";
+const SERIES_LOCK_VER = "seq-v7";
 const KV_LOCK_TTL_SECONDS = 7776000; // 90 يوماً
 const SCANNER_HEARTBEAT_TTL_SECONDS = 604800; // 7 أيام
 const EXCLUDED_INDIAN_LANGS = new Set(["hi", "ta", "ml", "te", "kn", "mr", "bn", "pa", "gu", "or", "as"]);
 const EXCLUDED_INDIAN_LANGS_PARAM = "hi|ta|ml|te|kn|mr|bn|pa|gu|or|as";
+
+const COUNTRY_TOKEN_TO_ISO = {
+  us: "US", usa: "US", uk: "GB", gb: "GB", au: "AU", ca: "CA", nz: "NZ"
+};
 
 const {
   TMDB_API_KEY,
@@ -83,7 +89,6 @@ const sourceStats = Object.fromEntries(
   EARLY_SOURCES.map((s) => [s.name, { ok: 0, errors: 0, rateLimited: 0 }])
 );
 
-// --- التفاعل المباشر مع Cloudflare KV API مع التمييز بين 404 وأخطاء الشبكة ---
 const KV_BASE_URL = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_KV_NAMESPACE_ID}/values`;
 let kvWritesCount = 0;
 
@@ -179,10 +184,53 @@ function getAllCandidateTitles(details, isMovie) {
   return [...titles].filter((t) => t && t.trim().length >= 2);
 }
 
-// كشف رسائل الخطأ والتنبيه الوهمية التي تُرسلها بعض الإضافات بدل الروابط الحقيقية
+function buildWorkMatchContext(details, isMovie) {
+  const dateStr = isMovie ? details?.release_date : details?.first_air_date;
+  const year = dateStr && /^\d{4}/.test(dateStr) ? parseInt(dateStr.slice(0, 4), 10) : null;
+  const countries = new Set();
+
+  if (Array.isArray(details?.origin_country)) {
+    for (const c of details.origin_country) {
+      if (c) countries.add(String(c).toUpperCase());
+    }
+  }
+  if (Array.isArray(details?.production_countries)) {
+    for (const c of details.production_countries) {
+      if (c?.iso_3166_1) countries.add(String(c.iso_3166_1).toUpperCase());
+    }
+  }
+
+  let endYear = year;
+  if (!isMovie && Number.isFinite(year)) {
+    const candidateDates = [
+      details?.last_air_date,
+      details?.last_episode_to_air?.air_date,
+      details?.next_episode_to_air?.air_date
+    ];
+    for (const d of candidateDates) {
+      if (d && /^\d{4}/.test(d)) {
+        const y = parseInt(d.slice(0, 4), 10);
+        if (Number.isFinite(y) && y > endYear) endYear = y;
+      }
+    }
+    if (details?.status === "Returning Series" || details?.in_production) {
+      const currentYear = new Date().getUTCFullYear();
+      if (currentYear > endYear) endYear = currentYear;
+    }
+  }
+
+  return {
+    isSeries: !isMovie,
+    year: Number.isFinite(year) ? year : null,
+    endYear: Number.isFinite(endYear) ? endYear : (Number.isFinite(year) ? year : null),
+    originCountries: [...countries]
+  };
+}
+
+// كشف رسائل الخطأ والتنبيه الوهمية (يتطلب url أو infoHash حقيقي فقط - بدون externalUrl)
 function isFakeNoticeStream(stream, text) {
   if (!stream || !text) return true;
-  if (!stream.url && !stream.infoHash && !stream.externalUrl) return true;
+  if (!stream.url && !stream.infoHash) return true;
 
   const fakePatterns = [
     /not\s+released\s+yet/i,
@@ -224,129 +272,148 @@ function extractStreamSizeBytes(stream, text) {
   return 0;
 }
 
-function normalizeStreamText(str) {
+function cleanRawTitleBase(str) {
   if (!str) return "";
-  return str
+  let clean = String(str)
     .toLowerCase()
     .replace(/[^a-z0-9\u0600-\u06FF\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FAF\uAC00-\uD7AF]+/g, " ")
     .trim();
+
+  if (!clean) return "";
+  if (/^the\s+/.test(clean)) {
+    const withoutThe = clean.replace(/^the\s+/g, "").trim();
+    if (withoutThe.length >= 2) clean = withoutThe;
+  }
+  return clean;
 }
 
-function normalizeTitleCore(str) {
-  if (!str) return "";
-  const base = str
-    .toLowerCase()
-    .replace(/[^a-z0-9\u0600-\u06FF\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FAF\uAC00-\uD7AF]+/g, " ")
-    .trim();
-  if (!base) return "";
-  const withoutThe = base.replace(/^the\s+(.+)$/i, "$1").trim();
-  return withoutThe || base;
-}
+function normalizeTitleForCompare(str, context = null, returnMeta = false) {
+  const buildResult = (text, contextMismatch = false) =>
+    returnMeta ? { text, contextMismatch } : text;
 
-const COUNTRY_SUFFIX_SET = new Set(["us", "uk", "au", "ca", "kr", "jp"]);
+  let clean = cleanRawTitleBase(str);
+  if (!clean) return buildResult("", false);
 
-function matchesSeriesPrefixWithMeta(rawPrefix, candidateTitles = [], seriesMeta = {}) {
-  const cleanedPrefix = rawPrefix
-    .replace(/^\[[^\]]+\]\s*/g, "")
-    .replace(/[^a-z0-9\u0600-\u06FF\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FAF\uAC00-\uD7AF]+/gi, " ")
-    .trim();
+  let contextMismatch = false;
+  let prev;
+  do {
+    prev = clean;
+    const suffixMatch = clean.match(/^(.*\S)\s+(19\d{2}|20\d{2}|us|usa|uk|gb|au|ca|nz)$/);
+    if (!suffixMatch) break;
 
-  if (!cleanedPrefix || cleanedPrefix.length < 2) return false;
+    const basePart = suffixMatch[1].trim();
+    const token = suffixMatch[2];
+    if (basePart.length < 2) break;
 
-  const firstAirYear = seriesMeta.firstAirYear ? Number(seriesMeta.firstAirYear) : null;
-  const lastAirYear = seriesMeta.lastAirYear ? Number(seriesMeta.lastAirYear) : firstAirYear;
-  const originCountries = new Set((seriesMeta.originCountries || []).map((c) => String(c).toLowerCase()));
-  if (originCountries.has("gb")) originCountries.add("uk");
-
-  let prefixTokens = cleanedPrefix.toLowerCase().split(/\s+/).filter(Boolean);
-  let extractedYear = null;
-  let extractedCountry = null;
-
-  if (prefixTokens.length >= 2 && /^(?:19|20)\d{2}$/.test(prefixTokens[prefixTokens.length - 1])) {
-    extractedYear = Number(prefixTokens[prefixTokens.length - 1]);
-  }
-
-  const checkCountryIdx = extractedYear !== null ? prefixTokens.length - 2 : prefixTokens.length - 1;
-  if (checkCountryIdx >= 1 && COUNTRY_SUFFIX_SET.has(prefixTokens[checkCountryIdx])) {
-    extractedCountry = prefixTokens[checkCountryIdx];
-  }
-
-  const prefixVariants = new Set();
-  const fullNormPrefix = normalizeTitleCore(prefixTokens.join(" "));
-  if (fullNormPrefix) prefixVariants.add(fullNormPrefix);
-
-  let strippedTokens = [...prefixTokens];
-  let stripAllowed = true;
-
-  if (extractedYear !== null) {
-    const minValidYear = firstAirYear ? firstAirYear - 1 : null;
-    const maxValidYear = lastAirYear ? lastAirYear + 1 : null;
-    if (minValidYear !== null && maxValidYear !== null && extractedYear >= minValidYear && extractedYear <= maxValidYear) {
-      strippedTokens.pop();
-    } else {
-      stripAllowed = false;
-    }
-  }
-
-  if (stripAllowed && extractedCountry !== null && strippedTokens.length >= 2) {
-    if (originCountries.has(extractedCountry)) {
-      strippedTokens.pop();
-    } else {
-      stripAllowed = false;
-    }
-  }
-
-  if (stripAllowed && strippedTokens.length > 0) {
-    const strippedNorm = normalizeTitleCore(strippedTokens.join(" "));
-    if (strippedNorm) prefixVariants.add(strippedNorm);
-  }
-
-  return candidateTitles.some((title) => {
-    const normTitle = normalizeTitleCore(title);
-    if (!normTitle) return false;
-
-    for (const pVar of prefixVariants) {
-      if (pVar === normTitle || pVar.endsWith(` ${normTitle}`)) return true;
-      if (title.includes(":")) {
-        const subPart = normalizeTitleCore(title.split(":").slice(1).join(" "));
-        if (subPart.length >= 4 && (pVar === subPart || pVar.endsWith(` ${subPart}`))) {
-          return true;
+    const isYearToken = /^(?:19|20)\d{2}$/.test(token);
+    if (isYearToken) {
+      const tokenYear = parseInt(token, 10);
+      if (context && Number.isFinite(context.year)) {
+        const minValidYear = context.year - 1;
+        const maxValidYear = (Number.isFinite(context.endYear) ? context.endYear : context.year) + 1;
+        if (tokenYear >= minValidYear && tokenYear <= maxValidYear) {
+          clean = basePart;
+        } else {
+          contextMismatch = true;
+          break;
         }
+      } else {
+        clean = basePart;
+      }
+    } else {
+      const isoCountry = COUNTRY_TOKEN_TO_ISO[token];
+      if (context && Array.isArray(context.originCountries) && context.originCountries.length > 0) {
+        if (isoCountry && context.originCountries.includes(isoCountry)) {
+          clean = basePart;
+        } else {
+          contextMismatch = true;
+          break;
+        }
+      } else {
+        clean = basePart;
       }
     }
-    return false;
-  });
+  } while (clean !== prev && clean.length >= 2);
+
+  return buildResult(clean, contextMismatch);
 }
 
-function matchesTitleInStream(text, candidateTitles = [], isSeries = false, seriesMeta = {}) {
+// مطابقة صارمة بالبادئة فقط (Prefix-Only) موحدة 100% مع worker.js للأفلام والمسلسلات
+function matchesTitleInStream(text, candidateTitles = [], isSeries = false, context = null) {
   const validTitles = candidateTitles.filter((t) => t && t.trim().length >= 2);
   if (validTitles.length === 0) return false;
 
-  if (isSeries) {
-    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const segmentsToTest = lines.length > 0 ? lines : [text];
+  const normalizedCandidates = validTitles
+    .map((title) => ({
+      exactBase: cleanRawTitleBase(title),
+      norm: normalizeTitleForCompare(title, context, false),
+      subExactBase: title.includes(":") ? cleanRawTitleBase(title.split(":").slice(1).join(" ")) : "",
+      subPart: title.includes(":") ? normalizeTitleForCompare(title.split(":").slice(1).join(" "), context, false) : ""
+    }))
+    .filter((c) => c.exactBase && c.exactBase.length >= 2);
 
+  if (normalizedCandidates.length === 0) return false;
+
+  const lines = String(text).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const segmentsToTest = lines.length > 0 ? lines : [String(text)];
+
+  if (isSeries) {
     return segmentsToTest.some((seg) => {
       const epSplit = seg.split(/(?<![a-z0-9])(?:s0?\d{1,2}[\s._-]*e0?\d{1,3}(?:[\s._-]*-?[\s._-]*e0?\d{1,3})*|season\s*\d{1,2}|\d{1,2}x\d{1,3}|ep?\.?\s*0?\d{1,3})(?![a-z0-9])/i);
-      const rawPrefix = epSplit[0] || seg;
-      return matchesSeriesPrefixWithMeta(rawPrefix, validTitles, seriesMeta);
+      const rawPrefix = (epSplit[0] || seg).replace(/^\[[^\]]+\]\s*/g, "");
+      const exactPrefix = cleanRawTitleBase(rawPrefix);
+
+      if (exactPrefix.length >= 2 && normalizedCandidates.some((cand) =>
+        exactPrefix === cand.exactBase || exactPrefix.endsWith(` ${cand.exactBase}`) ||
+        (cand.subExactBase.length >= 4 && (exactPrefix === cand.subExactBase || exactPrefix.endsWith(` ${cand.subExactBase}`)))
+      )) {
+        return true;
+      }
+
+      const prefixEval = normalizeTitleForCompare(rawPrefix, context, true);
+      if (prefixEval.contextMismatch) return false;
+
+      const normPrefix = prefixEval.text;
+      if (!normPrefix || normPrefix.length < 2) return false;
+
+      return normalizedCandidates.some((cand) => {
+        if (normPrefix === cand.norm || normPrefix.endsWith(` ${cand.norm}`)) return true;
+        if (cand.subPart.length >= 4 && (normPrefix === cand.subPart || normPrefix.endsWith(` ${cand.subPart}`))) {
+          return true;
+        }
+        return false;
+      });
     });
   }
 
-  const normalizedStream = ` ${normalizeStreamText(text)} `;
-  return validTitles.some((title) => {
-    const normTitle = normalizeTitleCore(title);
-    if (!normTitle) return false;
-    if (normalizedStream.includes(` ${normTitle} `)) return true;
+  const releaseYear = context?.year;
+  const splitRegex = Number.isFinite(releaseYear)
+    ? new RegExp(`(?<![a-z0-9])(?:${releaseYear}|${releaseYear - 1}|2160p|1080p|720p|480p|4k|uhd|web[\\s._-]*dl|webdl|web[\\s._-]*rip|webrip|blu[\\s._-]*ray|bdrip|brrip|remux|hdtv|x264|x265|hevc)(?![a-z0-9])`, "i")
+    : /(?<![a-z0-9])(?:(?:19|20)\d{2}|2160p|1080p|720p|480p|4k|uhd|web[\s._-]*dl|webdl|web[\s._-]*rip|webrip|blu[\s._-]*ray|bdrip|brrip|remux|hdtv|x264|x265|hevc)(?![a-z0-9])/i;
 
-    const allWords = normTitle.split(" ").filter(Boolean);
-    const significantWords = allWords.filter(
-      (w) => w.length >= 3 && !["the", "and", "for", "with", "from", "part", "season"].includes(w)
-    );
-    if (allWords.length >= 2 && significantWords.length >= 2) {
-      return significantWords.every((w) => normalizedStream.includes(` ${w} `));
+  return segmentsToTest.some((seg) => {
+    const movieSplit = seg.split(splitRegex);
+    const rawMoviePrefix = (movieSplit[0] || "").replace(/^\[[^\]]+\]\s*/g, "");
+    const exactMoviePrefix = cleanRawTitleBase(rawMoviePrefix);
+    if (!exactMoviePrefix || exactMoviePrefix.length < 2) return false;
+
+    if (normalizedCandidates.some((cand) =>
+      exactMoviePrefix === cand.exactBase || exactMoviePrefix.endsWith(` ${cand.exactBase}`) ||
+      (cand.subExactBase.length >= 4 && (exactMoviePrefix === cand.subExactBase || exactMoviePrefix.endsWith(` ${cand.subExactBase}`)))
+    )) {
+      return true;
     }
-    return false;
+
+    const moviePrefixEval = normalizeTitleForCompare(rawMoviePrefix, context, true);
+    if (moviePrefixEval.contextMismatch) return false;
+
+    const normMoviePrefix = moviePrefixEval.text;
+    if (!normMoviePrefix || normMoviePrefix.length < 2) return false;
+
+    return normalizedCandidates.some((cand) =>
+      normMoviePrefix === cand.norm || normMoviePrefix.endsWith(` ${cand.norm}`) ||
+      (cand.subPart.length >= 4 && (normMoviePrefix === cand.subPart || normMoviePrefix.endsWith(` ${cand.subPart}`)))
+    );
   });
 }
 
@@ -355,7 +422,7 @@ function matchesMovieYearStrict(text, releaseYear, requireYear = false) {
   const targetYear = Number(releaseYear);
   if (!targetYear) return !requireYear;
 
-  const yearsFound = text.match(/(?<![0-9])(?:19[5-9]\d|20[0-3]\d)(?![0-9])/g);
+  const yearsFound = String(text).match(/(?<![0-9])(?:19[5-9]\d|20[0-3]\d)(?![0-9])/g);
   if (!yearsFound || yearsFound.length === 0) return !requireYear;
 
   return yearsFound.some((rawMatch) => {
@@ -364,14 +431,14 @@ function matchesMovieYearStrict(text, releaseYear, requireYear = false) {
   });
 }
 
-function matchesMovieDigitalRelease(text, releaseYear, sizeBytes, movieTitles = [], isUnreleased = false) {
+function matchesMovieDigitalRelease(text, releaseYear, sizeBytes, movieTitles = [], isUnreleased = false, context = null) {
   if (!text) return false;
   if (sizeBytes > 0 && sizeBytes < 900 * 1024 * 1024) return false;
 
   const camNoise = /(?<![a-z0-9])(?:cam|hdcam|camrip|cam[\s._-]*rip|hqcam|newcam|clean[\s._-]*cam|hdts|tsrip|telesync|tele[\s._-]*sync|telecine|scr|screener|dvdscr|workprint|line[\s._-]*audio|clean[\s._-]*audio|mic[\s._-]*dubbed|soundtrack|ost|album|flac|mp3|trailer|teaser|sample|preview)(?![a-z0-9])|(?<![a-z0-9])ts[\s._-]+(?:1080p|720p|480p|x264|x265|hevc|aac|ac3|rip)(?![a-z0-9])|трейлер/i;
   if (camNoise.test(text)) return false;
 
-  if (!matchesTitleInStream(text, movieTitles, false)) return false;
+  if (!matchesTitleInStream(text, movieTitles, false, context)) return false;
   if (!matchesMovieYearStrict(text, releaseYear, isUnreleased || Number(releaseYear) >= 2024)) return false;
 
   const directDigital = [
@@ -395,28 +462,23 @@ function matchesMovieDigitalRelease(text, releaseYear, sizeBytes, movieTitles = 
 
 function isFullSeasonPackText(title, season, totalSeasonEps = null) {
   if (!title) return false;
-  if (totalSeasonEps !== null && Number(totalSeasonEps) < 2) return false;
+  if (!totalSeasonEps || Number(totalSeasonEps) < 2) return false;
   const s = Number(season);
   const sFlex = s < 10 ? `(?:0?${s})` : `${s}`;
-  const endRangePattern = totalSeasonEps && Number(totalSeasonEps) >= 2
-    ? (Number(totalSeasonEps) < 10 ? `0?${Number(totalSeasonEps)}` : `${Number(totalSeasonEps)}`)
-    : `(?:0?[6-9]|1[0-9]|2[0-9]|30)`;
+  const endRangePattern = Number(totalSeasonEps) < 10 ? `0?${Number(totalSeasonEps)}` : `${Number(totalSeasonEps)}`;
 
-  return [
-    new RegExp(`(?<![a-z0-9])(?:s${sFlex}|season\\s*${sFlex})[\\s._-]*(?:complete|full|pack|all[\\s._-]*episodes)(?![0-9])`, "i"),
-    new RegExp(`(?<![a-z0-9])(?:s${sFlex}|season\\s*${sFlex})[\\s._-]*e?0?1[\\s._~-]+e?${endRangePattern}(?![0-9])`, "i"),
-    new RegExp(`(?<![a-z0-9])complete[\\s._-]*season[\\s._-]*${sFlex}(?![0-9])`, "i")
-  ].some((rx) => rx.test(title));
+  return new RegExp(`(?<![a-z0-9])(?:s${sFlex}|season\\s*${sFlex})[\\s._-]*e?0?1[\\s._~-]+e?${endRangePattern}(?![0-9])`, "i").test(title);
 }
 
-function matchesEpisodePattern(title, season, episode, absoluteEpisode = null, seriesTitles = [], sizeBytes = 0, isAnime = false, seriesMeta = {}) {
+// مطابقة صارمة لرقم الحلقة فقط (بدون قبول كلمات pack/complete المبهمة)
+function matchesEpisodePattern(title, season, episode, absoluteEpisode = null, seriesTitles = [], sizeBytes = 0, isAnime = false, context = null) {
   if (!title) return false;
   if (/(?<![a-z0-9])(?:sample|trailer|teaser|preview|soundtrack|ost|album|flac|mp3|360p|240p|0?1[\s._~-]+(?:170|100|50))(?![a-z0-9])|\.avi(?![a-z0-9])|трейлер/i.test(title)) {
     return false;
   }
   const hasVideo = /(?<![a-z0-9])(?:2160p|1080p|720p|480p|4k|web[\s._-]*dl|webdl|web[\s._-]*rip|webrip|blu[\s._-]*ray|hdtv|x264|x265|h264|h265|hevc|avc|10bit|aac|ddp|eac3)(?![a-z0-9])|\.(?:mkv|mp4)(?![a-z0-9])/i;
   if (!hasVideo.test(title) && sizeBytes < 120 * 1024 * 1024) return false;
-  if (!matchesTitleInStream(title, seriesTitles, true, seriesMeta)) return false;
+  if (!matchesTitleInStream(title, seriesTitles, true, context)) return false;
 
   const s = Number(season);
   const e = Number(episode);
@@ -429,7 +491,7 @@ function matchesEpisodePattern(title, season, episode, absoluteEpisode = null, s
     new RegExp(`(?<![a-z0-9])s${sFlex}(?:\\s*-\\s*|[-._\\s]+)e?${eFlex}(?![0-9]|p|bit|x)`, "i"),
     new RegExp(`(?<![a-z0-9])(?:season|part|cour)\\s*${sFlex}(?:\\s*-\\s*|[-._\\s]+)(?:ep?\\s*|episode\\s*)${eFlex}(?![0-9]|p|bit)`, "i"),
     new RegExp(`(?<![a-z0-9])s${sFlex}[\\s._-]*e${eFlex}[\\s._-]*e?0?${e + 1}(?![0-9])`, "i"),
-    new RegExp(`(?<![a-z0-9])(?:s${sFlex}|season\\s*${sFlex})[\\s._-]*(?:complete|full|pack|all[\\s._-]*episodes|e0?1[\\s._~-]+e?${eFlex})(?![0-9])`, "i")
+    new RegExp(`(?<![a-z0-9])(?:s${sFlex}|season\\s*${sFlex})[\\s._-]*e?0?1[\\s._~-]+e?${eFlex}(?![0-9])`, "i")
   ];
   if (prevEpFlex) {
     patterns.push(new RegExp(`(?<![a-z0-9])s${sFlex}[\\s._-]*e${prevEpFlex}[\\s._-]*e?${eFlex}(?![0-9]|p|bit)`, "i"));
@@ -484,7 +546,7 @@ async function fetchSourceStreamsWithRetry(src, endpoint) {
   return null;
 }
 
-async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnreleased, season, episode, absoluteEpisode, isAnime, totalSeasonEps, seriesMeta }) {
+async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnreleased, season, episode, absoluteEpisode, isAnime, totalSeasonEps, matchContext }) {
   if (!imdbId || EARLY_SOURCES.length === 0) return { found: false, isSeasonPack: false, hadSourceError: false };
 
   const endpoints = type === "series"
@@ -521,14 +583,14 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
             if (type === "series") {
               if (sizeBytes > 0 && sizeBytes < minSeriesBytes) continue;
               if (/(?<![a-z0-9])(?:cam|hdts|tsrip|telesync|hdcam|screener|workprint|telecine|hdrip)(?![a-z0-9])/i.test(text)) continue;
-              if (matchesEpisodePattern(text, season, episode, absoluteEpisode, candidateTitles, sizeBytes, isAnime, seriesMeta)) {
+              if (matchesEpisodePattern(text, season, episode, absoluteEpisode, candidateTitles, sizeBytes, isAnime, matchContext)) {
                 matchedAny = true;
                 if (isFullSeasonPackText(text, season, totalSeasonEps)) {
                   matchedPack = true;
                   break;
                 }
               }
-            } else if (matchesMovieDigitalRelease(text, releaseYear, sizeBytes, candidateTitles, isUnreleased)) {
+            } else if (matchesMovieDigitalRelease(text, releaseYear, sizeBytes, candidateTitles, isUnreleased, matchContext)) {
               matchedAny = true;
               break;
             }
@@ -558,7 +620,7 @@ async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
   if (lockState.status === "error") return { scanned: false, reason: "kv_read_error" };
 
   const existingLock = lockState.data;
-  if (existingLock && existingLock.filterVer === "strict-v3") {
+  if (existingLock && existingLock.filterVer === MOVIE_FILTER_VER) {
     return { scanned: false, reason: "already_locked" };
   }
 
@@ -591,13 +653,15 @@ async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
   const releaseYear = details.release_date ? parseInt(details.release_date.split("-")[0], 10) : 2026;
   const isUnreleased = Boolean(details.release_date && details.release_date > todayStr);
   const candidateTitles = getAllCandidateTitles(details, true);
+  const matchContext = buildWorkMatchContext(details, true);
 
   const check = await checkStreams({
     imdbId,
     type: "movie",
     releaseYear,
     candidateTitles,
-    isUnreleased
+    isUnreleased,
+    matchContext
   });
 
   if (check.found) {
@@ -608,8 +672,9 @@ async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
       textColor: isNewDigital ? "10b981" : "f43f5e",
       isDynamicEarly: !isNewDigital,
       isNewDigital,
+      verifiedByWorker: true,
       detectedAt: new Date().toISOString(),
-      filterVer: "strict-v3"
+      filterVer: MOVIE_FILTER_VER
     };
     await kvPutJson(lockKey, payload);
     const title = details.title || details.original_title || `Movie #${movieId}`;
@@ -645,21 +710,14 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
   if (lockState.status === "error") return { scanned: false, reason: "kv_read_error" };
 
   const existingLock = lockState.data;
-  if (existingLock && existingLock.isFullSeason && existingLock.seriesLockVer === "seq-v6") {
+  if (existingLock && existingLock.isFullSeason && existingLock.seriesLockVer === SERIES_LOCK_VER) {
     return { scanned: false, reason: "full_season_locked" };
   }
 
   const seasonObj = (details.seasons || []).find((s) => Number(s.season_number) === season);
   const totalSeasonEps = seasonObj && seasonObj.episode_count > 0 ? Number(seasonObj.episode_count) : null;
   const isAnime = details.original_language === "ja" && Array.isArray(details.genres) && details.genres.some((g) => g.id === 16);
-
-  const firstAirYear = details.first_air_date ? parseInt(details.first_air_date.split("-")[0], 10) : null;
-  const lastAirYear = details.last_air_date ? parseInt(details.last_air_date.split("-")[0], 10) : firstAirYear;
-  const seriesMeta = {
-    firstAirYear,
-    lastAirYear,
-    originCountries: Array.isArray(details.origin_country) ? details.origin_country : []
-  };
+  const matchContext = buildWorkMatchContext(details, false);
 
   let priorEps = 0;
   if (isAnime) {
@@ -678,13 +736,13 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
     absoluteEpisode: isAnime && priorEps > 0 ? priorEps + startEp : null,
     isAnime,
     totalSeasonEps,
-    seriesMeta
+    matchContext
   });
 
   if (!firstCheck.found) return { scanned: true, leak: false };
 
-  const oldMaxEp = existingLock?.maxEp ? Number(existingLock.maxEp) : startEp;
-  const oldIsFull = Boolean(existingLock?.isFullSeason);
+  const oldMaxEp = existingLock?.seriesLockVer === SERIES_LOCK_VER && existingLock?.maxEp ? Number(existingLock.maxEp) : startEp;
+  const oldIsFull = Boolean(existingLock?.seriesLockVer === SERIES_LOCK_VER && existingLock?.isFullSeason);
 
   const origStartEp = startEp;
   const canBeFullSeason = Boolean(totalSeasonEps && totalSeasonEps >= 2);
@@ -703,7 +761,7 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
         absoluteEpisode: isAnime && priorEps > 0 ? priorEps + ep : null,
         isAnime,
         totalSeasonEps,
-        seriesMeta
+        matchContext
       });
       if (!nextRes.found) break;
       highestEp = ep;
@@ -735,7 +793,7 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
   if (shouldLock) {
     const hasChanged =
       !existingLock ||
-      existingLock.seriesLockVer !== "seq-v6" ||
+      existingLock.seriesLockVer !== SERIES_LOCK_VER ||
       existingLock.label !== label ||
       Number(existingLock.startEp) !== origStartEp ||
       Number(existingLock.maxEp) !== finalMaxEp ||
@@ -751,7 +809,7 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
         startEp: origStartEp,
         maxEp: finalMaxEp,
         isFullSeason,
-        seriesLockVer: "seq-v6"
+        seriesLockVer: SERIES_LOCK_VER
       };
       await kvPutJson(seasonLockKey, payload);
       console.log(`🎯 LEAK UPDATED [Series]: ${title} -> ${label} (KV Written)`);
@@ -787,7 +845,7 @@ async function main() {
   const past14Days = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const next21Days = new Date(now.getTime() + 21 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
 
-  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan at ${startedAt}...`);
+  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan (v8.9.3) at ${startedAt}...`);
 
   const urls = [
     ...[1, 2, 3, 4].map((p) => ({
