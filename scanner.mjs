@@ -1,5 +1,5 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.9.3 (مصادر: Meteor + Torrentio + AnimeSub)
+// متوافق 100% مع هيكلية EARLY_KV في Cloudflare Worker v8.9.4 (مصادر: Meteor + Torrentio + AnimeSub)
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const MOVIE_FILTER_VER = "strict-v4";
@@ -227,7 +227,6 @@ function buildWorkMatchContext(details, isMovie) {
   };
 }
 
-// كشف رسائل الخطأ والتنبيه الوهمية (يتطلب url أو infoHash حقيقي فقط - بدون externalUrl)
 function isFakeNoticeStream(stream, text) {
   if (!stream || !text) return true;
   if (!stream.url && !stream.infoHash) return true;
@@ -338,7 +337,6 @@ function normalizeTitleForCompare(str, context = null, returnMeta = false) {
   return buildResult(clean, contextMismatch);
 }
 
-// مطابقة صارمة بالبادئة فقط (Prefix-Only) موحدة 100% مع worker.js للأفلام والمسلسلات
 function matchesTitleInStream(text, candidateTitles = [], isSeries = false, context = null) {
   const validTitles = candidateTitles.filter((t) => t && t.trim().length >= 2);
   if (validTitles.length === 0) return false;
@@ -470,7 +468,6 @@ function isFullSeasonPackText(title, season, totalSeasonEps = null) {
   return new RegExp(`(?<![a-z0-9])(?:s${sFlex}|season\\s*${sFlex})[\\s._-]*e?0?1[\\s._~-]+e?${endRangePattern}(?![0-9])`, "i").test(title);
 }
 
-// مطابقة صارمة لرقم الحلقة فقط (بدون قبول كلمات pack/complete المبهمة)
 function matchesEpisodePattern(title, season, episode, absoluteEpisode = null, seriesTitles = [], sizeBytes = 0, isAnime = false, context = null) {
   if (!title) return false;
   if (/(?<![a-z0-9])(?:sample|trailer|teaser|preview|soundtrack|ost|album|flac|mp3|360p|240p|0?1[\s._~-]+(?:170|100|50))(?![a-z0-9])|\.avi(?![a-z0-9])|трейлер/i.test(title)) {
@@ -781,7 +778,9 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
   let shouldLock = false;
 
   if (isFullSeason) {
-    label = origStartEp === 1 ? "الموسم كامل مبكراً" : `حلقات ${origStartEp}-${finalMaxEp} مبكرة`;
+    label = origStartEp === 1
+      ? "الموسم كامل مبكراً"
+      : (origStartEp >= finalMaxEp ? `حلقة ${finalMaxEp} مبكرة` : `حلقات ${origStartEp}-${finalMaxEp} مبكرة`);
     shouldLock = true;
   } else if (finalMaxEp > origStartEp) {
     label = `حلقات ${origStartEp}-${finalMaxEp} مبكرة`;
@@ -845,7 +844,7 @@ async function main() {
   const past14Days = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const next21Days = new Date(now.getTime() + 21 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
 
-  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan (v8.9.3) at ${startedAt}...`);
+  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan (v8.9.4) at ${startedAt}...`);
 
   const urls = [
     ...[1, 2, 3, 4].map((p) => ({
