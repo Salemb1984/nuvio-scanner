@@ -1,5 +1,5 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// v9.1.0: AIOStreams Stable (No Torrentio) + 180d Window + Korean/Asian Discovery + Auto-Upgrade to New Digital
+// v9.1.1: Block Blu-Ray/BDRip/[BD] for Unreleased Episodes + Basename-Only Deduplication Signature
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const MOVIE_FILTER_VER = "strict-v5";
@@ -160,6 +160,23 @@ async function kvPutJson(key, valueObj, ttlSeconds = KV_LOCK_TTL_SECONDS) {
   }
 }
 
+async function kvDelete(key) {
+  try {
+    const res = await fetch(`${KV_BASE_URL}/${encodeURIComponent(key)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${CF_API_TOKEN}` },
+      signal: AbortSignal.timeout(6000)
+    });
+    if (res.ok || res.status === 404) {
+      kvWritesCount++;
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function fetchTmdb(url) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -270,7 +287,6 @@ function extractFullStreamText(stream) {
     }
   }
   const filename = stream.behaviorHints?.filename || "";
-  // فصل كل حقل في سطر مستقل حتى يقرأ اسم الملف الأصلي في AIOStreams بنظافة تامة
   return [stream.name, stream.title, stream.description, filename, decodedUrl]
     .filter((v) => v && String(v).trim())
     .join("\n");
@@ -289,13 +305,31 @@ function extractStreamSizeBytes(stream, text) {
   return 0;
 }
 
+function extractBasenameOnly(rawPathOrTitle) {
+  if (!rawPathOrTitle) return "";
+  const cleanStr = String(rawPathOrTitle).trim();
+  const base = cleanStr.split(/[/\\]/).pop() || cleanStr;
+  return base.trim();
+}
+
 function buildStreamSignature(stream, sizeBytes) {
-  const filename = (stream?.behaviorHints?.filename || "").trim();
   const roundedMb = sizeBytes > 0 ? Math.round(sizeBytes / (20 * 1024 * 1024)) * 20 : 0;
 
-  // توحيد البصمة عبر اسم الملف + الحجم لمنع احتساب نفس الملف مرتين بين Meteor و AIOStreams
-  if (filename) {
-    const normFile = filename
+  let rawCandidate = extractBasenameOnly(stream?.behaviorHints?.filename || "");
+  if (!rawCandidate) {
+    const textLines = `${stream?.title || ""}\n${stream?.description || ""}`
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const videoLine = textLines.find((l) => /\.(?:mkv|mp4|avi|mov|ts|m2ts)(?:\s|$)/i.test(l));
+    if (videoLine) {
+      rawCandidate = extractBasenameOnly(videoLine);
+    }
+  }
+
+  // استخراج اسم الملف فقط بدون المجلد لتطابق البصمة بين AnimeSub و AIOStreams
+  if (rawCandidate) {
+    const normFile = rawCandidate
       .replace(/\.(?:mkv|mp4|avi|mov|ts|m2ts)$/i, "")
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "")
@@ -309,8 +343,9 @@ function buildStreamSignature(stream, sizeBytes) {
     return `hash:${String(stream.infoHash).toLowerCase().trim()}`;
   }
 
-  const fallbackName = (stream?.title || stream?.description || stream?.name || "")
-    .split(/\r?\n/)[0]
+  const fallbackName = extractBasenameOnly(
+    (stream?.title || stream?.description || stream?.name || "").split(/\r?\n/)[0]
+  )
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "")
     .slice(0, 64);
@@ -544,12 +579,17 @@ function isFullSeasonPackText(title, season, totalSeasonEps = null) {
   return new RegExp(`(?<![a-z0-9])(?:s${sFlex}|season\\s*${sFlex})[\\s._-]*e?0?1[\\s._~-]+e?${endRangePattern}(?![0-9])`, "i").test(title);
 }
 
-function matchesEpisodePattern(title, season, episode, absoluteEpisode = null, seriesTitles = [], sizeBytes = 0, isAnime = false, context = null) {
+function matchesEpisodePattern(title, season, episode, absoluteEpisode = null, seriesTitles = [], sizeBytes = 0, isAnime = false, context = null, isUnreleased = true) {
   if (!title) return false;
   if (/(?<![a-z0-9])(?:sample|trailer|teaser|preview|soundtrack|ost|album|flac|mp3|360p|240p)(?![a-z0-9])|\.avi(?![a-z0-9])|трейлер/i.test(title)) {
     return false;
   }
   if (isBatchOrArchivePack(title)) {
+    return false;
+  }
+
+  // حظر نسخ Blu-Ray / BDRip / [BD] للحلقات التي لم تُعرض بعد (air_date > today)
+  if (isUnreleased && /(?<![a-z0-9])(?:blu[\s._-]*ray|bluray|bd[\s._-]*rip|bdrip|br[\s._-]*rip|brrip|bdmv|bd[\s._-]*remux|bd)(?![a-z0-9])/i.test(title)) {
     return false;
   }
 
@@ -670,7 +710,7 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
             if (type === "series") {
               if (sizeBytes > 0 && sizeBytes < minSeriesBytes) continue;
               if (/(?<![a-z0-9])(?:cam|hdts|tsrip|telesync|hdcam|screener|workprint|telecine|hdrip)(?![a-z0-9])/i.test(text)) continue;
-              if (matchesEpisodePattern(text, season, episode, absoluteEpisode, candidateTitles, sizeBytes, isAnime, matchContext)) {
+              if (matchesEpisodePattern(text, season, episode, absoluteEpisode, candidateTitles, sizeBytes, isAnime, matchContext, Boolean(isUnreleased))) {
                 const sig = buildStreamSignature(stream, sizeBytes);
                 distinctSignatures.add(sig);
                 if (isFullSeasonPackText(text, season, totalSeasonEps)) {
@@ -708,7 +748,6 @@ async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
   if (lockState.status === "error") return { scanned: false, reason: "kv_read_error" };
 
   const existingLock = lockState.data;
-  // نتخطى فقط إذا كان مقفلاً بالفعل كـ "جديد رقمي" بنفس الإصدار؛ أما "نسخة مبكرة" فنعيد تقييمها للترقية
   if (existingLock && existingLock.filterVer === MOVIE_FILTER_VER && existingLock.isNewDigital) {
     return { scanned: false, reason: "already_new_digital" };
   }
@@ -753,7 +792,6 @@ async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
   });
 
   if (check.found) {
-    // ترقية ذكية إلى "جديد رقمي" عند توفر تاريخ رقمي رسمي أو نزول نسخ رسمية متعددة (حتى قبل تاريخ TMDB)
     const isOfficialDigitalDrop = check.officialRetailCount >= 2 || check.matchCount >= 3;
     const isNewDigital = (hasHomeRelease && earliestDigitalDate >= recentDigitalCutoffStr) || isOfficialDigitalDrop;
 
@@ -833,6 +871,7 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
     imdbId,
     type: "series",
     candidateTitles,
+    isUnreleased: true,
     season,
     episode: startEp,
     absoluteEpisode: isAnime && priorEps > 0 ? priorEps + startEp : null,
@@ -841,7 +880,14 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
     matchContext
   });
 
-  if (!firstCheck.found) return { scanned: true, leak: false };
+  if (!firstCheck.found) {
+    if (existingLock && !firstCheck.hadSourceError) {
+      await kvDelete(seasonLockKey);
+      const title = details.name || details.original_name || `Series #${tvId}`;
+      console.log(`🧹 CLEARED STALE LEAK [Series]: ${title} (S${season}E${startEp})`);
+    }
+    return { scanned: true, leak: false };
+  }
 
   const oldMaxEp = existingLock?.seriesLockVer === SERIES_LOCK_VER && existingLock?.maxEp ? Number(existingLock.maxEp) : startEp;
   const oldIsFull = Boolean(existingLock?.seriesLockVer === SERIES_LOCK_VER && existingLock?.isFullSeason);
@@ -858,6 +904,7 @@ async function scanSeries(tvId, todayStr, maxDateStr) {
         imdbId,
         type: "series",
         candidateTitles,
+        isUnreleased: true,
         season,
         episode: ep,
         absoluteEpisode: isAnime && priorEps > 0 ? priorEps + ep : null,
@@ -944,40 +991,33 @@ async function main() {
   const past21Days = new Date(now.getTime() - 21 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const next21Days = new Date(now.getTime() + 21 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
 
-  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan (v9.1.0 | Sources: ${EARLY_SOURCES.map((s) => s.name).join(", ")}) at ${startedAt}...`);
+  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan (v9.1.1 | Sources: ${EARLY_SOURCES.map((s) => s.name).join(", ")}) at ${startedAt}...`);
 
   const urls = [
-    // أفلام قادمة عالمياً (90 يوماً)
     ...[1, 2, 3, 4].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&primary_release_date.gte=${tomorrow}&primary_release_date.lte=${next90Days}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=popularity.desc&page=${p}`
     })),
-    // أفلام السينما العالمية في آخر 180 يوماً (متطابقة مع نافذة worker.js)
     ...[1, 2, 3, 4].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_release_type=2|3&release_date.gte=${past180Days}&release_date.lte=${today}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=popularity.desc&page=${p}`
     })),
-    // أفلام رقمية حديثة في آخر 21 يوماً
     ...[1, 2, 3].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_release_type=4|5|6&release_date.gte=${past21Days}&release_date.lte=${today}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=popularity.desc&page=${p}`
     })),
-    // مسار مخصص للأفلام الكورية الحديثة (آخر 180 يوماً + القادمة خلال 30 يوماً)
     ...[1, 2, 3].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_original_language=ko&primary_release_date.gte=${past180Days}&primary_release_date.lte=${next30Days}&sort_by=popularity.desc&page=${p}`
     })),
-    // مسار مخصص للأفلام الآسيوية (ياباني/صيني/تايلندي) في آخر 180 يوماً
     ...[1, 2].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_original_language=ja|zh|cn|th&primary_release_date.gte=${past180Days}&primary_release_date.lte=${today}&sort_by=popularity.desc&page=${p}`
     })),
-    // مسلسلات تعرض حالياً أو قادمة خلال 21 يوماً
     ...[1, 2, 3].map((p) => ({
       type: "series",
       url: `https://api.themoviedb.org/3/discover/tv?api_key=${TMDB_API_KEY}&air_date.gte=${today}&air_date.lte=${next21Days}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&without_genres=10763,10764,10767&sort_by=popularity.desc&page=${p}`
     })),
-    // مسار مخصص للمسلسلات الكورية والأنمي القادمة خلال 21 يوماً
     {
       type: "series",
       url: `https://api.themoviedb.org/3/discover/tv?api_key=${TMDB_API_KEY}&with_original_language=ko|ja&air_date.gte=${today}&air_date.lte=${next21Days}&without_genres=10763,10764,10767&sort_by=popularity.desc&page=1`
@@ -1019,7 +1059,7 @@ async function main() {
   await kvPutJson(
     heartbeatKey,
     {
-      version: "9.1.0",
+      version: "9.1.1",
       startedAt,
       finishedAt,
       ranAt: finishedAt,
