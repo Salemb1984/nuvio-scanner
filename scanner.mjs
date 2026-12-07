@@ -1,5 +1,5 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// v9.2.0: Protect Series Locks + 1-File Verified Series Leaks + Same-Day Premiere Full-Season Scan + 2024-2026 Korean/Asian Movie Coverage + Anti-429 Throttling
+// v9.2.1: Smart AnimeSub Routing (Anime Movies + All Series) + 5x Concurrency + 18s AIOStreams Timeout
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const MOVIE_FILTER_VER = "strict-v5";
@@ -73,7 +73,7 @@ function buildEarlySources() {
     sources.push({
       name: "Meteor",
       base: `https://meteorfortheweebs.midnightignite.me/${encodedMeteor}`,
-      timeoutMs: 14000
+      timeoutMs: 12000
     });
   }
 
@@ -84,7 +84,7 @@ function buildEarlySources() {
     sources.push({
       name: "AIOStreams",
       base: cleanAioBase,
-      timeoutMs: 25000
+      timeoutMs: 18000
     });
   }
 
@@ -92,7 +92,7 @@ function buildEarlySources() {
     sources.push({
       name: "AnimeSub",
       base: `https://animesub.duckdns.org/${encodeURIComponent(ANIMESUB_KEY.trim())}`,
-      timeoutMs: 14000
+      timeoutMs: 12000
     });
   }
 
@@ -487,7 +487,6 @@ function matchesMovieYearStrict(text, releaseYear, requireYear = false, isAsianO
   const yearsFound = String(text).match(/(?<![0-9])(?:19[5-9]\d|20[0-3]\d)(?![0-9])/g);
   if (!yearsFound || yearsFound.length === 0) return !requireYear;
 
-  // السماح بفارق سنتين للأفلام الكورية والآسيوية بسبب عروض المهرجانات السابقة للعرض التجاري
   const minAllowedYear = isAsianOrKorean ? targetYear - 2 : targetYear - 1;
   return yearsFound.some((rawMatch) => {
     const numY = Number(rawMatch);
@@ -504,7 +503,6 @@ function matchesMovieDigitalRelease(text, releaseYear, sizeBytes, movieTitles = 
 
   if (!matchesTitleInStream(text, movieTitles, false, context)) return false;
 
-  // عدم اشتراط وجود السنة في اسم الملف للأفلام الكورية والآسيوية
   const requireYear = !isAsianOrKorean && (isUnreleased || Number(releaseYear) >= 2024);
   if (!matchesMovieYearStrict(text, releaseYear, requireYear, isAsianOrKorean)) return false;
 
@@ -613,7 +611,7 @@ function matchesEpisodePattern(title, season, episode, absoluteEpisode = null, s
 
 async function fetchSourceStreamsWithRetry(src, endpoint) {
   const url = `${src.base}${endpoint}`;
-  const timeoutMs = src.timeoutMs || 14000;
+  const timeoutMs = src.timeoutMs || 12000;
   const maxAttempts = 2;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -624,7 +622,7 @@ async function fetchSourceStreamsWithRetry(src, endpoint) {
       });
       if (res.status === 429) {
         if (attempt + 1 < maxAttempts) {
-          await sleep(1500);
+          await sleep(1400);
           continue;
         }
         sourceStats[src.name].rateLimited++;
@@ -633,7 +631,7 @@ async function fetchSourceStreamsWithRetry(src, endpoint) {
       }
       if (!res.ok) {
         if (attempt + 1 < maxAttempts && res.status >= 500) {
-          await sleep(1000);
+          await sleep(900);
           continue;
         }
         sourceStats[src.name].errors++;
@@ -649,7 +647,7 @@ async function fetchSourceStreamsWithRetry(src, endpoint) {
         return null;
       }
       if (attempt + 1 < maxAttempts) {
-        await sleep(1000);
+        await sleep(900);
         continue;
       }
       sourceStats[src.name].errors++;
@@ -659,10 +657,18 @@ async function fetchSourceStreamsWithRetry(src, endpoint) {
   return null;
 }
 
-async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnreleased, isAsianOrKorean = false, season, episode, absoluteEpisode, isAnime, totalSeasonEps, matchContext }) {
+async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnreleased, isAsianOrKorean = false, isAnimeMovie = false, season, episode, absoluteEpisode, isAnime, totalSeasonEps, matchContext }) {
   if (!imdbId || EARLY_SOURCES.length === 0) {
     return { found: false, isSeasonPack: false, matchCount: 0, officialRetailCount: 0, hadSourceError: false };
   }
+
+  // توجيه ذكي: AnimeSub يُفحص لجميع المسلسلات ولأفلام الأنمي فقط، ويُستبعد عن الأفلام غير الأنمي لتسريع الفحص
+  const activeSources = EARLY_SOURCES.filter((src) => {
+    if (src.name === "AnimeSub") {
+      return type === "series" || Boolean(isAnimeMovie);
+    }
+    return true;
+  });
 
   const endpoints = type === "series"
     ? [`/stream/series/${imdbId}:${season}:${episode}.json`, ...(isAnime && absoluteEpisode && season > 1 ? [`/stream/series/${imdbId}:1:${absoluteEpisode}.json`] : [])]
@@ -677,7 +683,7 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
   const officialRetailSignatures = new Set();
 
   const tasks = [];
-  for (const src of EARLY_SOURCES) {
+  for (const src of activeSources) {
     for (const ep of endpoints) {
       tasks.push(
         (async () => {
@@ -767,6 +773,7 @@ async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
 
   const origLang = (details.original_language || "").toLowerCase();
   const isAsianOrKorean = ASIAN_LANGS.has(origLang);
+  const isAnimeMovie = origLang === "ja" && Array.isArray(details.genres) && details.genres.some((g) => g.id === 16);
   const releaseYear = details.release_date ? parseInt(details.release_date.split("-")[0], 10) : 2026;
   const isUnreleased = Boolean(details.release_date && details.release_date > todayStr);
 
@@ -784,11 +791,11 @@ async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
     candidateTitles,
     isUnreleased,
     isAsianOrKorean,
+    isAnimeMovie,
     matchContext
   });
 
   if (check.found) {
-    // الأفلام الصادرة منذ أكثر من 45 يوماً (مثل أفلام 2024-2025 الكورية) أو ذات البصمات الرسمية تُصنّف كـ "جديد رقمي"
     const isOlderReleasedMovieDigital = daysSinceRelease >= 45;
     const isOfficialDigitalDrop = check.officialRetailCount >= 2 || check.matchCount >= 3 || isOlderReleasedMovieDigital;
     const isNewDigital = (hasHomeRelease && earliestDigitalDate >= recentDigitalCutoffStr) || isOfficialDigitalDrop;
@@ -845,7 +852,6 @@ async function scanSeries(tvId, todayStr, past3DaysStr, maxDateStr) {
     season = Number(nextEp.season_number);
     startEp = Number(nextEp.episode_number);
   } else if (lastEp && lastEp.air_date && lastEp.air_date >= past3DaysStr && lastEp.air_date <= todayStr) {
-    // التقاط تسريبات المواسم الكاملة عند عرض الحلقة الأولى اليوم أو خلال آخر 3 أيام حتى لو لم تُضاف تواريخ باقي الحلقات في TMDB
     const sNum = Number(lastEp.season_number);
     const sObj = (details.seasons || []).find((s) => Number(s.season_number) === sNum);
     const totEps = sObj && sObj.episode_count > 0 ? Number(sObj.episode_count) : null;
@@ -895,7 +901,6 @@ async function scanSeries(tvId, todayStr, past3DaysStr, maxDateStr) {
     matchContext
   });
 
-  // عدم حذف القفل الحالي أبداً عند فشل الفحص أو التقييد اللحظي؛ انتهاء الصلاحية يتم في worker.js بعد البث الرسمي
   if (!firstCheck.found) {
     return { scanned: true, leak: false };
   }
@@ -982,11 +987,11 @@ async function runPool(items, concurrency, workerFn) {
   let idx = 0;
   const results = [];
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, async (_, workerIdx) => {
-    await sleep(workerIdx * 150); // توزيع البداية لتفادي التقييد اللحظي 429
+    await sleep(workerIdx * 100);
     while (idx < items.length) {
       const current = idx++;
       results[current] = await workerFn(items[current]);
-      await sleep(120);
+      await sleep(60);
     }
   });
   await Promise.all(workers);
@@ -1006,45 +1011,37 @@ async function main() {
   const past3Days = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const next21Days = new Date(now.getTime() + 21 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
 
-  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan (v9.2.0 | Sources: ${EARLY_SOURCES.map((s) => s.name).join(", ")}) at ${startedAt}...`);
+  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan (v9.2.1 | Sources: ${EARLY_SOURCES.map((s) => s.name).join(", ")}) at ${startedAt}...`);
 
   const urls = [
-    // أفلام قادمة عالمياً (90 يوماً)
     ...[1, 2, 3, 4].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&primary_release_date.gte=${tomorrow}&primary_release_date.lte=${next90Days}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=popularity.desc&page=${p}`
     })),
-    // أفلام السينما العالمية في آخر 180 يوماً
     ...[1, 2, 3, 4].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_release_type=2|3&release_date.gte=${past180Days}&release_date.lte=${today}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=popularity.desc&page=${p}`
     })),
-    // أفلام رقمية حديثة في آخر 21 يوماً
     ...[1, 2, 3].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_release_type=4|5|6&release_date.gte=${past21Days}&release_date.lte=${today}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=popularity.desc&page=${p}`
     })),
-    // مسار موسّع للأفلام الكورية (2024 - 2026) بالأكثر شعبية
     ...[1, 2, 3, 4, 5].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_original_language=ko&primary_release_date.gte=2024-01-01&primary_release_date.lte=${next30Days}&sort_by=popularity.desc&page=${p}`
     })),
-    // مسار أحدث الإصدارات الكورية زمنياً
     ...[1, 2].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_original_language=ko&primary_release_date.gte=${past180Days}&primary_release_date.lte=${today}&sort_by=primary_release_date.desc&page=${p}`
     })),
-    // مسار موسّع للأفلام الآسيوية (ياباني/صيني/تايلندي 2024 - 2026)
     ...[1, 2, 3].map((p) => ({
       type: "movie",
       url: `https://api.themoviedb.org/3/discover/movie?api_key=${TMDB_API_KEY}&with_original_language=ja|zh|cn|th&primary_release_date.gte=2024-01-01&primary_release_date.lte=${today}&sort_by=popularity.desc&page=${p}`
     })),
-    // مسلسلات تعرض حالياً (منذ 3 أيام) أو قادمة خلال 21 يوماً
     ...[1, 2, 3].map((p) => ({
       type: "series",
       url: `https://api.themoviedb.org/3/discover/tv?api_key=${TMDB_API_KEY}&air_date.gte=${past3Days}&air_date.lte=${next21Days}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&without_genres=10763,10764,10767&sort_by=popularity.desc&page=${p}`
     })),
-    // مسار مخصص للمسلسلات الكورية والأنمي (منذ 3 أيام وحتى 21 يوماً قادمة)
     ...[1, 2].map((p) => ({
       type: "series",
       url: `https://api.themoviedb.org/3/discover/tv?api_key=${TMDB_API_KEY}&with_original_language=ko|ja&air_date.gte=${past3Days}&air_date.lte=${next21Days}&without_genres=10763,10764,10767&sort_by=popularity.desc&page=${p}`
@@ -1065,8 +1062,8 @@ async function main() {
 
   console.log(`📋 Collected ${movieIds.size} unique movies & ${seriesIds.size} unique series to check.`);
 
-  const movieResults = await runPool([...movieIds], 3, (id) => scanMovie(id, today, past21Days));
-  const seriesResults = await runPool([...seriesIds], 3, (id) => scanSeries(id, today, past3Days, next21Days));
+  const movieResults = await runPool([...movieIds], 5, (id) => scanMovie(id, today, past21Days));
+  const seriesResults = await runPool([...seriesIds], 5, (id) => scanSeries(id, today, past3Days, next21Days));
 
   const all = [...movieResults, ...seriesResults].filter(Boolean);
   const scannedCount = all.filter((r) => r.scanned).length;
@@ -1086,7 +1083,7 @@ async function main() {
   await kvPutJson(
     heartbeatKey,
     {
-      version: "9.2.0",
+      version: "9.2.1",
       startedAt,
       finishedAt,
       ranAt: finishedAt,
