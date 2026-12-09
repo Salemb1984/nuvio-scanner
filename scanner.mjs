@@ -1,11 +1,11 @@
 // Nuvio Ultimate Cinematic Pro - Independent Cloud Leak & New Digital Release Scanner (GitHub Actions)
-// v9.2.1: Smart AnimeSub Routing (Anime Movies + All Series) + 5x Concurrency + 18s AIOStreams Timeout
+// v9.3.0: Remove Meteor Completely (AIOStreams Stable + AnimeSub Only) + Auto-Purge False Meteor Early Locks + Block SemiClean/MD/LD
 
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const MOVIE_FILTER_VER = "strict-v5";
 const SERIES_LOCK_VER = "seq-v8";
 const MIN_MOVIE_MATCHES = 1;
-const MIN_SERIES_MATCHES = 1; // ملف واحد موثّق يكفي بعد تشديد حظر Blu-Ray وحزم Batch
+const MIN_SERIES_MATCHES = 1;
 const KV_LOCK_TTL_SECONDS = 7776000; // 90 يوماً
 const SCANNER_HEARTBEAT_TTL_SECONDS = 604800; // 7 أيام
 const EXCLUDED_INDIAN_LANGS = new Set(["hi", "ta", "ml", "te", "kn", "mr", "bn", "pa", "gu", "or", "as"]);
@@ -18,7 +18,6 @@ const COUNTRY_TOKEN_TO_ISO = {
 
 const {
   TMDB_API_KEY,
-  TORBOX_API_KEY,
   AIOSTREAMS_URL,
   ANIMESUB_KEY,
   CF_ACCOUNT_ID,
@@ -33,49 +32,8 @@ if (!TMDB_API_KEY || !CF_ACCOUNT_ID || !CF_KV_NAMESPACE_ID || !CF_API_TOKEN) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function toBase64Url(str) {
-  return Buffer.from(str, "utf8")
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
-}
-
 function buildEarlySources() {
   const sources = [];
-
-  if (TORBOX_API_KEY && TORBOX_API_KEY.trim()) {
-    const meteorConfig = {
-      services: [{ name: "torbox", apiKey: TORBOX_API_KEY.trim() }],
-      cachedOnly: true,
-      skipReleaseFilter: true,
-      removeTrash: false,
-      removeSamples: false,
-      allowAdult: false,
-      exclude3D: false,
-      enableSeaDex: false,
-      showYourMedia: false,
-      yourMediaLegacyMode: false,
-      minSeeders: 0,
-      maxResults: 0,
-      maxPerResolution: 0,
-      resolutions: [],
-      preferredLangs: ["ar"],
-      languages: [],
-      excludedLangs: [],
-      resultFormat: ["title", "quality", "size", "audio", "sublang", "audiolang"],
-      languageFormat: "flags",
-      sortOrder: ["yourmedia", "language", "resolution", "quality", "score", "size", "cached", "seadex", "seeders", "pack", "hdr", "codec"],
-      allowP2P: false,
-      excludedSources: []
-    };
-    const encodedMeteor = toBase64Url(JSON.stringify(meteorConfig));
-    sources.push({
-      name: "Meteor",
-      base: `https://meteorfortheweebs.midnightignite.me/${encodedMeteor}`,
-      timeoutMs: 12000
-    });
-  }
 
   if (AIOSTREAMS_URL && AIOSTREAMS_URL.trim()) {
     const cleanAioBase = AIOSTREAMS_URL.trim()
@@ -84,7 +42,7 @@ function buildEarlySources() {
     sources.push({
       name: "AIOStreams",
       base: cleanAioBase,
-      timeoutMs: 18000
+      timeoutMs: 20000
     });
   }
 
@@ -100,6 +58,11 @@ function buildEarlySources() {
 }
 
 const EARLY_SOURCES = buildEarlySources();
+
+if (EARLY_SOURCES.length === 0) {
+  console.error("❌ No stream sources configured (check AIOSTREAMS_URL and ANIMESUB_KEY secrets).");
+  process.exit(1);
+}
 
 const sourceStats = Object.fromEntries(
   EARLY_SOURCES.map((s) => [s.name, { ok: 0, errors: 0, rateLimited: 0, timeouts: 0 }])
@@ -152,6 +115,23 @@ async function kvPutJson(key, valueObj, ttlSeconds = KV_LOCK_TTL_SECONDS) {
       signal: AbortSignal.timeout(6000)
     });
     if (res.ok) {
+      kvWritesCount++;
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function kvDelete(key) {
+  try {
+    const res = await fetch(`${KV_BASE_URL}/${encodeURIComponent(key)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${CF_API_TOKEN}` },
+      signal: AbortSignal.timeout(6000)
+    });
+    if (res.ok || res.status === 404) {
       kvWritesCount++;
       return true;
     }
@@ -253,7 +233,6 @@ function isFakeNoticeStream(stream, text) {
     /nothing\s+to\s+stream/i,
     /once\s+releases\s+appear/i,
     /will\s+pick\s+it\s+up\s+automatically/i,
-    /donate\s+to\s+meteor/i,
     /issues\s+affecting\s+addon/i,
     /no\s+streams\s+found/i
   ];
@@ -498,7 +477,7 @@ function matchesMovieDigitalRelease(text, releaseYear, sizeBytes, movieTitles = 
   if (!text) return false;
   if (sizeBytes > 0 && sizeBytes < 900 * 1024 * 1024) return false;
 
-  const camNoise = /(?<![a-z0-9])(?:cam|hdcam|camrip|cam[\s._-]*rip|hqcam|newcam|clean[\s._-]*cam|hdts|tsrip|telesync|tele[\s._-]*sync|telecine|scr|screener|dvdscr|workprint|line[\s._-]*audio|clean[\s._-]*audio|mic[\s._-]*dubbed|soundtrack|ost|album|flac|mp3|trailer|teaser|sample|preview)(?![a-z0-9])|(?<![a-z0-9])ts[\s._-]+(?:1080p|720p|480p|x264|x265|hevc|aac|ac3|rip)(?![a-z0-9])|трейлер/i;
+  const camNoise = /(?<![a-z0-9])(?:cam|hdcam|camrip|cam[\s._-]*rip|hqcam|newcam|semi[\s._-]*clean|clean[\s._-]*cam|hdts|tsrip|telesync|tele[\s._-]*sync|telecine|scr|screener|dvdscr|workprint|line[\s._-]*audio|clean[\s._-]*audio|mic[\s._-]*dubbed|md|ld|soundtrack|ost|album|flac|mp3|trailer|teaser|sample|preview|tlr)(?![a-z0-9])|(?<![a-z0-9])ts[\s._-]+(?:1080p|720p|480p|x264|x265|hevc|aac|ac3|rip)(?![a-z0-9])|трейлер/i;
   if (camNoise.test(text)) return false;
 
   if (!matchesTitleInStream(text, movieTitles, false, context)) return false;
@@ -574,7 +553,6 @@ function matchesEpisodePattern(title, season, episode, absoluteEpisode = null, s
     return false;
   }
 
-  // حظر نسخ Blu-Ray / BDRip / [BD] للحلقات التي لم تُعرض بعد (air_date > today)
   if (isUnreleased && /(?<![a-z0-9])(?:blu[\s._-]*ray|bluray|bd[\s._-]*rip|bdrip|br[\s._-]*rip|brrip|bdmv|bd[\s._-]*remux|bd)(?![a-z0-9])/i.test(title)) {
     return false;
   }
@@ -611,7 +589,7 @@ function matchesEpisodePattern(title, season, episode, absoluteEpisode = null, s
 
 async function fetchSourceStreamsWithRetry(src, endpoint) {
   const url = `${src.base}${endpoint}`;
-  const timeoutMs = src.timeoutMs || 12000;
+  const timeoutMs = src.timeoutMs || 14000;
   const maxAttempts = 2;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -662,7 +640,6 @@ async function checkStreams({ imdbId, type, releaseYear, candidateTitles, isUnre
     return { found: false, isSeasonPack: false, matchCount: 0, officialRetailCount: 0, hadSourceError: false };
   }
 
-  // توجيه ذكي: AnimeSub يُفحص لجميع المسلسلات ولأفلام الأنمي فقط، ويُستبعد عن الأفلام غير الأنمي لتسريع الفحص
   const activeSources = EARLY_SOURCES.filter((src) => {
     if (src.name === "AnimeSub") {
       return type === "series" || Boolean(isAnimeMovie);
@@ -828,6 +805,11 @@ async function scanMovie(movieId, todayStr, recentDigitalCutoffStr) {
     const tag = upgradedFromEarly ? "UPGRADED -> NEW DIGITAL" : (isNewDigital ? "NEW DIGITAL" : "EARLY LEAK");
     console.log(`🎯 DETECTED [Movie - ${tag} | files=${check.matchCount}, retail=${check.officialRetailCount}]: ${title} (${releaseYear})`);
     return { scanned: true, leak: true };
+  } else if (existingLock && !existingLock.isNewDigital && !check.hadSourceError) {
+    // تنظيف أقفال Meteor الخاطئة إذا أكد AIOStreams عدم وجود أي نسخة رقمية
+    await kvDelete(lockKey);
+    const title = details.title || details.original_title || `Movie #${movieId}`;
+    console.log(`🧹 CLEARED FALSE EARLY LEAK [Movie]: ${title} (${releaseYear})`);
   }
 
   return { scanned: true, leak: false };
@@ -1011,7 +993,7 @@ async function main() {
   const past3Days = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const next21Days = new Date(now.getTime() + 21 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
 
-  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan (v9.2.1 | Sources: ${EARLY_SOURCES.map((s) => s.name).join(", ")}) at ${startedAt}...`);
+  console.log(`🚀 Starting Nuvio Cloud Leak & New Digital Scan (v9.3.0 | Sources: ${EARLY_SOURCES.map((s) => s.name).join(", ")}) at ${startedAt}...`);
 
   const urls = [
     ...[1, 2, 3, 4].map((p) => ({
@@ -1083,7 +1065,7 @@ async function main() {
   await kvPutJson(
     heartbeatKey,
     {
-      version: "9.2.1",
+      version: "9.3.0",
       startedAt,
       finishedAt,
       ranAt: finishedAt,
