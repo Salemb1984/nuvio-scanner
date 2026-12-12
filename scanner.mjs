@@ -1,13 +1,13 @@
 /**
- * Nuvio Ultimate Cinematic Pro — External Scanner v9.3.1
- * Pure AIOStreams Stable Source of Truth (Zero AnimeSub / Zero Meteor / Zero Torrentio)
- * Rate-Limit Pacer + Adaptive Backoff + Orphan KV Cleanup + Strict Episode Matching
+ * Nuvio Ultimate Cinematic Pro — External Scanner v9.3.2
+ * Pure AIOStreams Stable Source of Truth (Playable URL Parity + Strict Short-Title Match)
+ * Safe Active-Lock Audit Log + Filter Upgrade (strict-v7 / seq-v10)
  */
 
-const SCANNER_VERSION = "9.3.1";
+const SCANNER_VERSION = "9.3.2";
 const LOCK_NAMESPACE = "v-lock-kv-v1";
-const MOVIE_FILTER_VER = "strict-v6";
-const SERIES_LOCK_VER = "seq-v9";
+const MOVIE_FILTER_VER = "strict-v7";
+const SERIES_LOCK_VER = "seq-v10";
 const NEW_DIGITAL_TTL_DAYS = 21;
 
 const CONCURRENCY = 2;
@@ -70,9 +70,21 @@ const stats = {
   kvDeletes: 0
 };
 
+const activeSeriesReport = [];
+const activeMoviesReport = [];
+
 function recordAioError(code) {
   stats.aioErrors++;
   stats.aioErrorCodes[code] = (stats.aioErrorCodes[code] || 0) + 1;
+}
+
+function sanitizeLogSnippet(text) {
+  if (!text) return "";
+  return String(text)
+    .replace(/https?:\/\/\S+/gi, "[url]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 90);
 }
 
 // -------------------- Global AIOStreams Rate-Limit Pacer --------------------
@@ -250,7 +262,6 @@ async function fetchAioStreams(mediaType, streamId) {
         return { fetchOk: true, streams };
       }
 
-      // 404 يعني لا توجد روابط لهذا العمل — رد طبيعي وليس خطأ اتصال
       if (res.status === 404) {
         return { fetchOk: true, streams: [] };
       }
@@ -266,7 +277,6 @@ async function fetchAioStreams(mediaType, streamId) {
         triggerAioCooldown(backoffMs);
         if (attempt < MAX_AIO_RETRIES) continue;
       } else {
-        // أخطاء 4xx غير القابلة لإعادة المحاولة (مثل 400/401/403)
         break;
       }
     } catch (err) {
@@ -296,6 +306,10 @@ const WORD_NUM_MAP = new Map([
   ["six", "6"], ["seven", "7"], ["eight", "8"], ["nine", "9"], ["ten", "10"]
 ]);
 
+function escapeRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function normalizeTitleForCompare(str) {
   if (!str) return "";
   const cleaned = String(str)
@@ -324,6 +338,23 @@ function extractStreamText(stream) {
   return parts.filter(Boolean).join("\n");
 }
 
+function extractStreamSampleName(stream, rawText) {
+  if (stream?.behaviorHints?.filename) {
+    return sanitizeLogSnippet(stream.behaviorHints.filename);
+  }
+  const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const bestLine = lines.find((l) => l.length >= 12) || lines[0] || "";
+  return sanitizeLogSnippet(bestLine);
+}
+
+function hasPlayableStreamUrl(stream) {
+  if (!stream || typeof stream.url !== "string") return false;
+  const u = stream.url.trim();
+  if (!/^https?:\/\//i.test(u)) return false;
+  if (/\b(donate|ko-fi|patreon|discord\.gg)\b/i.test(u)) return false;
+  return true;
+}
+
 function parseSizeGb(text) {
   if (!text) return null;
   const matches = [...text.matchAll(/(\d+(?:\.\d+)?)\s*(tb|tib|gb|gib|mb|mib)\b/gi)];
@@ -344,6 +375,9 @@ function parseSizeGb(text) {
 const BLOCKED_CONTENT_REGEX =
   /\b(cam|camrip|hdcam|hd-cam|ts|hdts|hd-ts|telesync|telecine|tc|hdtc|screener|scr|dvdscr|bdscr|r5|workprint|wp|dcprip|dcp|semiclean|semi-clean|clean[\s._-]?audio|line[\s._-]?audio|hc|hardcoded|korsub|hcsub|1xbet|betting|casino|slot|trailer|teaser|sample|featurette|preview|bitmagnet|3d|fs3d|hsbs|sbs|hou|half-sbs|half-ou)\b|трейлер/i;
 
+const UNCACHED_OR_NOTICE_REGEX =
+  /\b(uncached|not[\s._-]?cached|download[\s._-]?to[\s._-]?debrid|no[\s._-]?results|still[\s._-]?searching|support[\s._-]?the[\s._-]?project|donate|ko-fi|patreon|invalid[\s._-]?api|unauthorized|configure[\s._-]?addon|p2p)\b|⏳/i;
+
 const GENERIC_FAKE_FILENAME_REGEX =
   /(?:^|[\\/])(video|movie|film|sample|trailer|teaser)\.(mkv|mp4|avi|mov|ts)$/i;
 
@@ -359,10 +393,13 @@ const STRONG_UNRELEASED_SOURCE_REGEX =
 const YTS_REGEX = /\b(yts|yify)\b/i;
 
 function isBlockedStream(stream, rawText, originalLang = "en") {
+  // اشتراط وجود رابط بث مباشر صالح للتشغيل في Nuvio (استبعاد P2P والإشعارات)
+  if (!hasPlayableStreamUrl(stream)) return true;
+  if (UNCACHED_OR_NOTICE_REGEX.test(rawText)) return true;
+  if (BLOCKED_CONTENT_REGEX.test(rawText)) return true;
+
   const filename = (stream?.behaviorHints?.filename || "").trim();
   const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-
-  if (BLOCKED_CONTENT_REGEX.test(rawText)) return true;
 
   if (filename && GENERIC_FAKE_FILENAME_REGEX.test(filename)) return true;
   for (const line of lines) {
@@ -411,16 +448,44 @@ function collectCandidateTitles(details, isMovie) {
   return [...set];
 }
 
-function doesStreamMatchTitle(normStreamText, candidateTitles) {
-  if (!normStreamText || candidateTitles.length === 0) return false;
+const ALLOWED_POST_SHORT_TITLE_TOKENS =
+  "(?:19\\d{2}|20\\d{2}|\\d{1,2}|s\\d{1,2}(?:e\\d{1,3})?|\\d{1,2}x\\d{1,3}|season|ep|episode|e\\d{1,3}|part|us|uk|kr|jp|au|ca|2160p|1080p|720p|480p|4k|uhd|fhd|hd|web|webdl|webrip|bluray|bdrip|brrip|remux|hdrip|amzn|nf|netflix|dsnp|atvp|hmax|itunes|h264|h265|x264|x265|hevc|avc|mkv|mp4|avi|complete|full|batch|multi|dual|eng|kor)";
+
+function doesStreamMatchTitle(rawText, candidateTitles, filename = "") {
+  if (!rawText || candidateTitles.length === 0) return false;
+  const normStreamText = normalizeTitleForCompare(rawText);
   const paddedStream = ` ${normStreamText} `;
 
+  const rawLines = [
+    ...(filename ? [filename] : []),
+    ...rawText.split(/\r?\n/)
+  ]
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => l.replace(/^(?:\s*\[[^\]]*\]\s*)+/, ""))
+    .map((l) => normalizeTitleForCompare(l))
+    .filter(Boolean);
+
   for (const cand of candidateTitles) {
+    const words = cand.split(" ").filter(Boolean);
+
+    // للعناوين المكونة من كلمة واحدة (مثل Gift / From / Us): نمنع المطابقة الجزئية داخل عناوين أطول
+    if (words.length === 1) {
+      const strictSingleRe = new RegExp(
+        `^${escapeRegex(cand)}(?:$|\\s+${ALLOWED_POST_SHORT_TITLE_TOKENS}\\b)`,
+        "i"
+      );
+      if (rawLines.some((line) => strictSingleRe.test(line))) {
+        return true;
+      }
+      continue;
+    }
+
     if (paddedStream.includes(` ${cand} `)) {
       return true;
     }
 
-    const tokens = cand.split(" ").filter((t) => t.length >= 2 || /^\d+$/.test(t));
+    const tokens = words.filter((t) => t.length >= 2 || /^\d+$/.test(t));
     if (tokens.length >= 3) {
       let searchPos = 0;
       let allFoundInOrder = true;
@@ -463,6 +528,7 @@ function evaluateMovieStreams(streams, details, isUnreleased) {
   const distinctValidSigs = new Set();
   let strongUnreleasedCount = 0;
   let validTotal = 0;
+  let sampleName = "";
 
   for (const stream of streams) {
     const rawText = extractStreamText(stream);
@@ -476,8 +542,9 @@ function evaluateMovieStreams(streams, details, isUnreleased) {
     const minGb = isUnreleased ? 0.9 : 0.7;
     if (sizeGb !== null && (sizeGb < minGb || sizeGb > 120)) continue;
 
-    const normText = normalizeTitleForCompare(rawText);
-    if (!doesStreamMatchTitle(normText, candidateTitles)) continue;
+    if (!doesStreamMatchTitle(rawText, candidateTitles, stream?.behaviorHints?.filename || "")) {
+      continue;
+    }
 
     const streamYears = extractYearsFromText(rawText);
     if (releaseYear && streamYears.length > 0) {
@@ -495,6 +562,7 @@ function evaluateMovieStreams(streams, details, isUnreleased) {
     if (!distinctValidSigs.has(sig)) {
       distinctValidSigs.add(sig);
       validTotal++;
+      if (!sampleName) sampleName = extractStreamSampleName(stream, rawText);
       if (STRONG_UNRELEASED_SOURCE_REGEX.test(rawText)) {
         strongUnreleasedCount++;
       }
@@ -503,13 +571,14 @@ function evaluateMovieStreams(streams, details, isUnreleased) {
 
   if (isUnreleased) {
     const passed = distinctValidSigs.size >= 2 && strongUnreleasedCount >= 1;
-    return { passed, distinctCount: distinctValidSigs.size, validTotal };
+    return { passed, distinctCount: distinctValidSigs.size, validTotal, sampleName };
   }
 
   return {
     passed: distinctValidSigs.size >= 1,
     distinctCount: distinctValidSigs.size,
-    validTotal
+    validTotal,
+    sampleName
   };
 }
 
@@ -517,15 +586,12 @@ function matchesSeasonEpisode(rawText, season, episode) {
   const s2 = String(season).padStart(2, "0");
   const e2 = String(episode).padStart(2, "0");
 
-  // مطابقة مباشرة: S01E05 / S1E5
   const directRe = new RegExp(`\\bS0?${season}[\\s._-]*E0?${episode}(?!\\d)`, "i");
   if (directRe.test(rawText)) return true;
 
-  // صيغة 1x05
   const xRe = new RegExp(`\\b0?${season}x0?${episode}(?!\\d)`, "i");
   if (xRe.test(rawText)) return true;
 
-  // حزم متعددة الحلقات بنطاق صريح: S01E05E06 أو S01E04-E08 أو S01E04-08
   const rangeRe = new RegExp(`\\bS0?${season}E(\\d{1,3})\\s*(?:-|to|E)\\s*E?(\\d{1,3})\\b`, "gi");
   for (const m of rawText.matchAll(rangeRe)) {
     const start = parseInt(m[1], 10);
@@ -533,14 +599,12 @@ function matchesSeasonEpisode(rawText, season, episode) {
     if (episode >= start && episode <= end) return true;
   }
 
-  // حزمة موسم كامل فقط عند التصريح الواضح بـ Complete / Full / Batch (لمنع إيجابيات كاذبة في المسلسلات الأسبوعية)
   const hasSpecificEp = /\bS\d{1,2}E\d{1,3}\b|\b\d{1,2}x\d{1,3}\b/i.test(rawText);
   if (!hasSpecificEp && /\b(complete|full[\s._-]?season|batch|all[\s._-]?episodes)\b/i.test(rawText)) {
     const packRe = new RegExp(`\\b(?:S0?${season}|Season[\\s._-]*0?${season})\\b`, "i");
     if (packRe.test(rawText)) return true;
   }
 
-  // صيغة الأنمي للموسم الأول فقط
   if (season === 1) {
     const animeEpRe = new RegExp(`(?:\\s-\\s|\\bEp\\.?\\s*|\\bEpisode\\s+)0?${episode}(?!\\d)`, "i");
     if (animeEpRe.test(rawText) && !new RegExp(`\\bS0?[2-9]\\b`, "i").test(rawText)) {
@@ -556,6 +620,7 @@ function matchesSeasonEpisode(rawText, season, episode) {
 function evaluateSeriesEpisodeStreams(streams, details, season, episode) {
   const candidateTitles = collectCandidateTitles(details, false);
   const origLang = details.original_language || "en";
+  const firstAirYear = details.first_air_date ? parseInt(details.first_air_date.slice(0, 4), 10) : null;
   const isAnimation =
     Array.isArray(details.genres) && details.genres.some((g) => Number(g.id) === 16);
   const minGb = isAnimation ? 0.08 : 0.12;
@@ -572,13 +637,22 @@ function evaluateSeriesEpisodeStreams(streams, details, season, episode) {
 
     if (!matchesSeasonEpisode(rawText, season, episode)) continue;
 
-    const normText = normalizeTitleForCompare(rawText);
-    if (!doesStreamMatchTitle(normText, candidateTitles)) continue;
+    if (!doesStreamMatchTitle(rawText, candidateTitles, stream?.behaviorHints?.filename || "")) {
+      continue;
+    }
 
-    return true;
+    // رفض الملفات التي تحمل سنة أقدم من بداية المسلسل بأكثر من سنة
+    if (firstAirYear) {
+      const streamYears = extractYearsFromText(rawText);
+      if (streamYears.length > 0 && streamYears.every((y) => y < firstAirYear - 1)) {
+        continue;
+      }
+    }
+
+    return { matched: true, sampleName: extractStreamSampleName(stream, rawText) };
   }
 
-  return false;
+  return { matched: false, sampleName: "" };
 }
 
 // -------------------- TMDB Discovery & Candidate Builders --------------------
@@ -739,7 +813,7 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
     if (existingLock) {
       await kvDelete(fullKey);
       stats.purgedStaleLocks++;
-      console.log(`[PURGED MOVIE] ${details.title} (${imdbId}) — no valid streams in AIOStreams Stable`);
+      console.log(`[PURGED MOVIE] ${details.title} (${imdbId}) — no playable streams in AIOStreams Stable`);
     }
     return;
   }
@@ -751,6 +825,13 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
     existingLock && existingLock.isNewDigital === isNewDigital && existingLock.detectedAt
       ? existingLock.detectedAt
       : now.toISOString();
+
+  activeMoviesReport.push({
+    title: details.title,
+    imdbId,
+    label,
+    sample: evalRes.sampleName
+  });
 
   if (
     existingLock &&
@@ -781,7 +862,7 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
   if (saved) {
     if (isNewDigital) stats.moviesLockedNewDigital++;
     else stats.moviesLockedEarly++;
-    console.log(`[LOCKED MOVIE] ${details.title} (${imdbId}) => ${label} (${evalRes.distinctCount} releases)`);
+    console.log(`[LOCKED MOVIE] ${details.title} (${imdbId}) => ${label} | ${evalRes.sampleName}`);
   }
 }
 
@@ -851,6 +932,7 @@ async function processSeries(tvId, existingLockMap, now, todayStr) {
   stats.seriesScanned++;
 
   const foundEarlyEps = [];
+  let firstSampleName = "";
   let hadNetworkFailure = false;
   let consecutiveMisses = 0;
 
@@ -860,9 +942,10 @@ async function processSeries(tvId, existingLockMap, now, todayStr) {
       hadNetworkFailure = true;
       break;
     }
-    const matched = evaluateSeriesEpisodeStreams(streams, details, activeSeason, epNum);
-    if (matched) {
+    const evalEp = evaluateSeriesEpisodeStreams(streams, details, activeSeason, epNum);
+    if (evalEp.matched) {
       foundEarlyEps.push(epNum);
+      if (!firstSampleName) firstSampleName = evalEp.sampleName;
       consecutiveMisses = 0;
     } else {
       consecutiveMisses++;
@@ -874,7 +957,7 @@ async function processSeries(tvId, existingLockMap, now, todayStr) {
     if (!hadNetworkFailure && existingLock) {
       await kvDelete(fullKey);
       stats.purgedStaleLocks++;
-      console.log(`[PURGED SERIES] ${details.name} S${activeSeason} (${imdbId}) — no early episodes in AIOStreams Stable`);
+      console.log(`[PURGED SERIES] ${details.name} S${activeSeason} (${imdbId}) — no playable early episodes`);
     }
     return;
   }
@@ -889,6 +972,14 @@ async function processSeries(tvId, existingLockMap, now, todayStr) {
     : startEp >= maxEp
       ? `حلقة ${maxEp} مبكرة`
       : `حلقات ${startEp}-${maxEp} مبكرة`;
+
+  activeSeriesReport.push({
+    title: details.name,
+    season: activeSeason,
+    imdbId,
+    label,
+    sample: firstSampleName
+  });
 
   if (
     existingLock &&
@@ -920,7 +1011,7 @@ async function processSeries(tvId, existingLockMap, now, todayStr) {
   const saved = await kvPutJson(fullKey, payload, 30 * 86400);
   if (saved) {
     stats.seriesLockedEarly++;
-    console.log(`[LOCKED SERIES] ${details.name} S${activeSeason} (${imdbId}) => ${label}`);
+    console.log(`[LOCKED SERIES] ${details.name} S${activeSeason} (${imdbId}) => ${label} | ${firstSampleName}`);
   }
 }
 
@@ -932,9 +1023,8 @@ async function main() {
   const now = new Date();
   const todayStr = now.toISOString().slice(0, 10);
 
-  console.log(`=== Nuvio Scanner v${SCANNER_VERSION} (Pure AIOStreams Stable | Paced) ===`);
+  console.log(`=== Nuvio Scanner v${SCANNER_VERSION} (Playable Parity | Strict Short-Title) ===`);
 
-  // 1) فحص صحة AIOStreams Stable قبل البدء
   const manifestCheck = await fetchJsonSafe(`${AIO_BASE_URL}/manifest.json`, 15000, 1);
   if (!manifestCheck?.id) {
     console.error("[FATAL] AIOStreams Stable manifest unreachable. Aborting to protect existing KV locks.");
@@ -944,7 +1034,6 @@ async function main() {
     process.exit(1);
   }
 
-  // 2) قراءة مفاتيح KV وتنظيف الأقفال القديمة والمفاتيح اليتيمة من الإصدارات السابقة
   const allKeys = await kvListKeys(`${LOCK_NAMESPACE}:`);
   const lockKeys = allKeys.filter(
     (k) => k !== `${LOCK_NAMESPACE}:scanner:heartbeat` && k !== `${LOCK_NAMESPACE}:scanner:lastRun`
@@ -984,7 +1073,6 @@ async function main() {
       return;
     }
 
-    // أي مفتاح آخر غير معروف تحت v-lock-kv-v1 (مفاتيح يتيمة من إصدارات v8.x) يُحذف بأمان
     await kvDelete(fullKey);
     stats.purgedOrphanKeys++;
   });
@@ -995,7 +1083,6 @@ async function main() {
     );
   }
 
-  // 3) جلب قوائم TMDB ودمجها مع الأعمال المقفلة حالياً لإعادة التحقق منها
   const { movieIds, seriesIds } = await fetchTmdbCandidates(todayStr);
   for (const id of lockedMovieIds) movieIds.add(id);
   for (const id of lockedSeriesIds) seriesIds.add(id);
@@ -1004,7 +1091,6 @@ async function main() {
     `[QUEUE] Movies: ${movieIds.size} | Series: ${seriesIds.size} | Concurrency: ${CONCURRENCY}x | Gap: ${AIO_MIN_GAP_MS}ms`
   );
 
-  // 4) فحص الأفلام ثم المسلسلات بسرعة مضبوطة لمنع Rate Limit
   await mapWithConcurrency([...movieIds], CONCURRENCY, (id) =>
     processMovie(id, existingLockMap, now, todayStr)
   );
@@ -1013,7 +1099,16 @@ async function main() {
     processSeries(id, existingLockMap, now, todayStr)
   );
 
-  // 5) تحديث نبضة الفاحص في KV
+  console.log(`--- ACTIVE LOCKED SERIES (${activeSeriesReport.length}) ---`);
+  for (const s of activeSeriesReport) {
+    console.log(`* ${s.title} S${s.season} (${s.imdbId}) => ${s.label} | ${s.sample}`);
+  }
+
+  console.log(`--- ACTIVE LOCKED MOVIES (${activeMoviesReport.length}) ---`);
+  for (const m of activeMoviesReport) {
+    console.log(`* ${m.title} (${m.imdbId}) => ${m.label} | ${m.sample}`);
+  }
+
   stats.finishedAt = new Date().toISOString();
   stats.durationSec = Math.round((Date.now() - startMs) / 1000);
 
