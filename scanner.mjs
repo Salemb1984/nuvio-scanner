@@ -1,21 +1,23 @@
 /**
- * Nuvio Ultimate Cinematic Pro — External Scanner v9.3.0
+ * Nuvio Ultimate Cinematic Pro — External Scanner v9.3.1
  * Pure AIOStreams Stable Source of Truth (Zero AnimeSub / Zero Meteor / Zero Torrentio)
- * Strict Anti-Fake / Anti-CAM / Auto-Purge Legacy & Stale KV Locks
+ * Rate-Limit Pacer + Adaptive Backoff + Orphan KV Cleanup + Strict Episode Matching
  */
 
-const SCANNER_VERSION = "9.3.0";
+const SCANNER_VERSION = "9.3.1";
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const MOVIE_FILTER_VER = "strict-v6";
 const SERIES_LOCK_VER = "seq-v9";
 const NEW_DIGITAL_TTL_DAYS = 21;
 
-const CONCURRENCY = 4;
+const CONCURRENCY = 2;
+const AIO_MIN_GAP_MS = 500;
+const MAX_AIO_RETRIES = 2;
 const STREAM_TIMEOUT_MS = 25000;
 const TMDB_TIMEOUT_MS = 10000;
 const MAX_FUTURE_DAYS_MOVIE = 120;
 const MAX_FUTURE_DAYS_SERIES = 30;
-const MAX_EP_PROBES_PER_SERIES = 12;
+const MAX_EP_PROBES_PER_SERIES = 10;
 
 const EXCLUDED_INDIAN_LANGS = new Set(["hi", "ta", "ml", "te", "kn", "mr", "bn", "pa", "gu", "or", "as"]);
 const EXCLUDED_TV_GENRES = new Set([10763, 10764, 10767]);
@@ -50,6 +52,7 @@ const stats = {
   durationSec: 0,
   existingKeysFound: 0,
   purgedLegacyLocks: 0,
+  purgedOrphanKeys: 0,
   purgedStaleLocks: 0,
   moviesScanned: 0,
   moviesLockedEarly: 0,
@@ -59,11 +62,41 @@ const stats = {
   seriesLockedEarly: 0,
   seriesUnchanged: 0,
   aioRequests: 0,
+  aioRetries: 0,
   aioTimeouts: 0,
   aioErrors: 0,
+  aioErrorCodes: {},
   kvWrites: 0,
   kvDeletes: 0
 };
+
+function recordAioError(code) {
+  stats.aioErrors++;
+  stats.aioErrorCodes[code] = (stats.aioErrorCodes[code] || 0) + 1;
+}
+
+// -------------------- Global AIOStreams Rate-Limit Pacer --------------------
+
+let aioPacerChain = Promise.resolve();
+let aioCooldownUntilMs = 0;
+
+function waitForAioSlot() {
+  const task = aioPacerChain.then(async () => {
+    const now = Date.now();
+    const cooldownWait = Math.max(0, aioCooldownUntilMs - now);
+    if (cooldownWait > 0) {
+      await new Promise((r) => setTimeout(r, cooldownWait));
+    }
+    await new Promise((r) => setTimeout(r, AIO_MIN_GAP_MS));
+  });
+  aioPacerChain = task.catch(() => {});
+  return task;
+}
+
+function triggerAioCooldown(ms) {
+  const target = Date.now() + Math.min(20000, Math.max(1500, ms));
+  if (target > aioCooldownUntilMs) aioCooldownUntilMs = target;
+}
 
 // -------------------- Cloudflare KV REST API --------------------
 
@@ -102,8 +135,7 @@ async function kvGetJson(fullKey) {
       headers: { Authorization: `Bearer ${ENV.CF_API_TOKEN}` },
       signal: AbortSignal.timeout(10000)
     });
-    if (res.status === 404) return null;
-    if (!res.ok) return null;
+    if (res.status === 404 || !res.ok) return null;
     return await res.json();
   } catch {
     return null;
@@ -160,7 +192,7 @@ async function mapWithConcurrency(items, limit, fn) {
       try {
         results[current] = await fn(items[current], current);
       } catch (err) {
-        console.warn(`[WORKER ERR] item #${current}:`, err?.message || err);
+        console.warn(`[WORKER ERR] item #${current}:`, err?.message || "UNKNOWN");
         results[current] = null;
       }
     }
@@ -179,13 +211,13 @@ async function fetchJsonSafe(url, timeoutMs = TMDB_TIMEOUT_MS, retries = 1) {
       });
       if (res.ok) return await res.json();
       if ((res.status === 429 || res.status >= 500) && attempt < retries) {
-        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+        await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
         continue;
       }
       return null;
     } catch {
       if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
         continue;
       }
       return null;
@@ -196,36 +228,60 @@ async function fetchJsonSafe(url, timeoutMs = TMDB_TIMEOUT_MS, retries = 1) {
 
 async function fetchAioStreams(mediaType, streamId) {
   const url = `${AIO_BASE_URL}/stream/${mediaType}/${encodeURIComponent(streamId)}.json`;
-  for (let attempt = 0; attempt <= 1; attempt++) {
+  let lastReason = "UNKNOWN";
+
+  for (let attempt = 0; attempt <= MAX_AIO_RETRIES; attempt++) {
+    if (attempt > 0) stats.aioRetries++;
+    await waitForAioSlot();
     stats.aioRequests++;
+
     try {
       const res = await fetch(url, {
         signal: AbortSignal.timeout(STREAM_TIMEOUT_MS),
-        headers: { "User-Agent": `Nuvio-Scanner/${SCANNER_VERSION}` }
+        headers: {
+          "User-Agent": `Nuvio-Scanner/${SCANNER_VERSION}`,
+          "Accept": "application/json"
+        }
       });
+
       if (res.ok) {
         const data = await res.json();
         const streams = Array.isArray(data?.streams) ? data.streams : [];
         return { fetchOk: true, streams };
       }
-      if ((res.status === 429 || res.status >= 500) && attempt === 0) {
-        await new Promise((r) => setTimeout(r, 1500));
-        continue;
+
+      // 404 يعني لا توجد روابط لهذا العمل — رد طبيعي وليس خطأ اتصال
+      if (res.status === 404) {
+        return { fetchOk: true, streams: [] };
       }
-      stats.aioErrors++;
-      return { fetchOk: false, streams: [], reason: `HTTP_${res.status}` };
+
+      lastReason = `HTTP_${res.status}`;
+
+      if (res.status === 429 || res.status >= 500) {
+        const retryAfterRaw = res.headers.get("retry-after");
+        const retryAfterSec = retryAfterRaw ? parseInt(retryAfterRaw, 10) : NaN;
+        const backoffMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? retryAfterSec * 1000
+          : (res.status === 429 ? 4000 : 2500) * (attempt + 1);
+        triggerAioCooldown(backoffMs);
+        if (attempt < MAX_AIO_RETRIES) continue;
+      } else {
+        // أخطاء 4xx غير القابلة لإعادة المحاولة (مثل 400/401/403)
+        break;
+      }
     } catch (err) {
       const isTimeout = err?.name === "TimeoutError" || err?.name === "AbortError";
+      lastReason = isTimeout ? "TIMEOUT" : "NETWORK_ERROR";
       if (isTimeout) stats.aioTimeouts++;
-      else stats.aioErrors++;
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 1200));
+      if (attempt < MAX_AIO_RETRIES) {
+        triggerAioCooldown(2000 * (attempt + 1));
         continue;
       }
-      return { fetchOk: false, streams: [], reason: isTimeout ? "TIMEOUT" : "NETWORK_ERROR" };
     }
   }
-  return { fetchOk: false, streams: [], reason: "UNKNOWN" };
+
+  recordAioError(lastReason);
+  return { fetchOk: false, streams: [], reason: lastReason };
 }
 
 // -------------------- Title & Stream Filtering Engine --------------------
@@ -272,7 +328,6 @@ function parseSizeGb(text) {
   if (!text) return null;
   const matches = [...text.matchAll(/(\d+(?:\.\d+)?)\s*(tb|tib|gb|gib|mb|mib)\b/gi)];
   if (matches.length === 0) return null;
-  // نختار أكبر رقم منطقي أو آخر رقم حجم ملف ظاهر
   let chosenGb = null;
   for (const m of matches) {
     const val = parseFloat(m[1]);
@@ -312,11 +367,9 @@ function isBlockedStream(stream, rawText, originalLang = "en") {
   if (filename && GENERIC_FAKE_FILENAME_REGEX.test(filename)) return true;
   for (const line of lines) {
     if (GENERIC_FAKE_FILENAME_REGEX.test(line)) return true;
-    // catch paths like "Dune Part Three (2026) .../Video.mkv"
     if (/\/\s*(video|movie|film|sample)\.(mkv|mp4|avi)\b/i.test(line)) return true;
   }
 
-  // رفض الدبلجات غير الأصلية (مثل Ukr Dub لفيلم إنجليزي) ما لم يكن متعدد اللغات أو أصلياً
   const isMultiOrDual = /\b(multi|dual[\s._-]?audio|eng(?:lish)?)\b/i.test(rawText);
   if (NON_ORIGINAL_DUB_REGEX.test(rawText) && !isMultiOrDual) {
     const orig = (originalLang || "").toLowerCase();
@@ -363,12 +416,10 @@ function doesStreamMatchTitle(normStreamText, candidateTitles) {
   const paddedStream = ` ${normStreamText} `;
 
   for (const cand of candidateTitles) {
-    // مطابقة كاملة بحدود الكلمات لمنع مطابقة جزئية (مثل Dune ضد Dune Part Three أو Us ضد Virus)
     if (paddedStream.includes(` ${cand} `)) {
       return true;
     }
 
-    // للعناوين الطويلة (>= 3 كلمات)، نسمح بتطابق جميع الكلمات الجوهرية بالترتيب
     const tokens = cand.split(" ").filter((t) => t.length >= 2 || /^\d+$/.test(t));
     if (tokens.length >= 3) {
       let searchPos = 0;
@@ -401,7 +452,6 @@ function buildStreamSignature(stream, rawText, sizeGb) {
   const normLine = normalizeTitleForCompare(
     stream?.behaviorHints?.filename || rawText.split(/\r?\n/).find((l) => l.length > 15) || rawText
   ).slice(0, 60);
-  // نفس اسم النسخة ونفس الحجم تقريباً يُحسبان إصداراً واحداً حتى لا يضاعف التورنت الوهمي نفسه
   return `sig:${normLine}|${roundedSize}`;
 }
 
@@ -420,8 +470,6 @@ function evaluateMovieStreams(streams, details, isUnreleased) {
 
     if (isBlockedStream(stream, rawText, origLang)) continue;
     if (!QUALITY_SIGNAL_REGEX.test(rawText)) continue;
-
-    // رفض ملفات الحلقات التلفزيونية الدخيلة داخل الأفلام
     if (/\bS\d{1,2}E\d{1,2}\b/i.test(rawText)) continue;
 
     const sizeGb = parseSizeGb(rawText);
@@ -431,7 +479,6 @@ function evaluateMovieStreams(streams, details, isUnreleased) {
     const normText = normalizeTitleForCompare(rawText);
     if (!doesStreamMatchTitle(normText, candidateTitles)) continue;
 
-    // التحقق من السنة
     const streamYears = extractYearsFromText(rawText);
     if (releaseYear && streamYears.length > 0) {
       const yearAllowed = isUnreleased
@@ -439,11 +486,9 @@ function evaluateMovieStreams(streams, details, isUnreleased) {
         : streamYears.some((y) => Math.abs(y - releaseYear) <= 1);
       if (!yearAllowed) continue;
     } else if (isUnreleased && releaseYear) {
-      // للأفلام التي لم تصدر بعد، يجب أن تحمل النسخة سنة الإصدار الصحيحة
       continue;
     }
 
-    // للأفلام التي لم تصدر بعد: استبعاد YTS/YIFY تماماً كدليل تسريب
     if (isUnreleased && YTS_REGEX.test(rawText)) continue;
 
     const sig = buildStreamSignature(stream, rawText, sizeGb);
@@ -457,7 +502,6 @@ function evaluateMovieStreams(streams, details, isUnreleased) {
   }
 
   if (isUnreleased) {
-    // فيلم لم يصدر بعد: يتطلب ملفين مستقلين على الأقل + مصدر قوي واحد على الأقل (WEB-DL / BluRay)
     const passed = distinctValidSigs.size >= 2 && strongUnreleasedCount >= 1;
     return { passed, distinctCount: distinctValidSigs.size, validTotal };
   }
@@ -473,15 +517,15 @@ function matchesSeasonEpisode(rawText, season, episode) {
   const s2 = String(season).padStart(2, "0");
   const e2 = String(episode).padStart(2, "0");
 
-  // S01E05 / S1E5
+  // مطابقة مباشرة: S01E05 / S1E5
   const directRe = new RegExp(`\\bS0?${season}[\\s._-]*E0?${episode}(?!\\d)`, "i");
   if (directRe.test(rawText)) return true;
 
-  // 1x05
+  // صيغة 1x05
   const xRe = new RegExp(`\\b0?${season}x0?${episode}(?!\\d)`, "i");
   if (xRe.test(rawText)) return true;
 
-  // Multi-episode packs: S01E05E06, S01E04-E08, S01E04-08
+  // حزم متعددة الحلقات بنطاق صريح: S01E05E06 أو S01E04-E08 أو S01E04-08
   const rangeRe = new RegExp(`\\bS0?${season}E(\\d{1,3})\\s*(?:-|to|E)\\s*E?(\\d{1,3})\\b`, "gi");
   for (const m of rawText.matchAll(rangeRe)) {
     const start = parseInt(m[1], 10);
@@ -489,14 +533,14 @@ function matchesSeasonEpisode(rawText, season, episode) {
     if (episode >= start && episode <= end) return true;
   }
 
-  // Full season pack: S01 Complete / Season 1 Complete / S01 (without specific episode)
+  // حزمة موسم كامل فقط عند التصريح الواضح بـ Complete / Full / Batch (لمنع إيجابيات كاذبة في المسلسلات الأسبوعية)
   const hasSpecificEp = /\bS\d{1,2}E\d{1,3}\b|\b\d{1,2}x\d{1,3}\b/i.test(rawText);
-  if (!hasSpecificEp) {
+  if (!hasSpecificEp && /\b(complete|full[\s._-]?season|batch|all[\s._-]?episodes)\b/i.test(rawText)) {
     const packRe = new RegExp(`\\b(?:S0?${season}|Season[\\s._-]*0?${season})\\b`, "i");
     if (packRe.test(rawText)) return true;
   }
 
-  // Anime absolute / dash episode format when season === 1: " - 05 " or " E05 "
+  // صيغة الأنمي للموسم الأول فقط
   if (season === 1) {
     const animeEpRe = new RegExp(`(?:\\s-\\s|\\bEp\\.?\\s*|\\bEpisode\\s+)0?${episode}(?!\\d)`, "i");
     if (animeEpRe.test(rawText) && !new RegExp(`\\bS0?[2-9]\\b`, "i").test(rawText)) {
@@ -504,7 +548,6 @@ function matchesSeasonEpisode(rawText, season, episode) {
     }
   }
 
-  // Exact padded token fallback
   if (rawText.toUpperCase().includes(`S${s2}E${e2}`)) return true;
 
   return false;
@@ -662,7 +705,6 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
   const rel = inspectMovieReleaseInfo(details, now, todayStr);
   const releaseYear = details.release_date ? parseInt(details.release_date.slice(0, 4), 10) : 2020;
 
-  // استبعاد الأفلام البعيدة جداً (> 120 يوم)
   if (rel.isUnreleased && rel.daysSinceRelease < -MAX_FUTURE_DAYS_MOVIE) {
     if (existingLock) {
       await kvDelete(fullKey);
@@ -671,10 +713,6 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
     return;
   }
 
-  // تحديد هل الفيلم يستحق الفحص:
-  // 1) لم يصدر بعد أو في السينما ولم ينزل رقمياً بعد
-  // 2) صدر رقمياً خلال آخر 21 يوماً (لمنح شارة "جديد رقمي")
-  // 3) لديه قفل حالي في KV (لإعادة التحقق منه وتنظيفه إن اختفى من AIOStreams)
   const isEarlyCandidate = !rel.hasHomeRelease && releaseYear >= 2024 && (rel.isUnreleased || rel.daysSinceRelease <= 180);
   const isNewDigitalWindow =
     rel.hasHomeRelease &&
@@ -693,15 +731,11 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
   stats.moviesScanned++;
 
   const { fetchOk, streams } = await fetchAioStreams("movie", imdbId);
-  if (!fetchOk) {
-    // في حال فشل/بطء الاتصال المؤقت نُبقي القفل الحالي كما هو
-    return;
-  }
+  if (!fetchOk) return;
 
   const evalRes = evaluateMovieStreams(streams, details, rel.isUnreleased);
 
   if (!evalRes.passed) {
-    // AIOStreams ردّ بنجاح ولا توجد نسخة صالحة -> نحذف القفل (سواء نسخة مبكرة أو جديد رقمي)
     if (existingLock) {
       await kvDelete(fullKey);
       stats.purgedStaleLocks++;
@@ -718,7 +752,6 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
       ? existingLock.detectedAt
       : now.toISOString();
 
-  // تجنب الكتابة المتكررة في KV إذا لم تتغير الحالة
   if (
     existingLock &&
     existingLock.filterVer === MOVIE_FILTER_VER &&
@@ -838,7 +871,6 @@ async function processSeries(tvId, existingLockMap, now, todayStr) {
   }
 
   if (foundEarlyEps.length === 0) {
-    // إذا رد AIOStreams بنجاح كامل ولم يجد أي حلقة مبكرة -> نحذف القفل العالق
     if (!hadNetworkFailure && existingLock) {
       await kvDelete(fullKey);
       stats.purgedStaleLocks++;
@@ -900,7 +932,7 @@ async function main() {
   const now = new Date();
   const todayStr = now.toISOString().slice(0, 10);
 
-  console.log(`=== Nuvio Scanner v${SCANNER_VERSION} (Pure AIOStreams Stable) ===`);
+  console.log(`=== Nuvio Scanner v${SCANNER_VERSION} (Pure AIOStreams Stable | Paced) ===`);
 
   // 1) فحص صحة AIOStreams Stable قبل البدء
   const manifestCheck = await fetchJsonSafe(`${AIO_BASE_URL}/manifest.json`, 15000, 1);
@@ -912,22 +944,24 @@ async function main() {
     process.exit(1);
   }
 
-  // 2) قراءة جميع مفاتيح KV الحالية وتنظيف الأقفال القديمة (قبل strict-v6 / seq-v9) فوراً
+  // 2) قراءة مفاتيح KV وتنظيف الأقفال القديمة والمفاتيح اليتيمة من الإصدارات السابقة
   const allKeys = await kvListKeys(`${LOCK_NAMESPACE}:`);
-  const lockKeys = allKeys.filter((k) => !k.endsWith(":scanner:heartbeat") && !k.endsWith(":scanner:lastRun"));
+  const lockKeys = allKeys.filter(
+    (k) => k !== `${LOCK_NAMESPACE}:scanner:heartbeat` && k !== `${LOCK_NAMESPACE}:scanner:lastRun`
+  );
   stats.existingKeysFound = lockKeys.length;
 
   const existingLockMap = new Map();
   const lockedMovieIds = new Set();
   const lockedSeriesIds = new Set();
+  const movieKeyRe = new RegExp(`^${LOCK_NAMESPACE}:movie:(\\d+)$`);
+  const tvKeyRe = new RegExp(`^${LOCK_NAMESPACE}:tv:(\\d+):s(\\d+):range$`);
 
   await mapWithConcurrency(lockKeys, 8, async (fullKey) => {
-    const val = await kvGetJson(fullKey);
-    if (!val) return;
-
-    const movieMatch = fullKey.match(new RegExp(`^${LOCK_NAMESPACE}:movie:(\\d+)$`));
+    const movieMatch = fullKey.match(movieKeyRe);
     if (movieMatch) {
-      if (val.filterVer !== MOVIE_FILTER_VER) {
+      const val = await kvGetJson(fullKey);
+      if (!val || val.filterVer !== MOVIE_FILTER_VER) {
         await kvDelete(fullKey);
         stats.purgedLegacyLocks++;
       } else {
@@ -937,20 +971,28 @@ async function main() {
       return;
     }
 
-    const tvMatch = fullKey.match(new RegExp(`^${LOCK_NAMESPACE}:tv:(\\d+):s(\\d+):range$`));
+    const tvMatch = fullKey.match(tvKeyRe);
     if (tvMatch) {
-      if (val.seriesLockVer !== SERIES_LOCK_VER) {
+      const val = await kvGetJson(fullKey);
+      if (!val || val.seriesLockVer !== SERIES_LOCK_VER) {
         await kvDelete(fullKey);
         stats.purgedLegacyLocks++;
       } else {
         existingLockMap.set(fullKey, val);
         lockedSeriesIds.add(tvMatch[1]);
       }
+      return;
     }
+
+    // أي مفتاح آخر غير معروف تحت v-lock-kv-v1 (مفاتيح يتيمة من إصدارات v8.x) يُحذف بأمان
+    await kvDelete(fullKey);
+    stats.purgedOrphanKeys++;
   });
 
-  if (stats.purgedLegacyLocks > 0) {
-    console.log(`[CLEANUP] Purged ${stats.purgedLegacyLocks} legacy KV locks from older filter versions.`);
+  if (stats.purgedLegacyLocks > 0 || stats.purgedOrphanKeys > 0) {
+    console.log(
+      `[CLEANUP] Legacy locks purged: ${stats.purgedLegacyLocks} | Orphan keys purged: ${stats.purgedOrphanKeys}`
+    );
   }
 
   // 3) جلب قوائم TMDB ودمجها مع الأعمال المقفلة حالياً لإعادة التحقق منها
@@ -958,9 +1000,11 @@ async function main() {
   for (const id of lockedMovieIds) movieIds.add(id);
   for (const id of lockedSeriesIds) seriesIds.add(id);
 
-  console.log(`[QUEUE] Movies: ${movieIds.size} | Series: ${seriesIds.size} | Concurrency: ${CONCURRENCY}x`);
+  console.log(
+    `[QUEUE] Movies: ${movieIds.size} | Series: ${seriesIds.size} | Concurrency: ${CONCURRENCY}x | Gap: ${AIO_MIN_GAP_MS}ms`
+  );
 
-  // 4) فحص الأفلام ثم المسلسلات
+  // 4) فحص الأفلام ثم المسلسلات بسرعة مضبوطة لمنع Rate Limit
   await mapWithConcurrency([...movieIds], CONCURRENCY, (id) =>
     processMovie(id, existingLockMap, now, todayStr)
   );
@@ -980,7 +1024,7 @@ async function main() {
 }
 
 main().catch(async (err) => {
-  console.error("[FATAL ERROR]", err);
+  console.error("[FATAL ERROR]", err?.message || "UNKNOWN");
   try {
     stats.finishedAt = new Date().toISOString();
     await kvPutJson(`${LOCK_NAMESPACE}:scanner:heartbeat`, {
