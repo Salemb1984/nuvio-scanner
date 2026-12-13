@@ -1,15 +1,15 @@
 import { pathToFileURL } from "node:url";
 
 /**
- * Nuvio Ultimate Cinematic Pro — External Scanner v9.3.5
- * Pure AIOStreams Stable Source of Truth (Playable URL + Digital Movie Proof + Episode Evidence)
- * Korean & Rotating Asian Movies/Series + Ultra-Low KV Writes (strict-v10 / seq-v11)
+ * Nuvio Ultimate Cinematic Pro — External Scanner v9.3.6
+ * Pure AIOStreams Stable Source of Truth (Strict Filename-First Movie & Episode Verification)
+ * Korean & Rotating Asian Coverage + One-Shot Hint Cleanup (strict-v11 / seq-v12)
  */
 
-const SCANNER_VERSION = "9.3.5";
+const SCANNER_VERSION = "9.3.6";
 const LOCK_NAMESPACE = "v-lock-kv-v1";
-const MOVIE_FILTER_VER = "strict-v10";
-const SERIES_LOCK_VER = "seq-v11";
+const MOVIE_FILTER_VER = "strict-v11";
+const SERIES_LOCK_VER = "seq-v12";
 const NEW_DIGITAL_TTL_DAYS = 21;
 
 const MOVIE_WINDOW = 180;
@@ -17,8 +17,6 @@ const MOVIE_EARLY_TTL_SEC = 72 * 3600;
 const MOVIE_EARLY_REFRESH_MS = 24 * 3600 * 1000;
 const MOVIE_NEW_DIGITAL_TTL_SEC = NEW_DIGITAL_TTL_DAYS * 86400;
 const MOVIE_NEW_DIGITAL_REFRESH_MS = 7 * 86400 * 1000;
-const MOVIE_AVAILABLE_TTL_SEC = 30 * 86400;
-const MOVIE_AVAILABLE_SKIP_MS = 25 * 86400 * 1000;
 
 const SERIES_LOCK_TTL_SEC = 12 * 3600;
 const SERIES_LOCK_REFRESH_MS = 6 * 3600 * 1000;
@@ -84,12 +82,12 @@ const stats = {
   existingKeysFound: 0,
   purgedLegacyLocks: 0,
   purgedStaleLocks: 0,
+  hintsCleared: 0,
   moviesScanned: 0,
   moviesSkippedMetadata: 0,
   moviesDeferred: 0,
   moviesLockedEarly: 0,
   moviesLockedNewDigital: 0,
-  moviesAvailable: 0,
   moviesUnchanged: 0,
   seriesScanned: 0,
   seriesSkippedMetadata: 0,
@@ -483,7 +481,10 @@ const MOVIE_CAMERA =
   /\b(?:hd[ ._-]?)?(?:cam(?:rip|era)?|ts|tc|telesync|telecine)(?:rip|v\d+|\d{3,4}p)?\b/i;
 
 const MOVIE_POST_TITLE_TOKENS =
-  /^(?:19\d{2}|20\d{2}|web|webdl|webrip|bluray|blu ray|bdrip|brrip|bdremux|remux|amzn|nf|netflix|dsnp|atvp|hmax|itunes|ma|viu|uhd|2160p|1080p|720p|480p|4k|hdr|hdr10|hdr10plus|dv|dvhdr|hybrid|multi|dual|extended|unrated|uncut|directors|imax|proper|repack|internal|nordic|ita|eng|kor|jpn|fre|ger|spa|rus|vfq|vff|vo|sub|subs|h264|h265|x264|x265|hevc|avc|aac|ddp|dd|ac3|atmos|10bit|dt|pk|mkv|mp4|avi)\b/i;
+  /^(?:19\d{2}|20\d{2}|web|webdl|webrip|bluray|blu ray|bdrip|brrip|bdremux|remux|amzn|nf|netflix|dsnp|atvp|hmax|itunes|ma|viu|uhd|2160p|1080p|720p|480p|4k|hdr|hdr10|hdr10plus|dv|dvhdr|hybrid|multi|dual|extended|unrated|uncut|directors|imax|proper|repack|internal|nordic|ita|eng|kor|jpn|fre|ger|spa|rus|vfq|vff|vo|sub|subs|h264|h265|h 264|h 265|x264|x265|hevc|avc|aac|ddp|dd|ac3|atmos|10bit|dt|pk|mkv|mp4|avi|m4v|webm)\b/i;
+
+const VIDEO_EXT_REGEX = /\.(?:mkv|mp4|m4v|avi|mov|ts|webm)$/i;
+const NON_VIDEO_EXT_REGEX = /\.(?:srt|ass|vtt|nfo|jpg|jpeg|png|zip|rar|torrent|html?)$/i;
 
 function isBlockedStream(stream, rawText, originalLang = "en") {
   if (!hasPlayableStreamUrl(stream)) return true;
@@ -556,61 +557,63 @@ function buildStreamSignature(stream, rawText, sizeGb) {
   return `sig:${normLine}|${roundedSize}`;
 }
 
-function stripLeadingReleasePrefixes(line) {
+// تنظيف آمن لبادئات محددة فقط (الأقواس، أسماء المواقع، والكتابة غير اللاتينية) دون قص أي كلمة إنجليزية أو شرطة (-)
+function stripSafeMoviePrefixes(text, allowSlashSplit = false) {
   const variants = new Set();
-  const push = (v) => {
-    const trimmed = String(v || "").trim();
-    if (trimmed) variants.add(trimmed);
-  };
-
-  const base = String(line || "")
-    .replace(/^(?:\s*[\[(][^\])]*[\])]\s*)+/, "")
-    .replace(/^(?:www\.[a-z0-9.-]+\.[a-z]{2,}\s*[-–—|:]\s*)/i, "")
-    .trim();
-  push(base);
-
-  // دعم الفواصل المائلة المستخدمة في التراكرات مثل: Russian Title / English Title (2026)
-  for (const part of base.split(/\s*[\\/]\s*/)) {
-    const cleanPart = part
+  const addVariant = (val) => {
+    const cleaned = String(val || "")
       .replace(/^(?:\s*[\[(][^\])]*[\])]\s*)+/, "")
       .replace(/^(?:www\.[a-z0-9.-]+\.[a-z]{2,}\s*[-–—|:]\s*)/i, "")
       .trim();
-    push(cleanPart);
-    const noNonLatin = cleanPart.replace(/^[^\x00-\x7F]+[\d\s._-]*/, "").trim();
-    push(noNonLatin);
-    const groupMatch = cleanPart.match(/^[a-z0-9]{2,15}-(.+)$/i);
-    if (groupMatch) push(groupMatch[1]);
-  }
+    if (!cleaned) return;
+    variants.add(cleaned);
+    // إزالة البادئة الصينية/الكورية/الروسية فقط إذا بدأ السطر بحرف غير لاتيني (مثل 特务搞飞机2.OK.Madam...)
+    if (/^[^\x00-\x7F]/.test(cleaned)) {
+      const strippedNonLatin = cleaned.replace(/^[^\x00-\x7F]+[\d\s._-]*/, "").trim();
+      if (strippedNonLatin) variants.add(strippedNonLatin);
+    }
+  };
 
+  addVariant(text);
+  if (allowSlashSplit) {
+    for (const part of String(text || "").split(/\s+\/\s+/)) {
+      addVariant(part);
+    }
+  }
   return [...variants];
 }
 
+// أولوية حصرية لاسم الملف الفعلي + اشتراط بداية السطر بالعنوان لمنع Behind/Beyond The Eyes
 function movieTitleMatches(stream, raw, titles) {
-  const filename = String(stream.behaviorHints?.filename || "").split(/[\\/]/).at(-1).trim();
-  if (filename && /\.(?:srt|ass|vtt|nfo|jpg|jpeg|png|zip|rar|torrent|html?)$/i.test(filename)) {
-    return false;
+  const hinted = String(stream?.behaviorHints?.filename || "").trim();
+  let targetSegments = [];
+  let allowSlashSplit = false;
+
+  if (hinted) {
+    const baseName = hinted.split(/[\\/]/).at(-1).trim();
+    if (!baseName || NON_VIDEO_EXT_REGEX.test(baseName)) return false;
+    targetSegments = [baseName];
+  } else {
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const videoLines = lines.filter((l) => VIDEO_EXT_REGEX.test(l));
+    if (videoLines.length > 0) {
+      targetSegments = videoLines.map((l) => l.split(/[\\/]/).at(-1).trim()).filter(Boolean);
+    } else {
+      targetSegments = lines;
+      allowSlashSplit = true;
+    }
   }
 
-  const rawLines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const candidateLines = filename ? [filename, ...rawLines] : rawLines;
-
-  for (const line of candidateLines) {
-    for (const seg of stripLeadingReleasePrefixes(line)) {
-      const norm = normalizeTitleForCompare(seg);
+  for (const seg of targetSegments) {
+    if (NON_VIDEO_EXT_REGEX.test(seg)) continue;
+    for (const candidate of stripSafeMoviePrefixes(seg, allowSlashSplit)) {
+      const norm = normalizeTitleForCompare(candidate);
       if (!norm) continue;
       for (const title of titles) {
         if (norm === title) return true;
         if (norm.startsWith(title + " ")) {
           const suffix = norm.slice(title.length + 1);
           if (MOVIE_POST_TITLE_TOKENS.test(suffix)) return true;
-        }
-        // للعناوين متعددة الكلمات: السماح بتطابق العبارة داخل السطر بشرط أن يتبعها رمز إصدار صالح
-        if (title.includes(" ")) {
-          const idx = (` ${norm} `).indexOf(` ${title} `);
-          if (idx !== -1) {
-            const after = norm.slice(idx + title.length).trim();
-            if (!after || MOVIE_POST_TITLE_TOKENS.test(after)) return true;
-          }
         }
       }
     }
@@ -709,6 +712,10 @@ function getAllowedCountryTags(details) {
   return allowed;
 }
 
+function isYearOrResolutionNumber(n) {
+  return (n >= 1950 && n <= 2039) || [240, 360, 480, 540, 576, 720, 1080, 2160].includes(n);
+}
+
 // فحص صارم ومتوازن للمسلسلات يعتمد على اسم الملف الفعلي ويدعم الغربي والكوري والأنمي والحلقات المزدوجة
 function seriesVerdict(stream, details, season, episode, seasonData, titles) {
   const raw = extractStreamText(stream);
@@ -727,12 +734,12 @@ function seriesVerdict(stream, details, season, episode, seasonData, titles) {
   const file = (
     hinted ||
     lines.find((l) => /\.(?:mkv|mp4|m4v|avi|ts|webm)\b/i.test(l)) ||
-    lines.find((l) => /s\d+[ ._-]*e\d+|\d+x\d+|\bep?\.?\s*\d{2,3}\b|\s-\s\d{2,3}(?:v\d)?\b/i.test(l)) ||
+    lines.find((l) => /s\d+[ ._-]*e\d+|\d+x\d+|\bep?\.?\s*\d{1,3}\b|\s-\s\d{1,3}(?:v\d)?\b/i.test(l)) ||
     ""
   ).split(/[\\/]/).at(-1).trim();
 
   if (!file) return "MISSING_FILE";
-  if (/\.(?:srt|ass|vtt|nfo|jpg|jpeg|png|zip|rar|torrent|html?)$/i.test(file)) return "NOT_VIDEO";
+  if (NON_VIDEO_EXT_REGEX.test(file)) return "NOT_VIDEO";
 
   let epMatchIndex = -1;
   let epMatchEnd = -1;
@@ -809,20 +816,28 @@ function seriesVerdict(stream, details, season, episode, seasonData, titles) {
   const allowedYears = [firstYear, seasonYear, airYear].filter((y) => Number.isFinite(y) && y > 1950);
   if (allowedYears.length > 0 && years.some((y) => !allowedYears.includes(y))) return "YEAR";
 
+  // حماية الأنمي: التحقق من الترقيم المطلق مع تجاهل سنوات الإصدار والدقة والأرقام التقنية
   if (anime) {
     const tail = file.slice(epMatchEnd);
-    const absolute = tail.match(/^\s*(?:[([]\s*(\d{1,4})\s*[)\]]|[-._ ]+\s*(?:ep\.?\s*)?(\d{1,4})(?![a-z0-9]))/i);
+    const absLeadMatch = tail.match(
+      /^\s*(?:[([]\s*(?:ep\.?\s*|episode\s*|#)?(\d{1,4})\s*[)\]]|(?:[-._ ]+\s*(?:ep\.?\s*|episode\s*|#)|(?:\s+-\s+))(\d{1,4})(?![a-z0-9]))/i
+    );
+    const absLeadNum = absLeadMatch ? Number(absLeadMatch[1] || absLeadMatch[2]) : null;
+    const labeledExplicit = [...tail.matchAll(/[([]\s*(?:ep\.?|episode|#)\s*(\d{1,4})\s*[)\]]/gi)]
+      .map((em) => Number(em[1]))
+      .filter((n) => !isYearOrResolutionNumber(n));
+
     let expected = episode;
     for (let n = 1; n < season; n++) {
       const count = Number(details.seasons?.find((s) => Number(s.season_number) === n)?.episode_count);
       if (!Number.isInteger(count) || count <= 0) { expected = null; break; }
       expected += count;
     }
-    const explicit = [...tail.matchAll(/[([]\s*(\d{1,3})\s*[)\]]/g)];
+
     if (
       expected !== null &&
-      ((absolute && Number(absolute[1] || absolute[2]) !== expected) ||
-        explicit.some((em) => Number(em[1]) !== expected))
+      ((absLeadNum !== null && !isYearOrResolutionNumber(absLeadNum) && absLeadNum !== expected) ||
+        labeledExplicit.some((n) => n !== expected))
     ) {
       return "ABSOLUTE_MISMATCH";
     }
@@ -868,14 +883,14 @@ async function fetchTmdbCandidates(todayStr) {
   const pastMovieWindow = releaseDay(Date.now() - MOVIE_WINDOW * 86400000);
   const futureSeriesLimit = releaseDay(Date.now() + MAX_FUTURE_DAYS_SERIES * 86400000);
 
-  // صفحة للأعمال الكورية + صفحة بلغة آسيوية لايف أكشن متناوبة كل دورة (أفلام ومسلسلات)
+  // صفحة للأعمال الكورية + صفحة بلغة آسيوية لايف أكشن متناوبة كل دورة (شاملة الأفلام القادمة أيضاً)
   const slot = Math.floor(Date.now() / 1800000);
   const asianLangs = ["ja", "zh", "th", "id", "cn"];
   const rotatingAsian = asianLangs[slot % asianLangs.length];
 
   const movieUrls = [
-    `https://api.themoviedb.org/3/discover/movie?api_key=${ENV.TMDB_API_KEY}&language=en-US&with_original_language=ko&sort_by=popularity.desc&primary_release_date.gte=${pastMovieWindow}&primary_release_date.lte=${todayStr}&page=1`,
-    `https://api.themoviedb.org/3/discover/movie?api_key=${ENV.TMDB_API_KEY}&language=en-US&with_original_language=${rotatingAsian}&without_genres=16&sort_by=popularity.desc&primary_release_date.gte=${pastMovieWindow}&primary_release_date.lte=${todayStr}&page=1`,
+    `https://api.themoviedb.org/3/discover/movie?api_key=${ENV.TMDB_API_KEY}&language=en-US&with_original_language=ko&sort_by=popularity.desc&primary_release_date.gte=${pastMovieWindow}&primary_release_date.lte=${futureMovieLimit}&page=1`,
+    `https://api.themoviedb.org/3/discover/movie?api_key=${ENV.TMDB_API_KEY}&language=en-US&with_original_language=${rotatingAsian}&without_genres=16&sort_by=popularity.desc&primary_release_date.gte=${pastMovieWindow}&primary_release_date.lte=${futureMovieLimit}&page=1`,
     `https://api.themoviedb.org/3/trending/movie/week?api_key=${ENV.TMDB_API_KEY}&page=1`,
     `https://api.themoviedb.org/3/trending/movie/week?api_key=${ENV.TMDB_API_KEY}&page=2`,
     `https://api.themoviedb.org/3/movie/now_playing?api_key=${ENV.TMDB_API_KEY}&language=en-US&page=1`,
@@ -919,7 +934,7 @@ async function fetchTmdbCandidates(todayStr) {
   return { movieIds, seriesIds, rotatingAsian };
 }
 
-// تقويم الأفلام وسياسة الإثبات الرقمي — مطابقة تماماً لملف worker.js
+// تقويم الأفلام — مطابق تماماً لملف worker.js
 function movieCalendar(details, today) {
   const age = (day) => (day ? (Date.parse(today) - Date.parse(day)) / 86400000 : Infinity);
   let earliestHomeDate = null;
@@ -943,9 +958,6 @@ function movieCalendar(details, today) {
   const daysSinceRelease = age(details.release_date);
   const daysSinceHome = earliestHomeDate ? age(earliestHomeDate) : null;
   const isUnreleased = daysSinceRelease < 0 && !earliestHomeDate && !hasTheatrical;
-  const recent =
-    (daysSinceRelease >= -MAX_FUTURE_DAYS_MOVIE && daysSinceRelease <= MOVIE_WINDOW) ||
-    (daysSinceHome !== null && daysSinceHome <= NEW_DIGITAL_TTL_DAYS);
 
   return {
     hasHomeRelease: Boolean(earliestHomeDate),
@@ -954,14 +966,8 @@ function movieCalendar(details, today) {
     upcomingHome,
     daysSinceRelease,
     daysSinceHome,
-    isUnreleased,
-    recent
+    isUnreleased
   };
-}
-
-function verifiedMovieLabel(rel) {
-  if (!rel.hasHomeRelease) return "نسخة مبكرة";
-  return rel.daysSinceHome <= NEW_DIGITAL_TTL_DAYS ? "جديد رقمي" : "متوفر";
 }
 
 function inspectMovieReleaseInfo(details, now, todayStr) {
@@ -970,34 +976,23 @@ function inspectMovieReleaseInfo(details, now, todayStr) {
 
 // -------------------- Main Scan Routines --------------------
 
-async function processMovie(tmdbId, existingLockMap, now, todayStr) {
-  const fullKey = `${LOCK_NAMESPACE}:movie:${tmdbId}`;
+async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, todayStr) {
+  const idStr = String(tmdbId);
+  const fullKey = `${LOCK_NAMESPACE}:movie:${idStr}`;
+  const hintKey = `${LOCK_NAMESPACE}:movie-request:${idStr}`;
   const existing = existingLockMap.get(fullKey) || null;
   const existingAge = existing?.updatedAt ? now.getTime() - Date.parse(existing.updatedAt) : Infinity;
 
-  // الأفلام المؤكدة كـ "متوفر" تُستثنى من إعادة فحص AIOStreams وKV لمدة 25 يوماً لتوفير الموارد
-  if (
-    existing &&
-    existing.filterVer === MOVIE_FILTER_VER &&
-    existing.label === "متوفر" &&
-    Number.isFinite(existingAge) &&
-    existingAge >= 0 &&
-    existingAge < MOVIE_AVAILABLE_SKIP_MS
-  ) {
-    activeMoviesReport.push({
-      title: existing.title || `TMDB #${tmdbId}`,
-      imdbId: existing.imdbId || "",
-      label: existing.label,
-      sample: "(cached-available)"
-    });
-    stats.moviesUnchanged++;
-    return;
-  }
+  const clearHintIfNeeded = async () => {
+    if (priorityHintSet.has(idStr)) {
+      if (await kvDelete(hintKey)) stats.hintsCleared++;
+    }
+  };
 
   const details = await fetchJsonSafe(
-    `https://api.themoviedb.org/3/movie/${tmdbId}?api_key=${ENV.TMDB_API_KEY}&language=en-US&append_to_response=release_dates,external_ids,alternative_titles,translations`
+    `https://api.themoviedb.org/3/movie/${idStr}?api_key=${ENV.TMDB_API_KEY}&language=en-US&append_to_response=release_dates,external_ids,alternative_titles,translations`
   );
-  if (!details || !details.id || String(details.id) !== String(tmdbId)) {
+  if (!details || !details.id || String(details.id) !== idStr) {
     stats.moviesDeferred++;
     return;
   }
@@ -1007,6 +1002,7 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
       if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
       else stats.processingErrors++;
     }
+    await clearHintIfNeeded();
     return;
   }
 
@@ -1016,15 +1012,32 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
     if (existing && existing.filterVer !== MOVIE_FILTER_VER) {
       if (await kvDelete(fullKey)) stats.purgedLegacyLocks++;
     }
+    await clearHintIfNeeded();
     return;
   }
 
   const rel = inspectMovieReleaseInfo(details, now, todayStr);
-  if (!rel.recent) {
+  const releaseYear = Number(details.release_date?.slice(0, 4)) || 2020;
+  const withinFutureLimit = !rel.isUnreleased || rel.daysSinceRelease >= -MAX_FUTURE_DAYS_MOVIE;
+
+  const isEarlyCandidate =
+    !rel.hasHomeRelease &&
+    releaseYear >= 2024 &&
+    withinFutureLimit &&
+    (rel.isUnreleased || rel.daysSinceRelease <= MOVIE_WINDOW || Boolean(rel.upcomingHome));
+
+  const isNewDigitalWindow =
+    rel.hasHomeRelease &&
+    rel.daysSinceHome !== null &&
+    rel.daysSinceHome >= 0 &&
+    rel.daysSinceHome <= NEW_DIGITAL_TTL_DAYS;
+
+  if (!isEarlyCandidate && !isNewDigitalWindow) {
     if (existing) {
       if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
       else stats.processingErrors++;
     }
+    await clearHintIfNeeded();
     return;
   }
 
@@ -1043,7 +1056,6 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
   });
 
   if (!result.passed) {
-    // تجميد النتيجة فقط عند وجود خطأ شبكي مؤقت حقيقي (وليس Filtered out أو No results)
     if (existing && streams.some((row) => TRANSIENT_STREAM_ERROR_REGEX.test(extractStreamText(row)))) {
       stats.moviesDeferred++;
       console.warn(`[HOLD MOVIE] ${imdbId} PARTIAL_RESPONSE`);
@@ -1059,26 +1071,16 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
       }
       console.log(`[PURGED MOVIE] ${details.title} (${imdbId}) — ${JSON.stringify(reasons)}`);
     }
+    await clearHintIfNeeded();
     return;
   }
 
-  const label = verifiedMovieLabel(rel);
-  const color = label === "متوفر" ? "059669" : rel.hasHomeRelease ? "10b981" : "f43f5e";
+  const isNewDigital = isNewDigitalWindow;
+  const label = isNewDigital ? "جديد رقمي" : "نسخة مبكرة";
+  const color = isNewDigital ? "10b981" : "f43f5e";
   const previous = existing?.filterVer === MOVIE_FILTER_VER && existing.imdbId === imdbId;
-
-  const refreshMs =
-    label === "متوفر"
-      ? MOVIE_AVAILABLE_SKIP_MS
-      : label === "جديد رقمي"
-        ? MOVIE_NEW_DIGITAL_REFRESH_MS
-        : MOVIE_EARLY_REFRESH_MS;
-
-  const ttlSec =
-    label === "متوفر"
-      ? MOVIE_AVAILABLE_TTL_SEC
-      : label === "جديد رقمي"
-        ? MOVIE_NEW_DIGITAL_TTL_SEC
-        : MOVIE_EARLY_TTL_SEC;
+  const refreshMs = isNewDigital ? MOVIE_NEW_DIGITAL_REFRESH_MS : MOVIE_EARLY_REFRESH_MS;
+  const ttlSec = isNewDigital ? MOVIE_NEW_DIGITAL_TTL_SEC : MOVIE_EARLY_TTL_SEC;
 
   activeMoviesReport.push({
     title: details.title,
@@ -1087,9 +1089,12 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
     sample: result.sampleName
   });
 
+  await clearHintIfNeeded();
+
   if (
     previous &&
     existing.label === label &&
+    Boolean(existing.isNewDigital) === isNewDigital &&
     Number.isFinite(existingAge) &&
     existingAge >= 0 &&
     existingAge < refreshMs &&
@@ -1104,19 +1109,18 @@ async function processMovie(tmdbId, existingLockMap, now, todayStr) {
     pillColor: color,
     textColor: color,
     filterVer: MOVIE_FILTER_VER,
-    isNewDigital: label === "جديد رقمي",
+    isNewDigital,
     source: "AIOStreams Stable",
     imdbId,
     title: details.title,
     distinctMatches: result.distinctCount,
     strongSource: result.strongSource,
-    detectedAt: (previous && existing.detectedAt) || now.toISOString(),
+    detectedAt: (previous && existing.isNewDigital === isNewDigital && existing.detectedAt) || now.toISOString(),
     updatedAt: now.toISOString()
   };
 
   if (await kvPutJson(fullKey, payload, ttlSec)) {
-    if (label === "جديد رقمي") stats.moviesLockedNewDigital++;
-    else if (label === "متوفر") stats.moviesAvailable++;
+    if (isNewDigital) stats.moviesLockedNewDigital++;
     else stats.moviesLockedEarly++;
     console.log(`[LOCKED MOVIE] ${details.title} (${imdbId}) => ${label} | ${result.sampleName}`);
   }
@@ -1321,7 +1325,7 @@ async function main() {
   const now = new Date();
   const todayStr = releaseDay(now);
 
-  console.log(`=== Nuvio Scanner v${SCANNER_VERSION} (Balanced Digital Proof | strict-v10 / seq-v11) ===`);
+  console.log(`=== Nuvio Scanner v${SCANNER_VERSION} (Strict Filename Parity | strict-v11 / seq-v12) ===`);
 
   const manifestCheck = await fetchJsonSafe(`${AIO_BASE_URL}/manifest.json`, 15000, 1);
   if (!manifestCheck?.id) {
@@ -1380,11 +1384,8 @@ async function main() {
   const { movieIds, seriesIds, rotatingAsian } = await fetchTmdbCandidates(todayStr);
 
   const hints = allKeys.map((k) => k.match(hintKeyRe)?.[1]).filter(Boolean);
-  const offset = (Math.floor(Date.now() / 1800000) * MAX_PRIORITY_HINTS_PER_RUN) % Math.max(1, hints.length);
-  const priority = hints
-    .slice(offset)
-    .concat(hints.slice(0, offset))
-    .slice(0, MAX_PRIORITY_HINTS_PER_RUN);
+  const priority = hints.slice(0, MAX_PRIORITY_HINTS_PER_RUN);
+  const priorityHintSet = new Set(priority);
 
   const scanMovieIds = [...new Set([...priority, ...lockedMovieIds, ...movieIds])];
   for (const id of lockedSeriesIds) seriesIds.add(id);
@@ -1394,7 +1395,7 @@ async function main() {
   );
 
   await mapWithConcurrency(scanMovieIds, CONCURRENCY, (id) =>
-    processMovie(id, existingLockMap, now, todayStr)
+    processMovie(id, existingLockMap, priorityHintSet, now, todayStr)
   );
 
   await mapWithConcurrency([...seriesIds], CONCURRENCY, (id) =>
@@ -1434,6 +1435,7 @@ export {
   evaluateSeriesEpisodeStreams,
   evaluateMovieStreams,
   movieTitleMatches,
+  stripSafeMoviePrefixes,
   movieCalendar,
   hasPlayableStreamUrl,
   inspectMovieReleaseInfo,
