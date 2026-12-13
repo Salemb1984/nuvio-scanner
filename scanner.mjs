@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 
 /**
- * Nuvio Ultimate Cinematic Pro — External Scanner v9.3.7
+ * Nuvio Ultimate Cinematic Pro — External Scanner v9.3.8
  * Double-Confirmation Hysteresis (2 hits to activate / 3 misses to purge)
  * Strict 2-Stream + Year for Early Movies + Series Year-Range & "The" Handling (strict-v12 / seq-v13)
  */
