@@ -1,16 +1,20 @@
 import { pathToFileURL } from "node:url";
 
 /**
- * Nuvio Ultimate Cinematic Pro — External Scanner v9.3.6
- * Pure AIOStreams Stable Source of Truth (Strict Filename-First Movie & Episode Verification)
- * Korean & Rotating Asian Coverage + One-Shot Hint Cleanup (strict-v11 / seq-v12)
+ * Nuvio Ultimate Cinematic Pro — External Scanner v9.3.7
+ * Double-Confirmation Hysteresis (2 hits to activate / 3 misses to purge)
+ * Strict 2-Stream + Year for Early Movies + Series Year-Range & "The" Handling (strict-v12 / seq-v13)
  */
 
-const SCANNER_VERSION = "9.3.6";
+const SCANNER_VERSION = "9.3.7";
 const LOCK_NAMESPACE = "v-lock-kv-v1";
-const MOVIE_FILTER_VER = "strict-v11";
-const SERIES_LOCK_VER = "seq-v12";
+const MOVIE_FILTER_VER = "strict-v12";
+const SERIES_LOCK_VER = "seq-v13";
 const NEW_DIGITAL_TTL_DAYS = 21;
+
+const CONFIRM_HITS_REQUIRED = 2;
+const MISS_STREAK_TO_PURGE = 3;
+const PENDING_LOCK_TTL_SEC = 3 * 3600;
 
 const MOVIE_WINDOW = 180;
 const MOVIE_EARLY_TTL_SEC = 72 * 3600;
@@ -86,12 +90,16 @@ const stats = {
   moviesScanned: 0,
   moviesSkippedMetadata: 0,
   moviesDeferred: 0,
+  moviesPending: 0,
+  moviesMissHeld: 0,
   moviesLockedEarly: 0,
   moviesLockedNewDigital: 0,
   moviesUnchanged: 0,
   seriesScanned: 0,
   seriesSkippedMetadata: 0,
   seriesDeferred: 0,
+  seriesPending: 0,
+  seriesMissHeld: 0,
   processingErrors: 0,
   seriesLockedEarly: 0,
   seriesUnchanged: 0,
@@ -393,6 +401,11 @@ function normalizeTitleForCompare(str) {
     .join(" ");
 }
 
+function stripLeadingThe(str) {
+  const m = String(str || "").match(/^the\s+(.+)$/);
+  return m && m[1].length >= 4 ? m[1] : str;
+}
+
 function extractStreamText(stream) {
   const parts = [
     stream?.name || "",
@@ -567,7 +580,6 @@ function stripSafeMoviePrefixes(text, allowSlashSplit = false) {
       .trim();
     if (!cleaned) return;
     variants.add(cleaned);
-    // إزالة البادئة الصينية/الكورية/الروسية فقط إذا بدأ السطر بحرف غير لاتيني (مثل 特务搞飞机2.OK.Madam...)
     if (/^[^\x00-\x7F]/.test(cleaned)) {
       const strippedNonLatin = cleaned.replace(/^[^\x00-\x7F]+[\d\s._-]*/, "").trim();
       if (strippedNonLatin) variants.add(strippedNonLatin);
@@ -622,7 +634,8 @@ function movieTitleMatches(stream, raw, titles) {
   return false;
 }
 
-function evaluateMovieStreams(streams, details, isUnreleased, reject = () => {}) {
+// requireStrictEarly = true لجميع أفلام "نسخة مبكرة" (السينما والقادمة): ستريمان مختلفان + سنة مطابقة إلزامية
+function evaluateMovieStreams(streams, details, isUnreleased, requireStrictEarly = isUnreleased, reject = () => {}) {
   const candidateTitles = collectCandidateTitles(details, true);
   const releaseYear = details.release_date ? parseInt(details.release_date.slice(0, 4), 10) : null;
   const origLang = details.original_language || "en";
@@ -663,7 +676,7 @@ function evaluateMovieStreams(streams, details, isUnreleased, reject = () => {})
         ? streamYears.includes(releaseYear)
         : streamYears.some((y) => Math.abs(y - releaseYear) <= 1);
       if (!yearAllowed) { reject("YEAR"); continue; }
-    } else if (isUnreleased && releaseYear) {
+    } else if (requireStrictEarly && releaseYear) {
       reject("YEAR_MISSING");
       continue;
     }
@@ -683,6 +696,17 @@ function evaluateMovieStreams(streams, details, isUnreleased, reject = () => {})
 
   if (isUnreleased) {
     const passed = distinctValidSigs.size >= 2 && strongUnreleasedCount >= 1;
+    return {
+      passed,
+      strongSource: strongUnreleasedCount > 0,
+      distinctCount: distinctValidSigs.size,
+      validTotal,
+      sampleName
+    };
+  }
+
+  if (requireStrictEarly) {
+    const passed = distinctValidSigs.size >= 2;
     return {
       passed,
       strongSource: strongUnreleasedCount > 0,
@@ -716,7 +740,7 @@ function isYearOrResolutionNumber(n) {
   return (n >= 1950 && n <= 2039) || [240, 360, 480, 540, 576, 720, 1080, 2160].includes(n);
 }
 
-// فحص صارم ومتوازن للمسلسلات يعتمد على اسم الملف الفعلي ويدعم الغربي والكوري والأنمي والحلقات المزدوجة
+// فحص صارم ومتوازن للمسلسلات: نطاق سنوات المسلسل + دعم حذف "The" + منع تداخل Yellowstone 1923
 function seriesVerdict(stream, details, season, episode, seasonData, titles) {
   const raw = extractStreamText(stream);
   if (!raw.trim()) return "NO_TEXT";
@@ -785,36 +809,63 @@ function seriesVerdict(stream, details, season, episode, seasonData, titles) {
     return "EPISODE";
   }
 
+  // حساب نطاق السنوات الصالحة للمسلسل
+  const firstYear = Number(details.first_air_date?.slice(0, 4));
+  const lastAirYear = Number(details.last_air_date?.slice(0, 4));
+  const seasonInfo = details.seasons?.find((s) => Number(s.season_number) === season);
+  const seasonYear = Number(
+    (seasonInfo?.air_date || seasonData?.air_date || seasonData?.episodes?.find((e) => e.episode_number === 1)?.air_date || "").slice(0, 4)
+  );
+  const airYear = Number(seasonData?.episodes?.find((e) => e.episode_number === episode)?.air_date?.slice(0, 4));
+  const knownYears = [firstYear, lastAirYear, seasonYear, airYear].filter((y) => Number.isFinite(y) && y >= 1900);
+  const minSeriesYear = knownYears.length > 0 ? Math.min(...knownYears) : null;
+  const maxSeriesYear = knownYears.length > 0 ? Math.max(...knownYears) : null;
+  const isSeriesYearInRange = (y) =>
+    minSeriesYear === null || (y >= minSeriesYear && y <= maxSeriesYear + 1);
+
+  const titleVariants = new Set();
+  for (const t of titles) {
+    if (!t) continue;
+    titleVariants.add(t);
+    titleVariants.add(stripLeadingThe(t));
+    const tm = t.match(/^(.+?)\s+((?:19|20)\d{2})$/);
+    if (tm && tm[1].length >= 2 && isSeriesYearInRange(Number(tm[2]))) {
+      titleVariants.add(tm[1]);
+      titleVariants.add(stripLeadingThe(tm[1]));
+    }
+  }
+
+  const matchesExact = (s) => Boolean(s && (titleVariants.has(s) || titleVariants.has(stripLeadingThe(s))));
+
   const prefix = file
     .slice(0, epMatchIndex)
     .replace(/^(?:\s*\[[^\]]*\]\s*)+/, "")
     .replace(/^[^\p{L}\p{N}]+/u, "");
   const base = normalizeTitleForCompare(prefix);
-  const baseNoYear = base.replace(/ (?:19|20)\d{2}$/, "");
-  const allowedCountryTags = getAllowedCountryTags(details);
+  if (!base) return "TITLE";
 
-  let baseNoCountry = baseNoYear;
-  const countrySuffixMatch = baseNoYear.match(/^(.+)\s+(us|uk|gb|kr|jp|au|ca)$/);
-  if (countrySuffixMatch && allowedCountryTags.has(countrySuffixMatch[2])) {
-    baseNoCountry = countrySuffixMatch[1].trim();
+  const allowedCountryTags = getAllowedCountryTags(details);
+  let working = base;
+  let titleMatched = matchesExact(working);
+
+  if (!titleMatched) {
+    for (let pass = 0; pass < 2 && !titleMatched; pass++) {
+      const ym = working.match(/^(.+?)\s+((?:18|19|20)\d{2})$/);
+      if (ym) {
+        const y = Number(ym[2]);
+        if (!isSeriesYearInRange(y)) return "YEAR";
+        working = ym[1].trim();
+        if (matchesExact(working)) { titleMatched = true; break; }
+      }
+      const cm = working.match(/^(.+?)\s+(us|uk|gb|kr|jp|au|ca)$/);
+      if (cm && allowedCountryTags.has(cm[2])) {
+        working = cm[1].trim();
+        if (matchesExact(working)) { titleMatched = true; break; }
+      }
+    }
   }
 
-  const cleanTitles = titles.map((t) => t.replace(/ (?:19|20)\d{2}$/, ""));
-  const titleMatched = Boolean(
-    base &&
-    cleanTitles.some((t) => t && (base === t || baseNoYear === t || baseNoCountry === t))
-  );
   if (!titleMatched) return "TITLE";
-
-  const years = extractYearsFromText(prefix);
-  const seasonInfo = details.seasons?.find((s) => Number(s.season_number) === season);
-  const seasonYear = Number(
-    (seasonInfo?.air_date || seasonData?.air_date || seasonData?.episodes?.find((e) => e.episode_number === 1)?.air_date || "").slice(0, 4)
-  );
-  const firstYear = Number(details.first_air_date?.slice(0, 4));
-  const airYear = Number(seasonData?.episodes?.find((e) => e.episode_number === episode)?.air_date?.slice(0, 4));
-  const allowedYears = [firstYear, seasonYear, airYear].filter((y) => Number.isFinite(y) && y > 1950);
-  if (allowedYears.length > 0 && years.some((y) => !allowedYears.includes(y))) return "YEAR";
 
   // حماية الأنمي: التحقق من الترقيم المطلق مع تجاهل سنوات الإصدار والدقة والأرقام التقنية
   if (anime) {
@@ -883,7 +934,6 @@ async function fetchTmdbCandidates(todayStr) {
   const pastMovieWindow = releaseDay(Date.now() - MOVIE_WINDOW * 86400000);
   const futureSeriesLimit = releaseDay(Date.now() + MAX_FUTURE_DAYS_SERIES * 86400000);
 
-  // صفحة للأعمال الكورية + صفحة بلغة آسيوية لايف أكشن متناوبة كل دورة (شاملة الأفلام القادمة أيضاً)
   const slot = Math.floor(Date.now() / 1800000);
   const asianLangs = ["ja", "zh", "th", "id", "cn"];
   const rotatingAsian = asianLangs[slot % asianLangs.length];
@@ -1050,10 +1100,14 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
     return;
   }
 
+  const requireStrictEarly = !isNewDigitalWindow;
   const reasons = {};
-  const result = evaluateMovieStreams(streams, details, rel.isUnreleased, (key) => {
+  const result = evaluateMovieStreams(streams, details, rel.isUnreleased, requireStrictEarly, (key) => {
     reasons[key] = (reasons[key] || 0) + 1;
   });
+
+  const sameTrack = Boolean(existing && existing.filterVer === MOVIE_FILTER_VER && existing.imdbId === imdbId);
+  const wasActive = sameTrack && existing.status === "active";
 
   if (!result.passed) {
     if (existing && streams.some((row) => TRANSIENT_STREAM_ERROR_REGEX.test(extractStreamText(row)))) {
@@ -1063,13 +1117,40 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
     }
 
     if (existing) {
-      if (await kvDelete(fullKey)) {
-        if (existing.filterVer !== MOVIE_FILTER_VER) stats.purgedLegacyLocks++;
-        else stats.purgedStaleLocks++;
+      if (!wasActive) {
+        // حذف فوري للأقفال القديمة أو المعلّقة (pending) التي أخفقت في التأكيد الثاني
+        if (await kvDelete(fullKey)) {
+          if (existing.filterVer !== MOVIE_FILTER_VER) stats.purgedLegacyLocks++;
+          else stats.purgedStaleLocks++;
+        } else {
+          stats.processingErrors++;
+        }
+        console.log(`[DROPPED PENDING/LEGACY MOVIE] ${details.title} (${imdbId}) — ${JSON.stringify(reasons)}`);
       } else {
-        stats.processingErrors++;
+        const nextMiss = Number(existing.missStreak || 0) + 1;
+        if (nextMiss >= MISS_STREAK_TO_PURGE) {
+          if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
+          else stats.processingErrors++;
+          console.log(`[PURGED MOVIE (${nextMiss}/${MISS_STREAK_TO_PURGE})] ${details.title} (${imdbId}) — ${JSON.stringify(reasons)}`);
+        } else {
+          const holdTtl = existing.isNewDigital ? MOVIE_NEW_DIGITAL_TTL_SEC : MOVIE_EARLY_TTL_SEC;
+          const heldPayload = {
+            ...existing,
+            missStreak: nextMiss,
+            lastMissAt: now.toISOString()
+          };
+          if (await kvPutJson(fullKey, heldPayload, holdTtl)) {
+            stats.moviesMissHeld++;
+            activeMoviesReport.push({
+              title: existing.title || details.title,
+              imdbId,
+              label: existing.label,
+              sample: `(miss ${nextMiss}/${MISS_STREAK_TO_PURGE})`
+            });
+            console.log(`[MISS MOVIE (${nextMiss}/${MISS_STREAK_TO_PURGE})] ${details.title} (${imdbId}) — holding active lock`);
+          }
+        }
       }
-      console.log(`[PURGED MOVIE] ${details.title} (${imdbId}) — ${JSON.stringify(reasons)}`);
     }
     await clearHintIfNeeded();
     return;
@@ -1078,33 +1159,45 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
   const isNewDigital = isNewDigitalWindow;
   const label = isNewDigital ? "جديد رقمي" : "نسخة مبكرة";
   const color = isNewDigital ? "10b981" : "f43f5e";
-  const previous = existing?.filterVer === MOVIE_FILTER_VER && existing.imdbId === imdbId;
-  const refreshMs = isNewDigital ? MOVIE_NEW_DIGITAL_REFRESH_MS : MOVIE_EARLY_REFRESH_MS;
-  const ttlSec = isNewDigital ? MOVIE_NEW_DIGITAL_TTL_SEC : MOVIE_EARLY_TTL_SEC;
+  const prevHits = sameTrack ? Number(existing.confirmHits || 0) : 0;
+  const nextHits = wasActive ? Math.max(CONFIRM_HITS_REQUIRED, prevHits) : prevHits + 1;
+  const nextStatus = wasActive || nextHits >= CONFIRM_HITS_REQUIRED ? "active" : "pending";
 
-  activeMoviesReport.push({
-    title: details.title,
-    imdbId,
-    label,
-    sample: result.sampleName
-  });
+  const refreshMs = isNewDigital ? MOVIE_NEW_DIGITAL_REFRESH_MS : MOVIE_EARLY_REFRESH_MS;
+  const ttlSec = nextStatus === "pending"
+    ? PENDING_LOCK_TTL_SEC
+    : (isNewDigital ? MOVIE_NEW_DIGITAL_TTL_SEC : MOVIE_EARLY_TTL_SEC);
 
   await clearHintIfNeeded();
 
+  if (nextStatus === "active") {
+    activeMoviesReport.push({
+      title: details.title,
+      imdbId,
+      label,
+      sample: result.sampleName
+    });
+  }
+
   if (
-    previous &&
+    wasActive &&
     existing.label === label &&
     Boolean(existing.isNewDigital) === isNewDigital &&
+    Number(existing.missStreak || 0) === 0 &&
     Number.isFinite(existingAge) &&
     existingAge >= 0 &&
     existingAge < refreshMs &&
-    (!rel.isUnreleased || (existing.distinctMatches >= 2 && existing.strongSource))
+    existing.distinctMatches >= (requireStrictEarly ? 2 : 1) &&
+    (!rel.isUnreleased || existing.strongSource === true)
   ) {
     stats.moviesUnchanged++;
     return;
   }
 
   const payload = {
+    status: nextStatus,
+    confirmHits: nextHits,
+    missStreak: 0,
     label,
     pillColor: color,
     textColor: color,
@@ -1115,14 +1208,19 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
     title: details.title,
     distinctMatches: result.distinctCount,
     strongSource: result.strongSource,
-    detectedAt: (previous && existing.isNewDigital === isNewDigital && existing.detectedAt) || now.toISOString(),
+    detectedAt: (sameTrack && existing.isNewDigital === isNewDigital && existing.detectedAt) || now.toISOString(),
     updatedAt: now.toISOString()
   };
 
   if (await kvPutJson(fullKey, payload, ttlSec)) {
-    if (isNewDigital) stats.moviesLockedNewDigital++;
-    else stats.moviesLockedEarly++;
-    console.log(`[LOCKED MOVIE] ${details.title} (${imdbId}) => ${label} | ${result.sampleName}`);
+    if (nextStatus === "pending") {
+      stats.moviesPending++;
+      console.log(`[PENDING MOVIE (${nextHits}/${CONFIRM_HITS_REQUIRED})] ${details.title} (${imdbId}) => ${label} | ${result.sampleName}`);
+    } else {
+      if (isNewDigital) stats.moviesLockedNewDigital++;
+      else stats.moviesLockedEarly++;
+      console.log(`[LOCKED MOVIE] ${details.title} (${imdbId}) => ${label} | ${result.sampleName}`);
+    }
   }
 }
 
@@ -1258,37 +1356,90 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
     }
   }
 
+  const sameTrack = Boolean(existingLock?.seriesLockVer === SERIES_LOCK_VER && existingLock.imdbId === imdbId);
+  const wasActive = sameTrack && existingLock.status === "active";
+
   if (!confirmed.length) {
     if (existingLock) {
-      if (await kvDelete(fullKey)) {
-        if (existingLock.seriesLockVer !== SERIES_LOCK_VER) stats.purgedLegacyLocks++;
-        else stats.purgedStaleLocks++;
+      if (!wasActive) {
+        if (await kvDelete(fullKey)) {
+          if (existingLock.seriesLockVer !== SERIES_LOCK_VER) stats.purgedLegacyLocks++;
+          else stats.purgedStaleLocks++;
+        } else {
+          stats.processingErrors++;
+        }
+        console.log(`[DROPPED PENDING/LEGACY SERIES] ${details.name} S${activeSeason} (${imdbId})`);
       } else {
-        stats.processingErrors++;
+        const nextMiss = Number(existingLock.missStreak || 0) + 1;
+        if (nextMiss >= MISS_STREAK_TO_PURGE) {
+          if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
+          else stats.processingErrors++;
+          console.log(`[PURGED SERIES (${nextMiss}/${MISS_STREAK_TO_PURGE})] ${details.name} S${activeSeason} (${imdbId})`);
+        } else {
+          const heldPayload = {
+            ...existingLock,
+            missStreak: nextMiss,
+            lastMissAt: now.toISOString()
+          };
+          if (await kvPutJson(fullKey, heldPayload, SERIES_LOCK_TTL_SEC)) {
+            stats.seriesMissHeld++;
+            activeSeriesReport.push({
+              title: existingLock.title || details.name,
+              season: activeSeason,
+              imdbId,
+              label: existingLock.label,
+              episodes: (existingLock.confirmed || []).map((e) => e.episode).join(","),
+              sample: `(miss ${nextMiss}/${MISS_STREAK_TO_PURGE})`
+            });
+            console.log(`[MISS SERIES (${nextMiss}/${MISS_STREAK_TO_PURGE})] ${details.name} S${activeSeason} (${imdbId}) — holding active lock`);
+          }
+        }
       }
-      console.log(`[PURGED SERIES] ${details.name} S${activeSeason} (${imdbId}) — no playable early episodes`);
     }
     return;
   }
 
-  const totalIfComplete = declared > 0 && seasonData.episodes.length >= declared ? declared : 0;
-  const label = episodeLabel(confirmed.map((e) => e.episode), totalIfComplete);
-  const previous = existingLock?.seriesLockVer === SERIES_LOCK_VER && existingLock.imdbId === imdbId;
+  let effectiveConfirmed = confirmed;
+  let nextStatus = "pending";
+  let nextHits = 1;
 
-  activeSeriesReport.push({
-    title: details.name,
-    season: activeSeason,
-    imdbId,
-    label,
-    episodes: confirmed.map((e) => e.episode).join(","),
-    sample: firstSample
-  });
+  if (wasActive) {
+    nextStatus = "active";
+    nextHits = Math.max(CONFIRM_HITS_REQUIRED, Number(existingLock.confirmHits || 0));
+  } else if (sameTrack && existingLock.status === "pending") {
+    const prevEps = new Set((existingLock.confirmed || []).map((e) => Number(e.episode)));
+    const overlapping = confirmed.filter((e) => prevEps.has(e.episode));
+    if (overlapping.length > 0) {
+      effectiveConfirmed = overlapping;
+      nextHits = Number(existingLock.confirmHits || 1) + 1;
+      nextStatus = nextHits >= CONFIRM_HITS_REQUIRED ? "active" : "pending";
+    } else {
+      effectiveConfirmed = confirmed;
+      nextHits = 1;
+      nextStatus = "pending";
+    }
+  }
+
+  const totalIfComplete = declared > 0 && seasonData.episodes.length >= declared ? declared : 0;
+  const label = episodeLabel(effectiveConfirmed.map((e) => e.episode), totalIfComplete);
+
+  if (nextStatus === "active") {
+    activeSeriesReport.push({
+      title: details.name,
+      season: activeSeason,
+      imdbId,
+      label,
+      episodes: effectiveConfirmed.map((e) => e.episode).join(","),
+      sample: firstSample
+    });
+  }
 
   const updatedTs = Date.parse(existingLock?.updatedAt || "");
   if (
-    previous &&
-    JSON.stringify(existingLock.confirmed) === JSON.stringify(confirmed) &&
+    wasActive &&
+    JSON.stringify(existingLock.confirmed) === JSON.stringify(effectiveConfirmed) &&
     existingLock.label === label &&
+    Number(existingLock.missStreak || 0) === 0 &&
     Number.isFinite(updatedTs) &&
     now.getTime() >= updatedTs &&
     now.getTime() - updatedTs < SERIES_LOCK_REFRESH_MS
@@ -1298,22 +1449,31 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
   }
 
   const payload = {
+    status: nextStatus,
+    confirmHits: nextHits,
+    missStreak: 0,
     label,
     pillColor: "f43f5e",
     textColor: "f43f5e",
     season: activeSeason,
-    confirmed,
+    confirmed: effectiveConfirmed,
     seriesLockVer: SERIES_LOCK_VER,
     source: "AIOStreams Stable",
     imdbId,
     title: details.name,
-    detectedAt: (previous && existingLock.detectedAt) || now.toISOString(),
+    detectedAt: (sameTrack && existingLock.detectedAt) || now.toISOString(),
     updatedAt: now.toISOString()
   };
 
-  if (await kvPutJson(fullKey, payload, SERIES_LOCK_TTL_SEC)) {
-    stats.seriesLockedEarly++;
-    console.log(`[LOCKED SERIES] ${details.name} S${activeSeason} (${imdbId}) => ${label} | ${firstSample}`);
+  const ttlSec = nextStatus === "pending" ? PENDING_LOCK_TTL_SEC : SERIES_LOCK_TTL_SEC;
+  if (await kvPutJson(fullKey, payload, ttlSec)) {
+    if (nextStatus === "pending") {
+      stats.seriesPending++;
+      console.log(`[PENDING SERIES (${nextHits}/${CONFIRM_HITS_REQUIRED})] ${details.name} S${activeSeason} (${imdbId}) => ${label} | ${firstSample}`);
+    } else {
+      stats.seriesLockedEarly++;
+      console.log(`[LOCKED SERIES] ${details.name} S${activeSeason} (${imdbId}) => ${label} | ${firstSample}`);
+    }
   }
 }
 
@@ -1325,7 +1485,7 @@ async function main() {
   const now = new Date();
   const todayStr = releaseDay(now);
 
-  console.log(`=== Nuvio Scanner v${SCANNER_VERSION} (Strict Filename Parity | strict-v11 / seq-v12) ===`);
+  console.log(`=== Nuvio Scanner v${SCANNER_VERSION} (Hysteresis 2/3 | strict-v12 / seq-v13) ===`);
 
   const manifestCheck = await fetchJsonSafe(`${AIO_BASE_URL}/manifest.json`, 15000, 1);
   if (!manifestCheck?.id) {
@@ -1383,15 +1543,20 @@ async function main() {
 
   const { movieIds, seriesIds, rotatingAsian } = await fetchTmdbCandidates(todayStr);
 
+  // إعادة التدوير مع الحذف الفوري عند إتمام الفحص لمنع احتكار الطلبات المتعثرة
   const hints = allKeys.map((k) => k.match(hintKeyRe)?.[1]).filter(Boolean);
-  const priority = hints.slice(0, MAX_PRIORITY_HINTS_PER_RUN);
+  const offset = (Math.floor(Date.now() / 1800000) * MAX_PRIORITY_HINTS_PER_RUN) % Math.max(1, hints.length);
+  const priority = hints
+    .slice(offset)
+    .concat(hints.slice(0, offset))
+    .slice(0, MAX_PRIORITY_HINTS_PER_RUN);
   const priorityHintSet = new Set(priority);
 
   const scanMovieIds = [...new Set([...priority, ...lockedMovieIds, ...movieIds])];
   for (const id of lockedSeriesIds) seriesIds.add(id);
 
   console.log(
-    `[QUEUE] Movies: ${scanMovieIds.length} (hints:${priority.length}) | Series: ${seriesIds.size} | AsianSlot: ${rotatingAsian} | Concurrency: ${CONCURRENCY}x`
+    `[QUEUE] Movies: ${scanMovieIds.length} (hints:${priority.length}/${hints.length}) | Series: ${seriesIds.size} | AsianSlot: ${rotatingAsian} | Concurrency: ${CONCURRENCY}x`
   );
 
   await mapWithConcurrency(scanMovieIds, CONCURRENCY, (id) =>
@@ -1436,6 +1601,7 @@ export {
   evaluateMovieStreams,
   movieTitleMatches,
   stripSafeMoviePrefixes,
+  stripLeadingThe,
   movieCalendar,
   hasPlayableStreamUrl,
   inspectMovieReleaseInfo,
