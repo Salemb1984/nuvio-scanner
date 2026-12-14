@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
  * Strict 2-Stream + Year for Early Movies + Series Year-Range & "The" Handling (strict-v12 / seq-v13)
  */
 
-const SCANNER_VERSION = "9.3.7";
+const SCANNER_VERSION = "9.3.8";
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const MOVIE_FILTER_VER = "strict-v12";
 const SERIES_LOCK_VER = "seq-v13";
