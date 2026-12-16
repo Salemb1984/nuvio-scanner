@@ -1,16 +1,16 @@
 import { pathToFileURL } from "node:url";
 
 /**
- * Nuvio Ultimate Cinematic Pro — External Scanner v9.3.8
+ * Nuvio Ultimate Cinematic Pro — External Scanner v9.4.2
  * Double-Confirmation Hysteresis (2 hits to activate / 3 misses to purge)
- * Strict 2-Stream + Year for Early Movies + Series Year-Range & "The" Handling (strict-v12 / seq-v13)
+ * Early-Only Movies (Strict 2-Stream + Year) + Smart Cooldown Schedule + Rotating Discovery (strict-v12 / seq-v13)
  */
 
-const SCANNER_VERSION = "9.3.8";
+const SCANNER_VERSION = "9.4.2";
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const MOVIE_FILTER_VER = "strict-v12";
 const SERIES_LOCK_VER = "seq-v13";
-const NEW_DIGITAL_TTL_DAYS = 21;
+// Worker 9.4.2 uses official home-release dates; no digital-release locks needed.
 
 const CONFIRM_HITS_REQUIRED = 2;
 const MISS_STREAK_TO_PURGE = 3;
@@ -19,8 +19,7 @@ const PENDING_LOCK_TTL_SEC = 3 * 3600;
 const MOVIE_WINDOW = 180;
 const MOVIE_EARLY_TTL_SEC = 72 * 3600;
 const MOVIE_EARLY_REFRESH_MS = 24 * 3600 * 1000;
-const MOVIE_NEW_DIGITAL_TTL_SEC = NEW_DIGITAL_TTL_DAYS * 86400;
-const MOVIE_NEW_DIGITAL_REFRESH_MS = 7 * 86400 * 1000;
+
 
 const SERIES_LOCK_TTL_SEC = 12 * 3600;
 const SERIES_LOCK_REFRESH_MS = 6 * 3600 * 1000;
@@ -34,6 +33,63 @@ const MAX_FUTURE_DAYS_MOVIE = 120;
 const MAX_FUTURE_DAYS_SERIES = 30;
 const MAX_EP_PROBES_PER_SERIES = 10;
 const MAX_PRIORITY_HINTS_PER_RUN = 20;
+const SCHEDULE_KEY = `${LOCK_NAMESPACE}:scanner:schedule-v1`;
+const SCHEDULE_MAX_ITEMS = 2000;
+const SCHEDULE_RETENTION_MS = 7 * 86400000;
+const MAX_BACKLOG_PER_TYPE = 20;
+const HALF_HOUR_MS = 30 * 60000;
+// One bounded KV document; only complete negative observations may defer a scan.
+const scanSchedule = new Map();
+let scheduleWritable = true;
+
+function rotationPage(slot) {
+  return 2 + ((slot % 5) + 5) % 5;
+}
+function negativeDelayMs(kind, daysUntil, theatrical = false) {
+  if (theatrical || !Number.isFinite(daysUntil) || daysUntil <= 0) return HALF_HOUR_MS;
+  if (kind === "movie") return (daysUntil <= 7 ? 1 : daysUntil <= 30 ? 3 : 12) * 3600000;
+  return daysUntil <= 7 ? HALF_HOUR_MS : (daysUntil <= 14 ? 1 : 3) * 3600000;
+}
+function scheduleId(kind, id) { return `${kind}:${id}`; }
+function forgetSchedule(kind, id) { scanSchedule.delete(scheduleId(kind,id)); }
+function shouldSkipNegative(kind, id, fingerprint, now, force = false) {
+  const row = scanSchedule.get(scheduleId(kind,id));
+  if (force || !row || row.fingerprint !== fingerprint || row.checkedAt > now || row.nextAt <= now || row.nextAt-row.checkedAt <= HALF_HOUR_MS) return false;
+  return true;
+}
+function rememberNegative(kind, id, fingerprint, now, delay, discovered = true) {
+  const key = scheduleId(kind,id);
+  const prev = scanSchedule.get(key);
+  scanSchedule.set(key, { fingerprint, checkedAt: now, nextAt: now + delay,
+    seenAt: discovered ? now : (prev?.seenAt ?? now) });
+}
+function touchDiscovery(kind,id,now) {
+  const row = scanSchedule.get(scheduleId(kind,id));
+  if (row) row.seenAt = now;
+}
+function dueBacklog(kind, current, now) {
+  return [...scanSchedule.entries()]
+    .filter(([key,row]) => key.startsWith(kind+":") && !current.has(key.split(":")[1]) && row.nextAt <= now && now-row.seenAt <= SCHEDULE_RETENTION_MS)
+    .sort((a,b) => a[1].nextAt-b[1].nextAt || a[0].localeCompare(b[0]))
+    .slice(0,MAX_BACKLOG_PER_TYPE).map(([key]) => key.split(":")[1]);
+}
+function loadSchedule(doc, now) {
+  scanSchedule.clear();
+  if (doc === null) return;
+  if (doc?.schema !== 1 || !Array.isArray(doc.entries)) throw new Error("Invalid scanner schedule");
+  for (const pair of doc.entries.slice(0,SCHEDULE_MAX_ITEMS)) {
+    if (!Array.isArray(pair) || pair.length !== 2) continue;
+    const [key,row] = pair;
+    if (!/^(movie|series):\d+$/.test(key) || typeof row?.fingerprint !== "string" || row.fingerprint.length > 4096) continue;
+    if (![row.checkedAt,row.nextAt,row.seenAt].every(Number.isFinite) || row.checkedAt > now || row.seenAt > now || row.nextAt < row.checkedAt || row.nextAt-row.checkedAt > 12*3600000 || now-row.seenAt > SCHEDULE_RETENTION_MS) continue;
+    scanSchedule.set(key,row);
+  }
+}
+function schedulePayload(now) {
+  const entries = [...scanSchedule.entries()].filter(([,r]) => now-r.seenAt <= SCHEDULE_RETENTION_MS)
+    .sort((a,b) => b[1].seenAt-a[1].seenAt).slice(0,SCHEDULE_MAX_ITEMS);
+  return {schema:1,entries};
+}
 
 const EXCLUDED_INDIAN_LANGS = new Set(["hi", "ta", "ml", "te", "kn", "mr", "bn", "pa", "gu", "or", "as"]);
 const EXCLUDED_TV_GENRES = new Set([10763, 10764, 10767]);
@@ -88,12 +144,25 @@ const stats = {
   purgedStaleLocks: 0,
   hintsCleared: 0,
   moviesScanned: 0,
+  moviesSkippedHomeRelease: 0,
+  moviesSkippedNegative: 0,
+  seriesSkippedNegative: 0,
+  moviesNegative: 0,
+  seriesNegative: 0,
+  digitalLocksRetired: 0,
+  movieBacklog: 0,
+  seriesBacklog: 0,
+  discoveryPage: 0,
+  discoveryFailures: 0,
+  scheduleReadErrors: 0,
+  scheduleWriteErrors: 0,
+  scheduleEntries: 0,
+  scheduleWrites: 0,
   moviesSkippedMetadata: 0,
   moviesDeferred: 0,
   moviesPending: 0,
   moviesMissHeld: 0,
   moviesLockedEarly: 0,
-  moviesLockedNewDigital: 0,
   moviesUnchanged: 0,
   seriesScanned: 0,
   seriesSkippedMetadata: 0,
@@ -183,15 +252,17 @@ async function kvListKeys(prefix) {
   return keys;
 }
 
-async function kvGetJson(fullKey) {
+async function kvGetJson(fullKey, strict = false) {
   try {
     const res = await fetch(`${kvBaseUrl()}/values/${encodeURIComponent(fullKey)}`, {
       headers: { Authorization: `Bearer ${ENV.CF_API_TOKEN}` },
       signal: AbortSignal.timeout(10000)
     });
-    if (res.status === 404 || !res.ok) return null;
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`KV GET ${res.status}`);
     return await res.json();
-  } catch {
+  } catch (err) {
+    if (strict) throw err;
     return null;
   }
 }
@@ -937,28 +1008,30 @@ async function fetchTmdbCandidates(todayStr) {
   const slot = Math.floor(Date.now() / 1800000);
   const asianLangs = ["ja", "zh", "th", "id", "cn"];
   const rotatingAsian = asianLangs[slot % asianLangs.length];
+  const rotatingPage = rotationPage(slot);
+  stats.discoveryPage = rotatingPage;
 
   const movieUrls = [
     `https://api.themoviedb.org/3/discover/movie?api_key=${ENV.TMDB_API_KEY}&language=en-US&with_original_language=ko&sort_by=popularity.desc&primary_release_date.gte=${pastMovieWindow}&primary_release_date.lte=${futureMovieLimit}&page=1`,
     `https://api.themoviedb.org/3/discover/movie?api_key=${ENV.TMDB_API_KEY}&language=en-US&with_original_language=${rotatingAsian}&without_genres=16&sort_by=popularity.desc&primary_release_date.gte=${pastMovieWindow}&primary_release_date.lte=${futureMovieLimit}&page=1`,
     `https://api.themoviedb.org/3/trending/movie/week?api_key=${ENV.TMDB_API_KEY}&page=1`,
-    `https://api.themoviedb.org/3/trending/movie/week?api_key=${ENV.TMDB_API_KEY}&page=2`,
+    `https://api.themoviedb.org/3/trending/movie/week?api_key=${ENV.TMDB_API_KEY}&page=${rotatingPage}`,
     `https://api.themoviedb.org/3/movie/now_playing?api_key=${ENV.TMDB_API_KEY}&language=en-US&page=1`,
-    `https://api.themoviedb.org/3/movie/now_playing?api_key=${ENV.TMDB_API_KEY}&language=en-US&page=2`,
+    `https://api.themoviedb.org/3/movie/now_playing?api_key=${ENV.TMDB_API_KEY}&language=en-US&page=${rotatingPage}`,
     `https://api.themoviedb.org/3/movie/upcoming?api_key=${ENV.TMDB_API_KEY}&language=en-US&page=1`,
     `https://api.themoviedb.org/3/discover/movie?api_key=${ENV.TMDB_API_KEY}&language=en-US&sort_by=popularity.desc&primary_release_date.gte=${pastMovieWindow}&primary_release_date.lte=${futureMovieLimit}&page=1`,
-    `https://api.themoviedb.org/3/discover/movie?api_key=${ENV.TMDB_API_KEY}&language=en-US&sort_by=popularity.desc&primary_release_date.gte=${pastMovieWindow}&primary_release_date.lte=${futureMovieLimit}&page=2`
+    `https://api.themoviedb.org/3/discover/movie?api_key=${ENV.TMDB_API_KEY}&language=en-US&sort_by=popularity.desc&primary_release_date.gte=${pastMovieWindow}&primary_release_date.lte=${futureMovieLimit}&page=${rotatingPage}`
   ];
 
   const seriesUrls = [
     `https://api.themoviedb.org/3/discover/tv?api_key=${ENV.TMDB_API_KEY}&language=en-US&with_original_language=ko&sort_by=popularity.desc&air_date.gte=${todayStr}&air_date.lte=${futureSeriesLimit}&without_genres=10763,10764,10767&page=1`,
     `https://api.themoviedb.org/3/discover/tv?api_key=${ENV.TMDB_API_KEY}&language=en-US&with_original_language=${rotatingAsian}&sort_by=popularity.desc&air_date.gte=${todayStr}&air_date.lte=${futureSeriesLimit}&without_genres=16,10763,10764,10767&page=1`,
     `https://api.themoviedb.org/3/trending/tv/week?api_key=${ENV.TMDB_API_KEY}&page=1`,
-    `https://api.themoviedb.org/3/trending/tv/week?api_key=${ENV.TMDB_API_KEY}&page=2`,
+    `https://api.themoviedb.org/3/trending/tv/week?api_key=${ENV.TMDB_API_KEY}&page=${rotatingPage}`,
     `https://api.themoviedb.org/3/tv/on_the_air?api_key=${ENV.TMDB_API_KEY}&language=en-US&page=1`,
-    `https://api.themoviedb.org/3/tv/on_the_air?api_key=${ENV.TMDB_API_KEY}&language=en-US&page=2`,
+    `https://api.themoviedb.org/3/tv/on_the_air?api_key=${ENV.TMDB_API_KEY}&language=en-US&page=${rotatingPage}`,
     `https://api.themoviedb.org/3/discover/tv?api_key=${ENV.TMDB_API_KEY}&language=en-US&sort_by=popularity.desc&air_date.gte=${todayStr}&air_date.lte=${futureSeriesLimit}&without_genres=10763,10764,10767&page=1`,
-    `https://api.themoviedb.org/3/discover/tv?api_key=${ENV.TMDB_API_KEY}&language=en-US&sort_by=popularity.desc&air_date.gte=${todayStr}&air_date.lte=${futureSeriesLimit}&without_genres=10763,10764,10767&page=2`
+    `https://api.themoviedb.org/3/discover/tv?api_key=${ENV.TMDB_API_KEY}&language=en-US&sort_by=popularity.desc&air_date.gte=${todayStr}&air_date.lte=${futureSeriesLimit}&without_genres=10763,10764,10767&page=${rotatingPage}`
   ];
 
   const [moviePages, seriesPages] = await Promise.all([
@@ -967,6 +1040,7 @@ async function fetchTmdbCandidates(todayStr) {
   ]);
 
   for (const page of moviePages) {
+    if (!Array.isArray(page?.results)) { stats.discoveryFailures++; continue; }
     for (const item of page?.results || []) {
       if (!item?.id || EXCLUDED_INDIAN_LANGS.has(item.original_language)) continue;
       movieIds.add(String(item.id));
@@ -974,6 +1048,7 @@ async function fetchTmdbCandidates(todayStr) {
   }
 
   for (const page of seriesPages) {
+    if (!Array.isArray(page?.results)) { stats.discoveryFailures++; continue; }
     for (const item of page?.results || []) {
       if (!item?.id || EXCLUDED_INDIAN_LANGS.has(item.original_language)) continue;
       if (Array.isArray(item.genre_ids) && item.genre_ids.some((g) => EXCLUDED_TV_GENRES.has(g))) continue;
@@ -1026,7 +1101,7 @@ function inspectMovieReleaseInfo(details, now, todayStr) {
 
 // -------------------- Main Scan Routines --------------------
 
-async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, todayStr) {
+async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, todayStr, discovered = true) {
   const idStr = String(tmdbId);
   const fullKey = `${LOCK_NAMESPACE}:movie:${idStr}`;
   const hintKey = `${LOCK_NAMESPACE}:movie-request:${idStr}`;
@@ -1048,6 +1123,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
   }
 
   if (EXCLUDED_INDIAN_LANGS.has(details.original_language)) {
+    forgetSchedule("movie",idStr);
     if (existing) {
       if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
       else stats.processingErrors++;
@@ -1076,20 +1152,27 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
     withinFutureLimit &&
     (rel.isUnreleased || rel.daysSinceRelease <= MOVIE_WINDOW || Boolean(rel.upcomingHome));
 
-  const isNewDigitalWindow =
-    rel.hasHomeRelease &&
-    rel.daysSinceHome !== null &&
-    rel.daysSinceHome >= 0 &&
-    rel.daysSinceHome <= NEW_DIGITAL_TTL_DAYS;
-
-  if (!isEarlyCandidate && !isNewDigitalWindow) {
+  if (!isEarlyCandidate) {
+    forgetSchedule("movie", idStr);
+    if (rel.hasHomeRelease) stats.moviesSkippedHomeRelease++;
     if (existing) {
-      if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
-      else stats.processingErrors++;
+      if (await kvDelete(fullKey)) {
+        stats.purgedStaleLocks++;
+        if (existing.isNewDigital === true || existing.label === "جديد رقمي") stats.digitalLocksRetired++;
+      } else stats.processingErrors++;
     }
     await clearHintIfNeeded();
     return;
   }
+
+  const fingerprint = JSON.stringify([imdbId, details.release_date, rel.hasTheatrical, rel.upcomingHome, rel.isUnreleased]);
+  if (shouldSkipNegative("movie",idStr,fingerprint,now.getTime(),Boolean(existing || priorityHintSet.has(idStr)))) {
+    stats.moviesSkippedNegative++;
+    return;
+  }
+  // A failed or incomplete refresh must not renew a cached negative result.
+  const previousSeen = scanSchedule.get(scheduleId("movie",idStr))?.seenAt;
+  forgetSchedule("movie",idStr);
 
   stats.moviesScanned++;
 
@@ -1100,22 +1183,27 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
     return;
   }
 
-  const requireStrictEarly = !isNewDigitalWindow;
+  const requireStrictEarly = true;
   const reasons = {};
   const result = evaluateMovieStreams(streams, details, rel.isUnreleased, requireStrictEarly, (key) => {
     reasons[key] = (reasons[key] || 0) + 1;
   });
 
-  const sameTrack = Boolean(existing && existing.filterVer === MOVIE_FILTER_VER && existing.imdbId === imdbId);
+  const sameTrack = Boolean(existing && !existing.isNewDigital && existing.label === "نسخة مبكرة" && existing.filterVer === MOVIE_FILTER_VER && existing.imdbId === imdbId);
   const wasActive = sameTrack && existing.status === "active";
 
   if (!result.passed) {
-    if (existing && streams.some((row) => TRANSIENT_STREAM_ERROR_REGEX.test(extractStreamText(row)))) {
+    if (streams.some((row) => TRANSIENT_STREAM_ERROR_REGEX.test(extractStreamText(row)))) {
       stats.moviesDeferred++;
       console.warn(`[HOLD MOVIE] ${imdbId} PARTIAL_RESPONSE`);
       return;
     }
 
+    if (!existing) {
+      stats.moviesNegative++;
+      rememberNegative("movie",idStr,fingerprint,now.getTime(),negativeDelayMs("movie",-rel.daysSinceRelease,rel.hasTheatrical),discovered);
+      if (!discovered && Number.isFinite(previousSeen)) scanSchedule.get(scheduleId("movie",idStr)).seenAt = previousSeen;
+    }
     if (existing) {
       if (!wasActive) {
         // حذف فوري للأقفال القديمة أو المعلّقة (pending) التي أخفقت في التأكيد الثاني
@@ -1133,7 +1221,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
           else stats.processingErrors++;
           console.log(`[PURGED MOVIE (${nextMiss}/${MISS_STREAK_TO_PURGE})] ${details.title} (${imdbId}) — ${JSON.stringify(reasons)}`);
         } else {
-          const holdTtl = existing.isNewDigital ? MOVIE_NEW_DIGITAL_TTL_SEC : MOVIE_EARLY_TTL_SEC;
+          const holdTtl = MOVIE_EARLY_TTL_SEC;
           const heldPayload = {
             ...existing,
             missStreak: nextMiss,
@@ -1156,19 +1244,15 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
     return;
   }
 
-  const isNewDigital = isNewDigitalWindow;
-  const label = isNewDigital ? "جديد رقمي" : "نسخة مبكرة";
-  const color = isNewDigital ? "10b981" : "f43f5e";
+  const isNewDigital = false;
+  const label = "نسخة مبكرة";
+  const color = "f43f5e";
   const prevHits = sameTrack ? Number(existing.confirmHits || 0) : 0;
   const nextHits = wasActive ? Math.max(CONFIRM_HITS_REQUIRED, prevHits) : prevHits + 1;
   const nextStatus = wasActive || nextHits >= CONFIRM_HITS_REQUIRED ? "active" : "pending";
 
-  const refreshMs = isNewDigital ? MOVIE_NEW_DIGITAL_REFRESH_MS : MOVIE_EARLY_REFRESH_MS;
-  const ttlSec = nextStatus === "pending"
-    ? PENDING_LOCK_TTL_SEC
-    : (isNewDigital ? MOVIE_NEW_DIGITAL_TTL_SEC : MOVIE_EARLY_TTL_SEC);
-
-  await clearHintIfNeeded();
+  const refreshMs = MOVIE_EARLY_REFRESH_MS;
+  const ttlSec = nextStatus === "pending" ? PENDING_LOCK_TTL_SEC : MOVIE_EARLY_TTL_SEC;
 
   if (nextStatus === "active") {
     activeMoviesReport.push({
@@ -1191,6 +1275,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
     (!rel.isUnreleased || existing.strongSource === true)
   ) {
     stats.moviesUnchanged++;
+    await clearHintIfNeeded();
     return;
   }
 
@@ -1213,18 +1298,18 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
   };
 
   if (await kvPutJson(fullKey, payload, ttlSec)) {
+    await clearHintIfNeeded();
     if (nextStatus === "pending") {
       stats.moviesPending++;
       console.log(`[PENDING MOVIE (${nextHits}/${CONFIRM_HITS_REQUIRED})] ${details.title} (${imdbId}) => ${label} | ${result.sampleName}`);
     } else {
-      if (isNewDigital) stats.moviesLockedNewDigital++;
-      else stats.moviesLockedEarly++;
+      stats.moviesLockedEarly++;
       console.log(`[LOCKED MOVIE] ${details.title} (${imdbId}) => ${label} | ${result.sampleName}`);
     }
   }
 }
 
-async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now, todayStr) {
+async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now, todayStr, discovered = true) {
   const details = await fetchJsonSafe(
     `https://api.themoviedb.org/3/tv/${tvId}?api_key=${ENV.TMDB_API_KEY}&language=en-US&append_to_response=external_ids,alternative_titles,translations`
   );
@@ -1251,6 +1336,7 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
     details.status === "Planned" ||
     details.status === "Pilot"
   ) {
+    forgetSchedule("series",tvId);
     if (existingLock) {
       if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
       else stats.processingErrors++;
@@ -1307,6 +1393,7 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
 
   const queue = [...future.keys()].sort((a, b) => a - b).slice(0, MAX_EP_PROBES_PER_SERIES);
   if (queue.length === 0) {
+    forgetSchedule("series",tvId);
     if (existingLock) {
       if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
       else stats.processingErrors++;
@@ -1314,6 +1401,13 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
     return;
   }
 
+  const fingerprint = JSON.stringify([imdbId,activeSeason,queue.map(n=>[n,future.get(n)])]);
+  if (shouldSkipNegative("series",tvId,fingerprint,now.getTime(),Boolean(existingLock || priorSeasonKeys.length))) {
+    stats.seriesSkippedNegative++;
+    return;
+  }
+  const previousSeen = scanSchedule.get(scheduleId("series",tvId))?.seenAt;
+  forgetSchedule("series",tvId);
   stats.seriesScanned++;
 
   const maxPrevConfirmed = Math.max(
@@ -1347,7 +1441,7 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
       consecutiveMisses = 0;
       console.log(`[CHECK] ${imdbId} S${activeSeason}E${n} MATCH | ${sampleName}`);
     } else {
-      if (reasons.INVALID_ROW) {
+      if (reasons.INVALID_ROW || response.streams.some(row => TRANSIENT_STREAM_ERROR_REGEX.test(extractStreamText(row)))) {
         stats.seriesDeferred++;
         return;
       }
@@ -1360,6 +1454,12 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
   const wasActive = sameTrack && existingLock.status === "active";
 
   if (!confirmed.length) {
+    if (!existingLock) {
+      stats.seriesNegative++;
+      const daysUntil = (Date.parse(future.get(queue[0]))-Date.parse(todayStr))/86400000;
+      rememberNegative("series",tvId,fingerprint,now.getTime(),negativeDelayMs("series",daysUntil),discovered);
+      if (!discovered && Number.isFinite(previousSeen)) scanSchedule.get(scheduleId("series",tvId)).seenAt = previousSeen;
+    }
     if (existingLock) {
       if (!wasActive) {
         if (await kvDelete(fullKey)) {
@@ -1505,6 +1605,7 @@ async function main() {
     (k) =>
       k !== `${LOCK_NAMESPACE}:scanner:heartbeat` &&
       k !== `${LOCK_NAMESPACE}:scanner:lastRun` &&
+      k !== SCHEDULE_KEY &&
       !k.startsWith(`${LOCK_NAMESPACE}:movie-request:`)
   );
   stats.existingKeysFound = lockKeys.length;
@@ -1517,10 +1618,14 @@ async function main() {
   const tvKeyRe = new RegExp(`^${LOCK_NAMESPACE}:tv:(\\d+):s(\\d+):range$`);
   const hintKeyRe = new RegExp(`^${LOCK_NAMESPACE}:movie-request:(\\d+)$`);
 
+  scheduleWritable = true;
+  try { loadSchedule(await kvGetJson(SCHEDULE_KEY,true),now.getTime()); }
+  catch { scanSchedule.clear(); scheduleWritable = false; stats.scheduleReadErrors++; console.warn("[SCHEDULE] read failed; full scan without saved cooldowns"); }
+
   await mapWithConcurrency(lockKeys, 8, async (fullKey) => {
     const movieMatch = fullKey.match(movieKeyRe);
     if (movieMatch) {
-      const val = await kvGetJson(fullKey);
+      const val = await kvGetJson(fullKey,true);
       if (val) {
         existingLockMap.set(fullKey, val);
         lockedMovieIds.add(movieMatch[1]);
@@ -1530,7 +1635,7 @@ async function main() {
 
     const tvMatch = fullKey.match(tvKeyRe);
     if (tvMatch) {
-      const val = await kvGetJson(fullKey);
+      const val = await kvGetJson(fullKey,true);
       if (val) {
         existingLockMap.set(fullKey, val);
         lockedSeriesIds.add(tvMatch[1]);
@@ -1541,6 +1646,7 @@ async function main() {
     }
   });
 
+  if (stats.processingErrors) throw new Error("Existing lock read failed; aborting to preserve locks");
   const { movieIds, seriesIds, rotatingAsian } = await fetchTmdbCandidates(todayStr);
 
   // إعادة التدوير مع الحذف الفوري عند إتمام الفحص لمنع احتكار الطلبات المتعثرة
@@ -1552,19 +1658,29 @@ async function main() {
     .slice(0, MAX_PRIORITY_HINTS_PER_RUN);
   const priorityHintSet = new Set(priority);
 
-  const scanMovieIds = [...new Set([...priority, ...lockedMovieIds, ...movieIds])];
+  const discoveredMovies = new Set(movieIds);
+  const discoveredSeries = new Set(seriesIds);
+  for (const id of movieIds) touchDiscovery("movie",id,now.getTime());
+  for (const id of seriesIds) touchDiscovery("series",id,now.getTime());
+  const baseMovies = new Set([...priority,...lockedMovieIds,...movieIds]);
   for (const id of lockedSeriesIds) seriesIds.add(id);
+  const movieBacklog = dueBacklog("movie",baseMovies,now.getTime());
+  const seriesBacklog = dueBacklog("series",seriesIds,now.getTime());
+  stats.movieBacklog = movieBacklog.length;
+  stats.seriesBacklog = seriesBacklog.length;
+  const scanMovieIds = [...new Set([...priority,...lockedMovieIds,...movieBacklog,...movieIds])];
+  const scanSeriesIds = [...new Set([...lockedSeriesIds,...seriesBacklog,...seriesIds])];
 
   console.log(
-    `[QUEUE] Movies: ${scanMovieIds.length} (hints:${priority.length}/${hints.length}) | Series: ${seriesIds.size} | AsianSlot: ${rotatingAsian} | Concurrency: ${CONCURRENCY}x`
+    `[QUEUE] Movies: ${scanMovieIds.length} (hints:${priority.length}/${hints.length}) | Series: ${scanSeriesIds.length} | AsianSlot: ${rotatingAsian} | RotatingPage: ${stats.discoveryPage} | Concurrency: ${CONCURRENCY}x`
   );
 
   await mapWithConcurrency(scanMovieIds, CONCURRENCY, (id) =>
-    processMovie(id, existingLockMap, priorityHintSet, now, todayStr)
+    processMovie(id, existingLockMap, priorityHintSet, now, todayStr, discoveredMovies.has(id) || priorityHintSet.has(id))
   );
 
-  await mapWithConcurrency([...seriesIds], CONCURRENCY, (id) =>
-    processSeries(id, existingLockMap, lockedSeriesKeysByTvId, now, todayStr)
+  await mapWithConcurrency(scanSeriesIds, CONCURRENCY, (id) =>
+    processSeries(id, existingLockMap, lockedSeriesKeysByTvId, now, todayStr, discoveredSeries.has(id))
   );
 
   console.log(`--- ACTIVE LOCKED SERIES (${activeSeriesReport.length}) ---`);
@@ -1577,6 +1693,15 @@ async function main() {
     console.log(`* ${m.title} (${m.imdbId}) => ${m.label} | ${m.sample}`);
   }
 
+  const state = schedulePayload(now.getTime());
+  stats.scheduleEntries = state.entries.length;
+  if (scheduleWritable) {
+    try {
+      if (await kvPutJson(SCHEDULE_KEY,state,8*86400)) stats.scheduleWrites++;
+      else stats.scheduleWriteErrors++;
+    } catch { stats.scheduleWriteErrors++; console.warn("[SCHEDULE] write failed"); }
+  }
+  console.log(`[EFFICIENCY] home-release skipped=${stats.moviesSkippedHomeRelease} | negative cooldown skipped=${stats.moviesSkippedNegative+stats.seriesSkippedNegative} | retired digital locks=${stats.digitalLocksRetired} | schedule entries=${stats.scheduleEntries} | discovery failures=${stats.discoveryFailures}`);
   stats.finishedAt = new Date().toISOString();
   stats.durationSec = Math.round((Date.now() - startMs) / 1000);
 
@@ -1584,7 +1709,7 @@ async function main() {
     !stats.processingErrors &&
     !stats.moviesDeferred &&
     !stats.seriesDeferred &&
-    !stats.aioErrors;
+    !stats.aioErrors && !stats.discoveryFailures && !stats.scheduleReadErrors && !stats.scheduleWriteErrors;
 
   if (!(await kvPutJson(`${LOCK_NAMESPACE}:scanner:heartbeat`, { ...stats, healthy })) || stats.processingErrors) {
     process.exitCode = 1;
@@ -1610,6 +1735,7 @@ export {
   processMovie,
   processSeries,
   fetchAioStreams,
+  rotationPage, negativeDelayMs, loadSchedule, schedulePayload, shouldSkipNegative, dueBacklog,
   stats,
   main
 };
