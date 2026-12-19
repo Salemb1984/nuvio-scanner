@@ -2,7 +2,7 @@ name: Nuvio Scanner
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "12,42 * * * *"
   workflow_dispatch:
 
 permissions:
