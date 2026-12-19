@@ -1711,6 +1711,27 @@ async function resolvePrebuiltTitle(details, fallbackItem, isMovie) {
   return null;
 }
 
+function resolveArabicOrEnglishOverview(details, fallbackOverview = "") {
+  const translations = details?.translations?.translations;
+  if (Array.isArray(translations)) {
+    let bestAr = "";
+    let bestScore = -1;
+    for (const tr of translations) {
+      if (tr?.iso_639_1 !== "ar") continue;
+      const ov = (tr.data?.overview || "").trim();
+      if (!ov || !/[\u0600-\u06FF]/.test(ov)) continue;
+      const regionBonus = tr.iso_3166_1 === "SA" ? 20 : (tr.iso_3166_1 === "AE" ? 10 : 0);
+      const score = ov.length + regionBonus;
+      if (score > bestScore) {
+        bestScore = score;
+        bestAr = ov;
+      }
+    }
+    if (bestAr) return bestAr;
+  }
+  return (details?.overview || fallbackOverview || "").trim();
+}
+
 function isLowVoteLgbtWork(details, item, isMovie) {
   if (!details) return false;
   const voteCount = Math.max(details.vote_count || 0, item?.vote_count || 0);
@@ -2100,7 +2121,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
     const imdbRating = ratingVal > 0 ? ratingVal.toFixed(1) : undefined;
     const dateStr = isMovie ? (item.release_date || details.release_date) : (item.first_air_date || details.first_air_date);
     const year = dateStr ? dateStr.split("-")[0] : "";
-    const overview = String(item.overview || details.overview || "").trim().slice(0, 400);
+    const overview = resolveArabicOrEnglishOverview(details, item.overview).slice(0, 500);
 
     const row = {
       id: contentId,
