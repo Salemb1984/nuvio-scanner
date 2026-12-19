@@ -2,7 +2,7 @@ name: Nuvio Scanner
 
 on:
   schedule:
-    - cron: "0,30 * * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -16,30 +16,23 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
         with:
-          persist-credentials: false
+          node-version: "22"
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
-        with:
-          node-version: "24"
+      - name: Syntax check & Unit tests
+        run: npm run verify
 
-      - name: Validate JavaScript syntax
-        run: |
-          node --version
-          node --check scanner.mjs
-
-      - name: Run Scanner
+      - name: Run Nuvio Scanner v9.4.3
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
-          TORBOX_API_KEY: ${{ secrets.TORBOX_API_KEY }}
-          ANIMESUB_KEY: ${{ secrets.ANIMESUB_KEY }}
-          AIOSTREAMS_URL: ${{ secrets.AIOSTREAMS_URL }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          AIOSTREAMS_URL: ${{ secrets.AIOSTREAMS_URL }}
         run: node scanner.mjs

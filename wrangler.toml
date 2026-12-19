@@ -1,0 +1,11 @@
+name = "nuvio-s"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# ملاحظة أمنية:
+# - لا نضع أي مفاتيح أو Secrets هنا لأن المستودع عام (Public).
+# - عند النشر من GitHub Actions، يتم حقن معرف KV تلقائياً من سر CF_KV_NAMESPACE_ID
+#   ويُستخدم خيار --keep-vars للحفاظ على جميع أسرار Cloudflare الحالية كما هي دون تغيير.
+[[kv_namespaces]]
+binding = "EARLY_KV"
+id = "REPLACE_WITH_CF_KV_NAMESPACE_ID"

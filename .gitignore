@@ -1,1 +1,15 @@
+# Secrets & local environment files
+.env
+.env.*
+*.pem
+*.key
+
+# Dependencies & build artifacts
+node_modules/
+coverage/
+.wrangler/
+wrangler.deploy.toml
+
+# Editor / MCP local configs
 .vscode/
+.DS_Store

@@ -1,0 +1,2428 @@
+// Nuvio Ultimate Cinematic Pro 9.4.3 (Modular Production Build)
+// Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
+// Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
+
+import {
+  ADDON_VERSION,
+  RENDER_VERSION,
+  STATIC_ADDON_ID,
+  LOCK_NAMESPACE,
+  AWARDS_KV_KEY,
+  PREBUILT_KV_KEY,
+  HEARTBEAT_KV_KEY,
+  MOVIE_FILTER_VER,
+  SERIES_LOCK_VER,
+  NEW_DIGITAL_TTL_DAYS,
+  MOVIE_WINDOW,
+  MOVIE_EARLY_VALID_MS,
+  SERIES_LOCK_MAX_AGE_MS,
+  PREBUILT_MAX_AGE_MS,
+  EXCLUDED_INDIAN_LANGS,
+  EXCLUDED_INDIAN_LANGS_PARAM,
+  EXCLUDED_TV_GENRES,
+  EXCLUDED_TODAY_TV_GENRES,
+  GUARANTEED_OSCAR_IDS
+} from "./src/shared/constants.mjs";
+
+import {
+  safeDecode,
+  releaseDay,
+  episodeLabel,
+  formatArabicDayMonth,
+  formatArabicComingDate,
+  movieCalendar,
+  getTrueOfficialAiredEpisodeFromSeason,
+  getBatchInfoFromSeason,
+  isPureLatinEnglish,
+  isPureArabicOrLatin,
+  isLowVoteLgbtWork,
+  resolveArabicOrEnglishOverview
+} from "./src/shared/calendar.mjs";
+
+import {
+  validateMovieLock,
+  validateSeriesLock,
+  validateAwardsDoc,
+  validatePrebuiltBundle
+} from "./src/shared/kv-schema.mjs";
+
+import {
+  KART,
+  buildCinematicTopBanner,
+  serveArt,
+  kRoute,
+  kURL,
+  kPhoto,
+  kCheck,
+  setPosterHooks
+} from "./src/poster-engine.mjs";
+
+const DEFAULT_RATE_LIMIT_PER_MINUTE = 1500;
+const logTimes = new Map();
+let telemetryStartedAt = Date.now();
+const telemetry = {
+  svgServed: 0,
+  svgFallback: 0,
+  jpegServed: 0,
+  jpegRescuedW185: 0,
+  jpegOriginalFallback: 0,
+  jpegRedirectFallback: 0,
+  catalogPrebuiltHits: 0,
+  catalogLiveHits: 0,
+  catalogDegraded: 0,
+  awardsKvHits: 0,
+  awardsFallback: 0,
+  recentEvents: []
+};
+function maybeResetTelemetry() {
+  if (Date.now() - telemetryStartedAt > 3600000) {
+    telemetryStartedAt = Date.now();
+    for (const k of Object.keys(telemetry)) {
+      if (Array.isArray(telemetry[k])) telemetry[k] = [];
+      else telemetry[k] = 0;
+    }
+  }
+}
+function recordTelemetry(metric, note = null) {
+  maybeResetTelemetry();
+  if (typeof telemetry[metric] === "number") telemetry[metric]++;
+  if (note) {
+    telemetry.recentEvents.push({
+      at: new Date().toISOString(),
+      metric,
+      note: String(note).slice(0, 100)
+    });
+    if (telemetry.recentEvents.length > 15) telemetry.recentEvents.shift();
+  }
+}
+function getTelemetrySnapshot() {
+  maybeResetTelemetry();
+  return {
+    windowStartedAt: new Date(telemetryStartedAt).toISOString(),
+    ...telemetry,
+    recentEvents: [...telemetry.recentEvents]
+  };
+}
+function warnOnce(code) {
+  const now = Date.now();
+  if (now - (logTimes.get(code) || 0) < 60000) return;
+  logTimes.set(code, now);
+  console.warn("[Nuvio] " + code);
+}
+function fault(health, code) {
+  if (health) health.failed = true;
+  warnOnce(code);
+}
+async function safeCacheMatch(cache, key) {
+  if (!cache) return null;
+  try { return await cache.match(key); } catch { warnOnce("cache-read"); return null; }
+}
+function cacheLater(ctx, cache, key, response) {
+  if (!cache) return;
+  const work = Promise.resolve().then(() => cache.put(key, response)).catch(() => warnOnce("cache-write"));
+  if (ctx?.waitUntil) ctx?.waitUntil?.(work);
+}
+function staleKey(key) { return new Request(key.url + (key.url.includes("?") ? "&" : "?") + "__stale=1"); }
+function storeGood(ctx, cache, key, body, headers, ttl) {
+  cacheLater(ctx, cache, key, new Response(body, {headers}));
+  // Bounded last-good snapshot. Never extend it on a failed refresh.
+  const h = new Headers(headers);
+  h.set("Cache-Control", `public, max-age=${Math.max(ttl + 300, 86400)}`);
+  h.set("X-Nuvio-Snapshot-At", String(Date.now()));
+  cacheLater(ctx, cache, staleKey(key), new Response(body, {headers:h}));
+}
+function isEarlyPosterUrl(posterUrl) {
+  if (typeof posterUrl !== "string") return false;
+  if (/\/f43f5e\//i.test(posterUrl)) return true;
+  const decoded = safeDecode(posterUrl);
+  return decoded.includes("مبكرة") || decoded.includes("مبكراً");
+}
+async function degradedCatalog(cache, key, headers, partial = []) {
+  recordTelemetry("catalogDegraded", key?.url || "catalog");
+  const stale = await safeCacheMatch(cache, staleKey(key));
+  let metas = partial;
+  let state = "PARTIAL";
+  if (stale) {
+    try {
+      const doc = await stale.json();
+      if (Array.isArray(doc.metas) && doc.metas.length >= partial.length) {
+        metas = doc.metas;
+        state = "STALE";
+      }
+    } catch { warnOnce("stale-json"); }
+  }
+  // Never present a stale early-release badge as current evidence,
+  // while preserving valid non-early badges (متوفر / جديد / سينما / منتهي / etc.).
+  metas = metas.map(item => {
+    const stripEarly = isEarlyPosterUrl(item?.poster);
+    if (!stripEarly) return item;
+    return {
+      ...item,
+      poster: kURL(item.poster, "plain", "", {}),
+      description: ["بيانات غير محدثة — تعذر التحقق", item.description].filter(Boolean).join(" • ")
+    };
+  });
+  return new Response(JSON.stringify({ metas, cacheMaxAge: 0, staleRevalidate: 60, staleError: 3600 }), {
+    status: metas.length || state === "STALE" ? 200 : 503,
+    headers: {
+      ...headers,
+      "Cache-Control": "no-store",
+      "X-Nuvio-Cache": state,
+      "X-Nuvio-Dynamic": "1",
+      "X-Nuvio-Version": ADDON_VERSION,
+      ...(metas.length || state === "STALE" ? {} : { "Retry-After": "30" })
+    }
+  });
+}
+
+setPosterHooks({ warnOnce, recordTelemetry });
+
+const DEFAULT_TTL_STABLE = 604800;  // 7 أيام للأعمال المنتهية والمستقرة
+const DEFAULT_TTL_RECENT = 86400;   // 24 ساعة للأعمال الحديثة
+const DEFAULT_TTL_DYNAMIC = 300;    // 5 دقائق للأعمال المتغيرة لتسريع التزامن بين الأجهزة
+
+
+const GENRE_OPTIONS = [
+  "All", "Action", "Adventure", "Animation", "Anime", "Arabic", "Asian",
+  "Comedy", "Crime", "Documentary", "Drama", "Family", "Fantasy",
+  "History", "Horror", "Korean", "Mystery", "Romance", "Sci-Fi",
+  "Thriller", "War", "Western"
+];
+
+const SPECIAL_MOVIE_SORTS = [
+  "Popular", "Top Rated", "New Releases", "Coming Soon"
+];
+
+
+const CATALOGS = [
+  {
+    type: "movie",
+    id: "mov-search",
+    name: "Search",
+    extra: [
+      { name: "search", isRequired: true },
+      { name: "skip", isRequired: false }
+    ]
+  },
+  {
+    type: "series",
+    id: "tv-search",
+    name: "Search",
+    extra: [
+      { name: "search", isRequired: true },
+      { name: "skip", isRequired: false }
+    ]
+  },
+  {
+    type: "movie",
+    id: "mov-early",
+    name: "Early Releases",
+    extra: [{ name: "skip", isRequired: false }]
+  },
+  {
+    type: "series",
+    id: "tv-early",
+    name: "Early Releases",
+    extra: [{ name: "skip", isRequired: false }]
+  },
+  { type: "movie", id: "mov-trending", name: "Trending", filterType: "genres" },
+  { type: "movie", id: "mov-popular", name: "Popular", filterType: "genres" },
+  { type: "movie", id: "mov-new", name: "New Releases", filterType: "genres" },
+  { type: "movie", id: "mov-now", name: "Now Playing", filterType: "genres" },
+  { type: "movie", id: "mov-top", name: "Top Rated", filterType: "genres" },
+  { type: "movie", id: "mov-soon", name: "Coming Soon", filterType: "genres" },
+  { type: "movie", id: "mov-oscar", name: "Oscar Winners", filterType: "specialMovie" },
+  { type: "movie", id: "mov-pixar", name: "Pixar", filterType: "specialMovie" },
+  { type: "movie", id: "mov-disney-anim", name: "Disney Animation", filterType: "specialMovie" },
+  { type: "series", id: "tv-trending", name: "Trending", filterType: "genres" },
+  { type: "series", id: "tv-popular", name: "Popular", filterType: "genres" },
+  { type: "series", id: "tv-new", name: "New Releases", filterType: "genres" },
+  { type: "series", id: "tv-today", name: "Today", filterType: "genres" },
+  { type: "series", id: "tv-now", name: "Airing Now", filterType: "genres" },
+  { type: "series", id: "tv-top", name: "Top Rated", filterType: "genres" },
+  { type: "series", id: "tv-soon", name: "Coming Soon", filterType: "genres" }
+];
+
+const CATALOGS_WITH_EXTRAS = CATALOGS.map((cat) => {
+  if (cat.extra) return cat;
+  const options = cat.filterType === "specialMovie" ? SPECIAL_MOVIE_SORTS : GENRE_OPTIONS;
+  const { filterType, ...cleanCat } = cat;
+  return {
+    ...cleanCat,
+    extra: [
+      { name: "skip", isRequired: false },
+      { name: "genre", isRequired: false, options }
+    ]
+  };
+});
+
+function getRuntimeConfig(env, fallbackOrigin = "") {
+  const parsePosInt = (val, def) => {
+    const n = parseInt(val || "", 10);
+    return Number.isFinite(n) && n > 0 ? n : def;
+  };
+  const rawPublicOrigin = (env?.PUBLIC_ORIGIN || "").trim().replace(/\/$/, "");
+  const hasExplicitPublicOrigin = Boolean(rawPublicOrigin);
+  return {
+    workerOrigin: rawPublicOrigin || fallbackOrigin || "https://example.invalid",
+    hasExplicitPublicOrigin,
+    ttlStable: parsePosInt(env?.CACHE_TTL_STABLE, DEFAULT_TTL_STABLE),
+    ttlRecent: parsePosInt(env?.CACHE_TTL_RECENT, DEFAULT_TTL_RECENT),
+    ttlDynamic: parsePosInt(env?.CACHE_TTL_DYNAMIC, DEFAULT_TTL_DYNAMIC),
+    statusKey: (env?.STATUS_KEY || "").trim(),
+    allowQueryStatusKey: String(env?.ALLOW_QUERY_STATUS_KEY || "").toLowerCase() === "true"
+  };
+}
+
+function timingSafeEqualStr(a, b) {
+  const strA = String(a || "");
+  const strB = String(b || "");
+  const enc = new TextEncoder();
+  const bufA = enc.encode(strA);
+  const bufB = enc.encode(strB);
+  const maxLen = Math.max(bufA.length, bufB.length);
+  let diff = bufA.length ^ bufB.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (bufA[i] || 0) ^ (bufB[i] || 0);
+  }
+  return diff === 0 && bufA.length > 0;
+}
+
+
+function buildDynamicEarlySources(env) {
+  const sources = [];
+  const rawAioUrl = (env?.AIOSTREAMS_URL || "").trim();
+  if (rawAioUrl) {
+    const cleanBase = rawAioUrl.replace(/\/manifest\.json$/i, "").replace(/\/+$/, "");
+    sources.push({
+      name: "AIOStreams Stable",
+      url: `${cleanBase}/manifest.json`
+    });
+  }
+  return sources;
+}
+
+async function fetchTmdbJsonSafe(url, cacheTtl = 3600, timeoutMs = 4500, retries = 0, health = null) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(timeoutMs),
+        cf: cacheTtl > 0 ? { cacheEverything: true, cacheTtlByStatus: {"200-299":cacheTtl,"300-599":-1} } : undefined
+      });
+      if (res.ok) return await res.json();
+      if ((res.status === 429 || res.status >= 500) && attempt < retries) {
+        await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+        continue;
+      }
+      fault(health, "tmdb-http-" + res.status);
+      return null;
+    } catch (e) {
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 250));
+        continue;
+      }
+      fault(health, "tmdb-network-or-json");
+      return null;
+    }
+  }
+  return null;
+}
+
+async function mapWithConcurrencyLimit(items, limit, asyncMapper, health = null) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (nextIndex < items.length) {
+      const current = nextIndex++;
+      try {
+        results[current] = await asyncMapper(items[current], current);
+      } catch (e) {
+        fault(health, "mapper-failure");
+        results[current] = null;
+      }
+    }
+  }
+
+  const workersCount = Math.min(limit, items.length);
+  const workers = [];
+  for (let i = 0; i < workersCount; i++) {
+    workers.push(worker());
+  }
+  await Promise.all(workers);
+  return results;
+}
+
+function getItemCacheTtlByStatus(status, cfg) {
+  if (!status || !status.label) return cfg.ttlDynamic;
+  if (status.isDynamicEarly || status.needsMovieCheck || status.unverified) return cfg.ttlDynamic;
+  const lbl = status.label;
+  if (["أوسكار", "جوائز كبرى", "كلاسيكي", "متوفر", "منتهي", "ملغى"].includes(lbl)) {
+    return cfg.ttlStable;
+  }
+  if (lbl === "جديد" || lbl.startsWith("جديد ") || lbl.startsWith("موسم جديد")) {
+    return cfg.ttlRecent;
+  }
+  return cfg.ttlDynamic;
+}
+
+async function getCachedResolvedItem(cache, workerOrigin, mediaType, tmdbId) {
+  if (!cache || !workerOrigin || !tmdbId) return null;
+  try {
+    const req = new Request(`${workerOrigin}/__item-meta-v6/${ADDON_VERSION}/${mediaType}/${tmdbId}`);
+    const match = await cache.match(req);
+    if (match) return await match.json();
+  } catch (e) { warnOnce("cache-read"); }
+  return null;
+}
+
+async function setCachedResolvedItem(cache, workerOrigin, mediaType, tmdbId, payload, ttlSeconds) {
+  if (!cache || !workerOrigin || !tmdbId || !payload) return;
+  try {
+    const req = new Request(`${workerOrigin}/__item-meta-v6/${ADDON_VERSION}/${mediaType}/${tmdbId}`);
+    const resp = new Response(JSON.stringify({...payload,expiresAt:Date.now()+ttlSeconds*1000}), {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": `public, max-age=${ttlSeconds}`
+      }
+    });
+    await cache.put(req, resp);
+  } catch (e) { warnOnce("cache-write"); }
+}
+
+async function getCachedPosterUrl(cache, workerOrigin, mediaType, cleanId, versionParam = "") {
+  if (!cache || !workerOrigin || !cleanId) return null;
+  try {
+    const vKey = encodeURIComponent(versionParam || "default");
+    const req = new Request(`${workerOrigin}/__poster-cache-v4/${ADDON_VERSION}/${mediaType}/${encodeURIComponent(cleanId)}/${vKey}`);
+    const match = await cache.match(req);
+    if (match) return await match.json();
+  } catch (e) { warnOnce("cache-read"); }
+  return null;
+}
+
+async function setCachedPosterUrl(cache, workerOrigin, mediaType, cleanId, versionParam, posterUrl, ttlSeconds) {
+  if (!cache || !workerOrigin || !cleanId || !posterUrl) return;
+  try {
+    const vKey = encodeURIComponent(versionParam || "default");
+    const req = new Request(`${workerOrigin}/__poster-cache-v4/${ADDON_VERSION}/${mediaType}/${encodeURIComponent(cleanId)}/${vKey}`);
+    const resp = new Response(JSON.stringify({ posterUrl, cachedAt: Date.now() }), {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": `public, max-age=${ttlSeconds}`
+      }
+    });
+    await cache.put(req, resp);
+  } catch (e) { warnOnce("cache-write"); }
+}
+
+
+async function fetchCinemetaEnglishTitle(imdbId, mediaType) {
+  if (!imdbId) return { title: "", transientError: false };
+  try {
+    const res = await fetch(`https://v3-cinemeta.strem.io/meta/${mediaType}/${imdbId}.json`, {
+      signal: AbortSignal.timeout(2500),
+      cf: { cacheTtl: 86400, cacheEverything: true }
+    });
+    if (!res.ok) return { title: "", transientError: res.status >= 500 || res.status === 429 };
+    const data = await res.json();
+    const name = data?.meta?.name || "";
+    return { title: isPureLatinEnglish(name) ? name.trim() : "", transientError: false };
+  } catch (e) {
+    return { title: "", transientError: true };
+  }
+}
+
+async function fetchCinemetaMetaFallback(mediaType, imdbId) {
+  if (!imdbId || !imdbId.startsWith("tt")) return null;
+  try {
+    const res = await fetch(`https://v3-cinemeta.strem.io/meta/${mediaType}/${encodeURIComponent(imdbId)}.json`, {
+      signal: AbortSignal.timeout(4500),
+      cf: { cacheTtl: 3600, cacheEverything: true }
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.meta || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function resolveGlobalEnglishOrArabicTitle(details, fallbackItem = null, isMovie = true) {
+  const candidates = [];
+  const origLang = (details?.original_language || fallbackItem?.original_language || "").toLowerCase();
+  const isArabicWork = origLang === "ar";
+
+  if (isMovie) {
+    if (details?.title) candidates.push(details.title);
+    if (fallbackItem?.title) candidates.push(fallbackItem.title);
+    for (const tr of details?.translations?.translations || []) {
+      if (tr.iso_639_1 === "en" && tr.data?.title) candidates.push(tr.data.title);
+    }
+    const altTitles = details?.alternative_titles?.titles || [];
+    for (const alt of altTitles) {
+      if (["US", "GB", "CA", "AU", "NZ", "IE", "SG", "PH", "INT"].includes(alt.iso_3166_1) && alt.title) {
+        candidates.push(alt.title);
+      }
+    }
+    for (const alt of altTitles) {
+      if (alt.title) candidates.push(alt.title);
+    }
+    if (details?.original_title) candidates.push(details.original_title);
+    if (fallbackItem?.original_title) candidates.push(fallbackItem.original_title);
+  } else {
+    if (details?.name) candidates.push(details.name);
+    if (fallbackItem?.name) candidates.push(fallbackItem.name);
+    for (const tr of details?.translations?.translations || []) {
+      if (tr.iso_639_1 === "en" && tr.data?.name) candidates.push(tr.data.name);
+    }
+    const altResults = details?.alternative_titles?.results || [];
+    for (const alt of altResults) {
+      if (["US", "GB", "CA", "AU", "NZ", "IE", "SG", "PH", "INT"].includes(alt.iso_3166_1) && alt.title) {
+        candidates.push(alt.title);
+      }
+    }
+    for (const alt of altResults) {
+      if (alt.title) candidates.push(alt.title);
+    }
+    if (details?.original_name) candidates.push(details.original_name);
+    if (fallbackItem?.original_name) candidates.push(fallbackItem.original_name);
+  }
+
+  const cleanCandidates = candidates.map((t) => (t || "").trim()).filter(Boolean);
+  const pureEnglish = cleanCandidates.find((t) => isPureLatinEnglish(t));
+  if (pureEnglish) return { title: pureEnglish, transientError: false };
+
+  let transientError = false;
+  const imdbId = details?.external_ids?.imdb_id;
+  if (imdbId) {
+    const cinemetaRes = await fetchCinemetaEnglishTitle(imdbId, isMovie ? "movie" : "series");
+    if (cinemetaRes.title) return { title: cinemetaRes.title, transientError: false };
+    transientError = cinemetaRes.transientError;
+  }
+
+  if (isArabicWork) {
+    const arabicTitle = cleanCandidates.find((t) => isPureArabicOrLatin(t));
+    if (arabicTitle) return { title: arabicTitle, transientError: false };
+    for (const tr of details?.translations?.translations || []) {
+      if (tr.iso_639_1 === "ar") {
+        const arName = isMovie ? tr.data?.title : tr.data?.name;
+        if (arName && isPureArabicOrLatin(arName)) return { title: arName.trim(), transientError: false };
+      }
+    }
+  }
+
+  return { title: null, transientError };
+}
+
+
+
+async function getLockedEarlyStatus(env, lockKey, health = null) {
+  if (!lockKey || !env || !env.EARLY_KV) { if (lockKey) fault(health,"kv-unbound"); return null; }
+  const fullKey = `${LOCK_NAMESPACE}:${lockKey}`;
+  try {
+    const kvData = await env.EARLY_KV.get(fullKey, { type: "json" });
+    if (kvData && kvData.label) return kvData;
+  } catch (e) { fault(health,"kv-read"); }
+  return null;
+}
+
+async function getSeasonEarlyLockDirect(env, tvId, season, health = null) {
+  return await getLockedEarlyStatus(env, `tv:${tvId}:s${season}:range`, health);
+}
+
+async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnapshot, health = null) {
+  if (!details?.id || !Array.isArray(details.seasons) || !apiKey) return [];
+
+  const specialsSeason = details.seasons.find(
+    (s) => Number(s.season_number) === 0 && Number(s.episode_count) > 0
+  );
+  const regularSeasons = details.seasons
+    .filter((s) => Number(s.season_number) > 0 && Number(s.episode_count) > 0)
+    .sort((a, b) => Number(a.season_number) - Number(b.season_number))
+    .slice(-25);
+
+  const seasonsToFetch = specialsSeason ? [specialsSeason, ...regularSeasons] : regularSeasons;
+  if (seasonsToFetch.length === 0) return [];
+
+  const isEnded = details.status === "Ended" || details.status === "Canceled";
+  const seasonCacheTtl = isEnded ? 86400 : 900;
+
+  const seasonsData = await mapWithConcurrencyLimit(seasonsToFetch, 6, (s) =>
+    fetchTmdbJsonSafe(
+      `https://api.themoviedb.org/3/tv/${details.id}/season/${s.season_number}?api_key=${apiKey}&language=en-US`,
+      seasonCacheTtl, 4500, 1, health
+    ), health
+  );
+
+  const videos = [];
+  for (const sData of seasonsData) {
+    if (!sData || !Array.isArray(sData.episodes)) { fault(health,"season-data"); continue; }
+    const seasonNum = Number(sData.season_number);
+    seasonSnapshot?.set(seasonNum, sData);
+    for (const ep of sData.episodes) {
+      const epNum = Number(ep?.episode_number);
+      if (isNaN(seasonNum) || !epNum) continue;
+      const releasedIso = ep.air_date ? `${ep.air_date}T00:00:00.000Z` : undefined;
+      videos.push({
+        id: `${baseContentId}:${seasonNum}:${epNum}`,
+        title: (ep.name && ep.name.trim()) ? ep.name.trim() : `Episode ${epNum}`,
+        season: seasonNum,
+        episode: epNum,
+        released: releasedIso,
+        overview: ep.overview || "",
+        thumbnail: ep.still_path ? `https://image.tmdb.org/t/p/w500${ep.still_path}` : undefined
+      });
+    }
+  }
+
+  return videos;
+}
+
+function extractBestLogoUrl(details) {
+  const logos = details?.images?.logos;
+  if (!Array.isArray(logos) || logos.length === 0) return undefined;
+  const enLogos = logos.filter((l) => l && l.file_path && (l.iso_639_1 === "en" || !l.iso_639_1));
+  const pool = enLogos.length > 0 ? enLogos : logos.filter((l) => l && l.file_path);
+  if (pool.length === 0) return undefined;
+  const pngPreferred = pool.find((l) => !String(l.file_path).endsWith(".svg")) || pool[0];
+  return `https://image.tmdb.org/t/p/w500${pngPreferred.file_path}`;
+}
+
+function extractTrailers(details) {
+  const vids = details?.videos?.results;
+  if (!Array.isArray(vids) || vids.length === 0) return undefined;
+  const ytTrailers = vids
+    .filter((v) => v && v.site === "YouTube" && v.key && (v.type === "Trailer" || v.type === "Teaser"))
+    .sort((a, b) => Number(b.official === true) - Number(a.official === true) || Number(b.type === "Trailer") - Number(a.type === "Trailer"))
+    .slice(0, 2)
+    .map((v) => ({ source: v.key, type: "Trailer" }));
+  return ytTrailers.length > 0 ? ytTrailers : undefined;
+}
+
+function buildMetaLinks(mediaType, imdbId, imdbRating, genres, cast, director) {
+  const links = [];
+  const genreCatalogId = mediaType === "movie" ? "mov-popular" : "tv-popular";
+  if (imdbId) {
+    links.push({ name: imdbRating || "IMDb", category: "imdb", url: `https://imdb.com/title/${imdbId}` });
+  }
+  for (const g of genres) {
+    links.push({ name: g, category: "Genres", url: `stremio:///discover/${encodeURIComponent(mediaType)}/${genreCatalogId}?genre=${encodeURIComponent(g)}` });
+  }
+  for (const d of director) {
+    links.push({ name: d, category: "Directors", url: `stremio:///search?search=${encodeURIComponent(d)}` });
+  }
+  for (const c of cast) {
+    links.push({ name: c, category: "Cast", url: `stremio:///search?search=${encodeURIComponent(c)}` });
+  }
+  return links.length > 0 ? links : undefined;
+}
+
+function clientResponse(response, isDynamic, hit) {
+  const resHeaders = new Headers(response.headers);
+  resHeaders.set("X-Nuvio-Version", ADDON_VERSION);
+  resHeaders.set("X-Nuvio-Cache", hit ? "HIT" : "MISS");
+  if (isDynamic) {
+    resHeaders.set("Cache-Control", "no-cache, max-age=0, must-revalidate");
+  }
+  return new Response(response.body, { status: response.status, headers: resHeaders });
+}
+
+// Awards requests are deduplicated within a catalog request, not across isolates/requests.
+
+const nuvioOriginal = {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const cfg = getRuntimeConfig(env, url.origin);
+    const workerOrigin = cfg.workerOrigin;
+
+    // مسار عام يقبل أي تثبيت قديم أو جديد (/v9.3.3/ أو /v9.3.7/ إلخ) دون تعديل يدوي
+    url.pathname = url.pathname.replace(/^\/v\d+(?:\.\d+){1,3}(?=\/|$)/i, "") || "/";
+
+    const rawPathSegments = url.pathname.split("/");
+    const decodedPathSegments = rawPathSegments.map((seg) => safeDecode(seg));
+    const path = decodedPathSegments.join("/");
+    const earlySources = buildDynamicEarlySources(env);
+
+    const headers = {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Status-Key, Save-Data",
+      "Access-Control-Expose-Headers": "X-Nuvio-Version, X-Nuvio-Cache, X-Nuvio-Format, X-Nuvio-Dynamic, X-Nuvio-Degraded",
+      "Content-Type": "application/json; charset=utf-8"
+    };
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { headers });
+    }
+
+    if (/^\/art[123]\//.test(url.pathname)) return serveArt(url,env,ctx);
+    if (path === "/status" || path === "/health") {
+      headers["Cache-Control"] = "private, no-store";
+      if (!cfg.statusKey) {
+        return new Response(
+          JSON.stringify({
+            error: "Forbidden: STATUS_KEY is mandatory. Set STATUS_KEY in Cloudflare Environment Variables."
+          }),
+          { status: 403, headers }
+        );
+      }
+
+      const providedHeaderKey =
+        (request.headers.get("X-Status-Key") || "").trim() ||
+        (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
+      const providedQueryKey = cfg.allowQueryStatusKey ? (url.searchParams.get("key") || "").trim() : "";
+
+      const isAuthorized =
+        timingSafeEqualStr(providedHeaderKey, cfg.statusKey) ||
+        timingSafeEqualStr(providedQueryKey, cfg.statusKey);
+
+      if (!isAuthorized) {
+        return new Response(JSON.stringify({ error: "Unauthorized: Invalid status key" }), { status: 401, headers });
+      }
+
+      const cache = typeof caches !== "undefined" ? caches.default : null;
+
+      const debugId = (url.searchParams.get("id") || "").trim();
+      const debugType = (url.searchParams.get("type") || "movie").trim();
+      if (debugId) {
+        const apiKey = env.TMDB_API_KEY;
+        if (!apiKey) {
+          return new Response(JSON.stringify({ error: "Missing TMDB_API_KEY" }), { status: 500, headers });
+        }
+        const diag = await diagnoseItemStatus({
+          rawId: debugId,
+          mediaType: debugType,
+          apiKey,
+          env,
+          cache,
+          workerOrigin,
+          ctx
+        });
+        return new Response(JSON.stringify(diag, null, 2), { headers });
+      }
+
+      const readScannerHeartbeat = async () => {
+        if (env && env.EARLY_KV) {
+          try {
+            const hb = await env.EARLY_KV.get(HEARTBEAT_KV_KEY, { type: "json" });
+            if (hb) return hb;
+          } catch (e) {}
+        }
+        return null;
+      };
+
+      const readKvMeta = async (kvKey) => {
+        if (env && env.EARLY_KV) {
+          try {
+            return await env.EARLY_KV.get(kvKey, { type: "json" });
+          } catch (e) {}
+        }
+        return null;
+      };
+
+      const [scannerHeartbeat, prebuiltDoc, awardsDoc, sourceHealth] = await Promise.all([
+        readScannerHeartbeat(),
+        readKvMeta(PREBUILT_KV_KEY),
+        readKvMeta(AWARDS_KV_KEY),
+        Promise.all(
+          earlySources.map(async (src) => {
+            const t0 = Date.now();
+            try {
+              const res = await fetch(src.url, {
+                signal: AbortSignal.timeout(6000),
+                headers: { "User-Agent": `Nuvio-HealthCheck/${ADDON_VERSION}` }
+              });
+              return { name: src.name, ok: res.ok, status: res.status, latencyMs: Date.now() - t0 };
+            } catch (e) {
+              return { name: src.name, ok: false, status: "TIMEOUT/ERROR", latencyMs: Date.now() - t0 };
+            }
+          })
+        )
+      ]);
+
+      const warnings = [];
+      const versionsMatch =
+        scannerHeartbeat?.filterVersions?.series === SERIES_LOCK_VER &&
+        scannerHeartbeat?.filterVersions?.movie === MOVIE_FILTER_VER;
+      if (scannerHeartbeat && !versionsMatch) {
+        warnings.push("إصدار فلاتر الفاحص لا يطابق إصدار الخادم (حدّث scanner.mjs وشغّل الفحص).");
+      }
+      if (scannerHeartbeat?.healthy === false) {
+        warnings.push("آخر عملية فحص سجّلت أخطاء اتصال أو تأجيل طلبات.");
+      }
+
+      let scannerStale = true;
+      let minutesSinceLastPulse = null;
+      const rawPulseTime = scannerHeartbeat?.finishedAt || scannerHeartbeat?.ranAt || scannerHeartbeat?.startedAt;
+      if (rawPulseTime) {
+        const lastTs = new Date(rawPulseTime).getTime();
+        if (Number.isFinite(lastTs)) {
+          minutesSinceLastPulse = Math.round((Date.now() - lastTs) / 60000);
+          if (minutesSinceLastPulse <= 60) {
+            scannerStale = false;
+          } else {
+            warnings.push(`تحذير: مرّت ${minutesSinceLastPulse} دقيقة منذ آخر نبضة للفاحص الخارجي (أكثر من ساعة).`);
+          }
+        }
+      } else {
+        warnings.push("تحذير: لم تصل أي نبضة من الفاحص الخارجي إلى KV بعد.");
+      }
+
+      const prebuiltAgeMin = prebuiltDoc?.generatedAt && Number.isFinite(Date.parse(prebuiltDoc.generatedAt))
+        ? Math.round((Date.now() - Date.parse(prebuiltDoc.generatedAt)) / 60000)
+        : null;
+      const prebuiltSummary = prebuiltDoc?.catalogs
+        ? {
+            available: true,
+            day: prebuiltDoc.day,
+            ageMinutes: prebuiltAgeMin,
+            fresh: Boolean(prebuiltDoc.day === releaseDay() && prebuiltAgeMin !== null && prebuiltAgeMin <= 90),
+            catalogs: Object.fromEntries(
+              Object.entries(prebuiltDoc.catalogs).map(([k, arr]) => [k, Array.isArray(arr) ? arr.length : 0])
+            )
+          }
+        : { available: false };
+
+      const awardsSummary = awardsDoc
+        ? {
+            available: true,
+            updatedAt: awardsDoc.updatedAt || null,
+            oscarCount: Array.isArray(awardsDoc.oscarIds) ? awardsDoc.oscarIds.length : 0,
+            otherAwardsCount: Array.isArray(awardsDoc.otherAwardIds) ? awardsDoc.otherAwardIds.length : 0
+          }
+        : { available: false, fallbackGuaranteedCount: GUARANTEED_OSCAR_IDS.size };
+
+      const statusReport = {
+        addon: "Nuvio Ultimate Cinematic Pro",
+        version: ADDON_VERSION,
+        architecture: "Pre-Warmed EARLY_KV Catalogs & Awards + Hysteresis 2/3 Locks + Resilient Local SVG/JPEG Posters",
+        filterVersions: { movie: MOVIE_FILTER_VER, series: SERIES_LOCK_VER },
+        rendererVersion: RENDER_VERSION,
+        rateLimitPerMinute: Number(env.RATE_LIMIT_PER_MINUTE ?? DEFAULT_RATE_LIMIT_PER_MINUTE),
+        movieWindowDays: MOVIE_WINDOW,
+        calendar: "Asia/Riyadh",
+        day: releaseDay(),
+        workerOrigin,
+        warnings,
+        bindings: {
+          tmdbConfigured: Boolean(env?.TMDB_API_KEY),
+          earlyKvBound: Boolean(env?.EARLY_KV),
+          aioStreamsConfigured: Boolean(env?.AIOSTREAMS_URL),
+          statusProtectionEnabled: true
+        },
+        prebuiltCatalogs: prebuiltSummary,
+        awardsKv: awardsSummary,
+        diagnostics: getTelemetrySnapshot(),
+        externalScanner: {
+          healthy: Boolean(scannerHeartbeat?.healthy && !scannerStale && versionsMatch),
+          minutesSinceLastPulse,
+          lastRun: scannerHeartbeat || "لا توجد بيانات نبضة مسجلة بعد"
+        },
+        sources: sourceHealth
+      };
+
+      return new Response(JSON.stringify(statusReport, null, 2), { headers });
+    }
+
+    if (path === "/manifest.json" || path === "/") {
+      const manifest = {
+        id: STATIC_ADDON_ID,
+        version: ADDON_VERSION,
+        name: "Nuvio Ultimate Cinematic Pro",
+        description: `v${ADDON_VERSION} Ultimate Cinematic Catalog & Early Releases (TMDB + Local Posters)`,
+        idPrefixes: ["tt", "tmdb:"],
+        resources: [
+          "catalog",
+          {
+            name: "meta",
+            types: ["movie", "series"],
+            idPrefixes: ["tt", "tmdb:"]
+          }
+        ],
+        types: ["movie", "series"],
+        catalogs: CATALOGS_WITH_EXTRAS
+      };
+      return new Response(JSON.stringify(manifest), {
+        headers: { ...headers, "Cache-Control": "no-cache", "X-Nuvio-Version": ADDON_VERSION }
+      });
+    }
+
+    if (rawPathSegments[1] === "meta") {
+      const apiKey = env?.TMDB_API_KEY;
+      if (!apiKey) {
+        return new Response(
+          JSON.stringify({ error: "Configuration Error: TMDB_API_KEY is missing in Cloudflare Worker." }),
+          { status: 500, headers }
+        );
+      }
+
+      const mediaType = safeDecode(rawPathSegments[2] || "");
+      const rawIdSeg = (rawPathSegments[3] || "").replace(/\.json$/i, "");
+      const cleanId = safeDecode(rawIdSeg).trim();
+
+      if (!["movie", "series"].includes(mediaType) || ! /^(?:tt\d{1,12}|tmdb:\d{1,12})(?::\d{1,5}:\d{1,5})?$/.test(cleanId)) {
+        return new Response(JSON.stringify({ meta: null }), { headers });
+      }
+
+      const health = {failed:false};
+      const isMovie = mediaType === "movie";
+      const endpointType = isMovie ? "movie" : "tv";
+      let tmdbId = null;
+      let baseContentId = cleanId.split(":")[0];
+
+      if (cleanId.startsWith("tmdb:")) {
+        tmdbId = cleanId.replace(/^tmdb:/, "").split(":")[0];
+        baseContentId = `tmdb:${tmdbId}`;
+      } else if (cleanId.startsWith("tt")) {
+        baseContentId = cleanId.split(":")[0];
+
+      }
+
+      const cache = typeof caches !== "undefined" ? caches.default : null;
+      const cleanMetaCacheKey = new Request(
+        `${workerOrigin}/__meta-endpoint-v3/${ADDON_VERSION}/${mediaType}/${encodeURIComponent(baseContentId)}`,
+        { method: "GET" }
+      );
+      const cachedMetaResp = await safeCacheMatch(cache, cleanMetaCacheKey);
+      if (cachedMetaResp) {
+        const isDyn = cachedMetaResp.headers.get("X-Nuvio-Dynamic") === "1";
+        return clientResponse(cachedMetaResp, isDyn, true);
+      }
+
+      if (!tmdbId && baseContentId.startsWith("tt")) {
+        const findData = await fetchTmdbJsonSafe(
+          `https://api.themoviedb.org/3/find/${encodeURIComponent(baseContentId)}?api_key=${apiKey}&external_source=imdb_id`,
+          86400, 5000, 1, health);
+        const hits = isMovie ? findData?.movie_results : findData?.tv_results;
+        if (Array.isArray(hits) && hits.length) tmdbId = String(hits[0].id);
+      }
+      let details = null;
+      if (tmdbId && /^\d+$/.test(tmdbId)) {
+        const metaAppend = isMovie
+          ? "release_dates,external_ids,credits,images,videos,keywords,translations"
+          : "external_ids,credits,images,videos,keywords,translations";
+        details = await fetchTmdbJsonSafe(
+          `https://api.themoviedb.org/3/${endpointType}/${tmdbId}?api_key=${apiKey}&language=en-US&append_to_response=${metaAppend}&include_image_language=en,null`,
+          isMovie ? 3600 : 1800, 6500, 1, health
+        );
+      }
+
+      if (!details || !details.id) {
+        if (health.failed) {
+          const stale = await safeCacheMatch(cache,staleKey(cleanMetaCacheKey));
+          if (stale) try {
+            const doc = await stale.json();
+            if (doc.meta) {
+              if (isEarlyPosterUrl(doc.meta.poster)) {
+                doc.meta.poster = kURL(doc.meta.poster,"plain","",{});
+                doc.meta.description = ["بيانات غير محدثة — تعذر التحقق",doc.meta.description].filter(Boolean).join(" • ");
+              }
+              if (Array.isArray(doc.meta.videos)) for (const v of doc.meta.videos) { if(v.earlySource) {delete v.earlySource; v.title=String(v.title||"").replace(/^نسخة مبكرة • /,""); v.overview=String(v.overview||"").replace(/^رُصد مصدر مطابق قبل موعد العرض الرسمي\. /,"");} }
+              return new Response(JSON.stringify(doc),{headers:{...headers,"Cache-Control":"no-store","X-Nuvio-Cache":"STALE","X-Nuvio-Version":ADDON_VERSION}});
+            }
+          } catch { warnOnce("stale-meta-json"); }
+        }
+        const fallbackMeta = await fetchCinemetaMetaFallback(mediaType, baseContentId);
+        if (fallbackMeta) {
+          return new Response(JSON.stringify({ meta: fallbackMeta }), {
+            headers: {
+              ...headers,
+              "Cache-Control": "no-store",
+              "X-Nuvio-Meta": "fallback"
+            }
+          });
+        }
+        return new Response(JSON.stringify({ meta: null }), { status: health.failed ? 503 : 404, headers: {...headers,"Cache-Control":"no-store"} });
+      }
+
+      const resolvedImdbId = details.external_ids?.imdb_id;
+      const effectiveContentId = baseContentId.startsWith("tt")
+        ? baseContentId
+        : (resolvedImdbId || baseContentId);
+
+      const seasonSnapshot = new Map();
+      const videosHealth = { failed: false };
+      const statusHealth = { failed: false };
+      const [videos, awardsDb] = await Promise.all([
+        !isMovie ? buildSeriesVideosList(details, effectiveContentId, apiKey, seasonSnapshot, videosHealth) : Promise.resolve([]),
+        isMovie ? getTmdbAwardsDatabase(apiKey, cache, ctx, workerOrigin, env, health) : Promise.resolve(null)
+      ]);
+
+      const status = isMovie
+        ? await determineMovieStatusAndAwards(details, awardsDb, env, statusHealth)
+        : await determineSeriesStatus(details, apiKey, env, seasonSnapshot, statusHealth);
+
+      const statusFailed = Boolean(health.failed || statusHealth.failed);
+      const partialDegraded = Boolean(videosHealth.failed || health.awardsDegraded || statusHealth.failed);
+
+      if (isMovie && Boolean(status?.needsMovieCheck)) {
+        ctx?.waitUntil?.(requestMovieCheck(env, cache, workerOrigin, details));
+      }
+      if (!statusFailed) markEarlyVideos(videos, status);
+
+      // Keep valid non-early badges even if a secondary check (KV/season) had a transient error.
+      const directPosterUrl = details.poster_path
+        ? (statusFailed && status?.pillColor === "f43f5e")
+          ? `https://image.tmdb.org/t/p/w342${details.poster_path}`
+          : buildCinematicTopBanner(workerOrigin, env, 
+              `https://image.tmdb.org/t/p/w500${details.poster_path}`,
+              status.label,
+              status.pillColor || status.textColor,
+              status.secondaryLabel
+            )
+        : undefined;
+
+      const rawTitle = isMovie ? (details.title || details.original_title) : (details.name || details.original_name);
+      const finalTitle = (rawTitle && rawTitle.trim()) ? rawTitle.trim() : `TMDB #${tmdbId}`;
+      const dateStr = isMovie ? details.release_date : details.first_air_date;
+      const year = dateStr ? dateStr.split("-")[0] : "";
+      const releasedIso = dateStr ? `${dateStr}T00:00:00.000Z` : undefined;
+      const imdbRating = details.vote_average > 0 ? details.vote_average.toFixed(1) : undefined;
+      const genres = Array.isArray(details.genres) ? details.genres.map((g) => g.name).filter(Boolean) : [];
+      const cast = Array.isArray(details.credits?.cast) ? details.credits.cast.slice(0, 6).map((c) => c.name).filter(Boolean) : [];
+      const director = Array.isArray(details.credits?.crew)
+        ? details.credits.crew.filter((c) => c.job === "Director").slice(0, 2).map((c) => c.name)
+        : [];
+      const runtimeMins = isMovie
+        ? (Number(details.runtime) > 0 ? Number(details.runtime) : null)
+        : (Array.isArray(details.episode_run_time) && Number(details.episode_run_time[0]) > 0 ? Number(details.episode_run_time[0]) : null);
+
+      const metaObj = {
+        id: baseContentId,
+        imdb_id: resolvedImdbId || undefined,
+        type: mediaType,
+        name: finalTitle,
+        poster: directPosterUrl,
+        background: details.backdrop_path ? `https://image.tmdb.org/t/p/w1280${details.backdrop_path}` : undefined,
+        logo: extractBestLogoUrl(details),
+        description: [statusFailed ? "بيانات غير محدثة — تعذر التحقق" : null, status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details)].filter(Boolean).join(" • "),
+        releaseInfo: year,
+        released: releasedIso,
+        runtime: runtimeMins ? `${runtimeMins} min` : undefined,
+        imdbRating,
+        genres,
+        cast,
+        director,
+        trailers: extractTrailers(details),
+        links: buildMetaLinks(mediaType, resolvedImdbId, imdbRating, genres, cast, director),
+        ...(isMovie
+          ? { behaviorHints: { defaultVideoId: effectiveContentId } }
+          : { videos })
+      };
+
+      const isEndedSeries = !isMovie && (details.status === "Ended" || details.status === "Canceled");
+      const isDynamicMeta = Boolean(status?.isDynamicEarly || status?.needsMovieCheck || statusFailed || partialDegraded);
+      const metaTtl = isDynamicMeta
+        ? Math.min(cfg.ttlDynamic, 300)
+        : isEndedSeries
+          ? 86400
+          : (!isMovie && (details.status === "Returning Series" || details.in_production) ? 900 : 3600);
+
+      const metaJsonCacheMaxAge = isDynamicMeta ? 0 : metaTtl;
+      const body = JSON.stringify({ meta: metaObj, cacheMaxAge: metaJsonCacheMaxAge, staleRevalidate: 300, staleError: 86400 });
+      const cacheHeaders = {
+        ...headers,
+        "Cache-Control": `public, max-age=${metaTtl}`,
+        "X-Nuvio-Dynamic": isDynamicMeta ? "1" : "0"
+      };
+      const resp = new Response(body, { headers: cacheHeaders });
+      if (!statusFailed && !partialDegraded) storeGood(ctx, cache, cleanMetaCacheKey, body, cacheHeaders, metaTtl);
+      else if (!statusFailed) {
+        cacheLater(ctx, cache, cleanMetaCacheKey, new Response(body, { headers: cacheHeaders }));
+        if (videosHealth.failed) resp.headers.set("X-Nuvio-Degraded", "partial");
+      } else {
+        resp.headers.set("X-Nuvio-Degraded", "1");
+      }
+      return clientResponse(resp, isDynamicMeta, false);
+    }
+
+    if (path === "/poster" || rawPathSegments[1] === "poster") {
+      const apiKey = env.TMDB_API_KEY;
+      const cache = typeof caches !== "undefined" ? caches.default : null;
+
+      let rawId = url.searchParams.get("id") || "";
+      let mediaType = url.searchParams.get("type") || "movie";
+      const versionParam = (url.searchParams.get("v") || "").trim().slice(0, 40);
+
+      if (!rawId && rawPathSegments[1] === "poster") {
+        const cleanRawSegs = rawPathSegments.map((s) => s.replace(/\.(png|jpg)$/i, ""));
+        if (cleanRawSegs.length >= 4) {
+          mediaType = safeDecode(cleanRawSegs[2]);
+          rawId = safeDecode(cleanRawSegs.slice(3).join("/"));
+        } else if (cleanRawSegs.length === 3) {
+          rawId = safeDecode(cleanRawSegs[2]);
+        }
+      }
+
+      if (!apiKey || !rawId) {
+        return new Response("Missing id", { status: 400 });
+      }
+
+      const cleanType = mediaType === "series" ? "series" : "movie";
+      const cleanId = rawId.trim().slice(0, 64);
+      if (!/^(?:tt\d+|tmdb:\d+|\d+)$/.test(cleanId)) {
+        return new Response("Invalid id format", { status: 400 });
+      }
+
+      const cachedPoster = await getCachedPosterUrl(cache, workerOrigin, cleanType, cleanId, versionParam);
+      if (cachedPoster && cachedPoster.posterUrl) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            "Location": cachedPoster.posterUrl,
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": `public, max-age=${cfg.ttlDynamic}`
+          }
+        });
+      }
+
+      const resolved = await resolveStyledPosterUrl({
+        rawId: cleanId,
+        mediaType: cleanType,
+        apiKey,
+        env,
+        cache,
+        workerOrigin,
+        ctx,
+        cfg
+      });
+
+      if (!resolved || !resolved.posterUrl) {
+        return new Response("Poster not found", { status: 404 });
+      }
+
+      const posterTtl = Math.min(cfg.ttlDynamic, resolved.ttlSeconds);
+      if (!resolved.degraded) ctx?.waitUntil?.(
+        setCachedPosterUrl(cache, workerOrigin, cleanType, cleanId, versionParam, resolved.posterUrl, posterTtl)
+      );
+
+      return new Response(null, {
+        status: 302,
+        headers: {
+          "Location": resolved.posterUrl,
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": `public, max-age=${posterTtl}`
+        }
+      });
+    }
+
+    if (rawPathSegments[1] === "catalog") {
+      const apiKey = env.TMDB_API_KEY;
+      if (!apiKey) return new Response(JSON.stringify({ metas: [] }), { status:503, headers:{...headers,"Cache-Control":"no-store"} });
+
+      const mediaType = safeDecode(rawPathSegments[2] || "");
+      const rawCatSeg = (rawPathSegments[3] || "").replace(/\.json$/i, "");
+      const catalogId = safeDecode(rawCatSeg);
+      if (!CATALOGS.some(c => c.id === catalogId && c.type === mediaType)) return new Response(JSON.stringify({metas:[]}), {status:404,headers});
+      const health = {failed:false};
+      const rawExtraJoined = rawPathSegments.slice(4).join("/").replace(/\.json$/i, "");
+
+      let rawSkip = url.searchParams.get("skip") || "0";
+      let extraFilter = url.searchParams.get("genre") || "";
+      let searchQuery = url.searchParams.get("search") || "";
+
+      if (rawExtraJoined) {
+        for (const pair of rawExtraJoined.split("&")) {
+          const eqIdx = pair.indexOf("=");
+          if (eqIdx === -1) continue;
+          const k = safeDecode(pair.slice(0, eqIdx));
+          const v = safeDecode(pair.slice(eqIdx + 1));
+          if (k === "skip") rawSkip = v || "0";
+          else if (k === "genre") extraFilter = v || "";
+          else if (k === "search") searchQuery = v || "";
+        }
+      }
+
+      if (searchQuery.length > 200 || extraFilter.length > 80) return new Response(JSON.stringify({metas:[]}), {status:400,headers});
+      const parsedSkip = parseInt(rawSkip, 10);
+      const skip = Number.isFinite(parsedSkip) && parsedSkip > 0 ? parsedSkip : 0;
+
+      if (catalogId.endsWith("-search") && !searchQuery.trim()) {
+        return new Response(JSON.stringify({ metas: [] }), { headers });
+      }
+
+      const page = Math.floor(skip / 20) + 1;
+      if (page > 500) return new Response(JSON.stringify({ metas: [] }), { headers });
+
+      const cache = typeof caches !== "undefined" ? caches.default : null;
+      const canonicalCacheUrl = new URL(
+        `${workerOrigin}/__catalog-cache-v2/${ADDON_VERSION}/${encodeURIComponent(mediaType)}/${encodeURIComponent(catalogId)}`
+      );
+      canonicalCacheUrl.searchParams.set("skip", String(skip));
+      if (extraFilter) canonicalCacheUrl.searchParams.set("genre", extraFilter);
+      if (searchQuery) canonicalCacheUrl.searchParams.set("search", searchQuery.trim());
+      const cacheKey = new Request(canonicalCacheUrl.toString(), { method: "GET" });
+
+      const isEarlyCatalog = catalogId === "mov-early" || catalogId === "tv-early";
+      const isDefaultFirstPage = skip === 0 && (!extraFilter || extraFilter === "All") && !searchQuery;
+
+      const cachedResponse = await safeCacheMatch(cache, cacheKey);
+      if (cachedResponse) {
+        const isDyn = cachedResponse.headers.get("X-Nuvio-Dynamic") === "1";
+        return clientResponse(cachedResponse, isDyn, true);
+      }
+
+      // 1. Instant Pre-Built Catalog fast-path from EARLY_KV (zero TMDB subrequests)
+      if (isDefaultFirstPage) {
+        const prebuiltBundle = await getPrebuiltCatalogsBundle(env, cache, workerOrigin, ctx);
+        const prebuiltKey = `${mediaType}:${catalogId}`;
+        const prebuiltRows = prebuiltBundle?.catalogs?.[prebuiltKey];
+        if (Array.isArray(prebuiltRows) && (prebuiltRows.length > 0 || isEarlyCatalog)) {
+          recordTelemetry("catalogPrebuiltHits");
+          const metas = prebuiltRows.map((row) => renderPrebuiltMeta(row, workerOrigin, env));
+          const isDynamicCatalog = isEarlyCatalog || catalogId === "tv-today" || prebuiltRows.some((r) => r.isDynamic);
+          const jsonCacheMaxAge = (isEarlyCatalog || catalogId === "tv-today") ? 0 : (isDynamicCatalog ? 300 : 1800);
+          const edgeMaxAge = (isEarlyCatalog || catalogId === "tv-today") ? 120 : 300;
+          const responseJsonBody = JSON.stringify({
+            metas,
+            cacheMaxAge: jsonCacheMaxAge,
+            staleRevalidate: 300,
+            staleError: 86400
+          });
+          const cacheHeaders = {
+            ...headers,
+            "Cache-Control": `public, max-age=${edgeMaxAge}`,
+            "X-Nuvio-Dynamic": isDynamicCatalog ? "1" : "0",
+            "X-Nuvio-Source": "prebuilt-kv"
+          };
+          const response = new Response(responseJsonBody, { headers: cacheHeaders });
+          storeGood(ctx, cache, cacheKey, responseJsonBody, cacheHeaders, edgeMaxAge);
+          return clientResponse(response, isDynamicCatalog, false);
+        }
+      }
+
+      // 2. Live fallback for Dedicated Early Releases catalog if prebuilt KV is missing/stale
+      if (isEarlyCatalog) {
+        if (skip > 0) {
+          return new Response(JSON.stringify({ metas: [], cacheMaxAge: 0 }), {
+            headers: { ...headers, "Cache-Control": "no-store", "X-Nuvio-Version": ADDON_VERSION }
+          });
+        }
+        recordTelemetry("catalogLiveHits");
+        const earlyMetas = await buildEarlyCatalogLiveFallback(mediaType, apiKey, env, cache, workerOrigin, ctx);
+        const responseJsonBody = JSON.stringify({
+          metas: earlyMetas,
+          cacheMaxAge: 0,
+          staleRevalidate: 120,
+          staleError: 3600
+        });
+        const cacheHeaders = {
+          ...headers,
+          "Cache-Control": "public, max-age=180",
+          "X-Nuvio-Dynamic": "1",
+          "X-Nuvio-Source": "live-kv"
+        };
+        const response = new Response(responseJsonBody, { headers: cacheHeaders });
+        storeGood(ctx, cache, cacheKey, responseJsonBody, cacheHeaders, 180);
+        return clientResponse(response, true, false);
+      }
+
+      recordTelemetry("catalogLiveHits");
+      const isComingSoon = catalogId.endsWith("-soon") || extraFilter === "Coming Soon";
+      const isTodayCatalog = catalogId === "tv-today";
+      let awardsDbPromise = null;
+      const getAwardsLazy = () => {
+        if (!awardsDbPromise) {
+          awardsDbPromise = getTmdbAwardsDatabase(apiKey, cache, ctx, workerOrigin, env, health);
+        }
+        return awardsDbPromise;
+      };
+
+      let taggedItems = [];
+
+      if (catalogId === "mov-oscar") {
+        const oscarRaw = await fetchOscarCatalogItems(apiKey, extraFilter || "Popular", page, health);
+        if (health.failed && oscarRaw.length === 0) return degradedCatalog(cache, cacheKey, headers);
+        taggedItems = oscarRaw.map((it) => ({ ...it, _resolvedType: "movie" }));
+      } else {
+        const tmdbUrl = buildTmdbUrl(mediaType, catalogId, extraFilter, searchQuery, page, apiKey);
+        const listCacheTtl = isTodayCatalog ? 300 : 1800;
+        const listData = await fetchTmdbJsonSafe(tmdbUrl, listCacheTtl, 4500, 1, health);
+        if (!Array.isArray(listData?.results)) { fault(health,"catalog-data"); return degradedCatalog(cache,cacheKey,headers); }
+        taggedItems = listData.results.map((it) => ({ ...it, _resolvedType: mediaType }));
+      }
+
+      const tvExcludeSet = isTodayCatalog ? EXCLUDED_TODAY_TV_GENRES : EXCLUDED_TV_GENRES;
+      let items = taggedItems.filter((item) => {
+        if (!item || !item.poster_path) return false;
+        const itemIsMovie = item._resolvedType === "movie";
+        if (EXCLUDED_INDIAN_LANGS.has(item.original_language)) return false;
+        if (Array.isArray(item.origin_country) && item.origin_country.includes("IN")) return false;
+        if (extraFilter === "Animation" && item.original_language === "ja") return false;
+        if (extraFilter === "Asian" && (item.original_language === "ko" || (Array.isArray(item.genre_ids) && item.genre_ids.includes(16)))) return false;
+        if (!itemIsMovie && Array.isArray(item.genre_ids)) {
+          if (item.genre_ids.some((gid) => tvExcludeSet.has(gid))) return false;
+        }
+        if (isComingSoon) {
+          if (!item.overview || item.overview.trim().length < 10) return false;
+          const itemDate = itemIsMovie ? item.release_date : item.first_air_date;
+          if (!itemDate) return false;
+        }
+        return true;
+      });
+
+      if (isComingSoon) {
+        items.sort((a, b) => {
+          const dateA = (a._resolvedType === "movie" ? a.release_date : a.first_air_date) || "9999-12-31";
+          const dateB = (b._resolvedType === "movie" ? b.release_date : b.first_air_date) || "9999-12-31";
+          return dateA.localeCompare(dateB);
+        });
+      }
+
+      let hasDynamicEarlyCandidate = false;
+      let shortestItemTtl = 21600;
+      let failedItemsCount = 0;
+      const mapperHealth = { failed: false };
+
+      const rawMetas = await mapWithConcurrencyLimit(items, 6, async (item) => {
+        const itemMediaType = item._resolvedType;
+        const isMovie = itemMediaType === "movie";
+
+        const cachedItemMeta = await getCachedResolvedItem(cache, workerOrigin, itemMediaType, item.id);
+        if (cachedItemMeta) {
+          if (cachedItemMeta.skip) { shortestItemTtl=Math.min(shortestItemTtl,Math.max(1,Math.floor((cachedItemMeta.expiresAt-Date.now())/1000)||1)); return null; }
+          if (cachedItemMeta.meta) {
+            if (cachedItemMeta.isDynamicEarly) hasDynamicEarlyCandidate = true;
+            // A cached item may be near expiry; keep its enclosing catalog short-lived.
+            shortestItemTtl = Math.min(shortestItemTtl, Math.max(1, Math.floor((cachedItemMeta.expiresAt - Date.now())/1000) || 1));
+            return cachedItemMeta.meta;
+          }
+        }
+
+        const endpointType = isMovie ? "movie" : "tv";
+        const append = isMovie
+          ? "release_dates,external_ids,keywords,alternative_titles,translations"
+          : "external_ids,keywords,alternative_titles,translations";
+
+        const detailsUrl = `https://api.themoviedb.org/3/${endpointType}/${item.id}?api_key=${apiKey}&language=en-US&append_to_response=${append}`;
+        const itemHealth = {failed:false};
+        const detailsTtl = isMovie ? 3600 : (isTodayCatalog ? 600 : 1800);
+        const details = await fetchTmdbJsonSafe(detailsUrl, detailsTtl, 4000, 0, itemHealth);
+        if (!details?.id) { failedItemsCount++; warnOnce("item-data"); return null; }
+
+        const isIndianBlocked =
+          EXCLUDED_INDIAN_LANGS.has(details.original_language) ||
+          (Array.isArray(details.origin_country) && details.origin_country.includes("IN")) ||
+          (Array.isArray(details.production_countries) && details.production_countries.some((c) => c.iso_3166_1 === "IN"));
+
+        if (isIndianBlocked || isLowVoteLgbtWork(details, item, isMovie)) {
+          ctx?.waitUntil?.(setCachedResolvedItem(cache, workerOrigin, itemMediaType, item.id, { skip: true }, cfg.ttlStable));
+          return null;
+        }
+
+        if (isTodayCatalog && Array.isArray(details.genres) && details.genres.some((g) => Number(g.id) === 10766)) {
+          return null;
+        }
+
+        const titleRes = await resolveGlobalEnglishOrArabicTitle(details, item, isMovie);
+        if (!titleRes.title) {
+          if (titleRes.transientError) { failedItemsCount++; warnOnce("title-temporary"); }
+          else { shortestItemTtl=Math.min(shortestItemTtl,3600); ctx?.waitUntil?.(setCachedResolvedItem(cache, workerOrigin, itemMediaType, item.id, { skip: true }, 3600)); }
+          return null;
+        }
+
+        const awardsDb = isMovie ? await getAwardsLazy() : null;
+        const status = isMovie
+          ? await determineMovieStatusAndAwards(details, awardsDb, env, itemHealth)
+          : await determineSeriesStatus(details, apiKey, env, undefined, itemHealth);
+        if (itemHealth.failed) failedItemsCount++;
+
+        const isItemDynamic = Boolean(status?.isDynamicEarly || status?.needsMovieCheck || itemHealth.failed);
+        if (isItemDynamic) hasDynamicEarlyCandidate = true;
+
+        const contentId = details.external_ids?.imdb_id || `tmdb:${item.id}`;
+        const imdbRating = item.vote_average && item.vote_average > 0 ? item.vote_average.toFixed(1) : undefined;
+        const dateStr = isMovie ? item.release_date : item.first_air_date;
+        const year = dateStr ? dateStr.split("-")[0] : "";
+
+        // Never strip valid non-early badges on transient secondary errors (KV/season).
+        let posterUrl = null;
+        if (item.poster_path) {
+          const tmdbImg = `https://image.tmdb.org/t/p/w500${item.poster_path}`;
+          posterUrl = (itemHealth.failed && status?.pillColor === "f43f5e")
+            ? `https://image.tmdb.org/t/p/w342${item.poster_path}`
+            : buildCinematicTopBanner(workerOrigin, env, 
+                tmdbImg,
+                status.label,
+                status.pillColor || status.textColor,
+                status.secondaryLabel
+              );
+        }
+
+        const finalMeta = {
+          id: contentId,
+          type: itemMediaType,
+          name: titleRes.title,
+          poster: posterUrl,
+          imdbRating,
+          releaseInfo: year,
+          description: [status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details, item.overview)].filter(Boolean).join(" • ")
+        };
+
+        const itemTtl = (itemHealth.failed || awardsDb?.degraded)
+          ? Math.min(cfg.ttlDynamic, getItemCacheTtlByStatus(status, cfg))
+          : getItemCacheTtlByStatus(status, cfg);
+        shortestItemTtl = Math.min(shortestItemTtl, itemTtl);
+        if (!itemHealth.failed && !awardsDb?.degraded) ctx?.waitUntil?.(
+          setCachedResolvedItem(
+            cache,
+            workerOrigin,
+            itemMediaType,
+            item.id,
+            { meta: finalMeta, isDynamicEarly: isItemDynamic, expiresAt: Date.now()+itemTtl*1000 },
+            itemTtl
+          )
+        );
+
+        if (isTodayCatalog) {
+          const isAnimeShow = Array.isArray(details.genres) && details.genres.some((g) => Number(g.id) === 16);
+          const epNum = Number(details.next_episode_to_air?.episode_number || details.last_episode_to_air?.episode_number || 0);
+          const isLongDaily = !isAnimeShow && (epNum >= 35 || Number(details.number_of_episodes || 0) >= 150);
+          return { ...finalMeta, _todayRank: isLongDaily ? 1 : 0 };
+        }
+        return finalMeta;
+      }, mapperHealth);
+
+      let metas = rawMetas.filter(Boolean);
+      if (isTodayCatalog) {
+        metas.sort((a, b) => (a._todayRank || 0) - (b._todayRank || 0));
+        metas = metas.map(({ _todayRank, ...clean }) => clean);
+      }
+      const majorityFailed = items.length > 0 && (failedItemsCount > Math.floor(items.length / 2) || (metas.length === 0 && failedItemsCount > 0));
+      if (health.failed || majorityFailed) return degradedCatalog(cache, cacheKey, headers, metas);
+      const partialDegraded = Boolean(failedItemsCount > 0 || mapperHealth.failed || health.awardsDegraded);
+      if (partialDegraded) shortestItemTtl = Math.min(shortestItemTtl, cfg.ttlDynamic);
+      const isDynamicCatalog = hasDynamicEarlyCandidate || partialDegraded || isTodayCatalog;
+      const cacheMaxAge = Math.max(1, Math.min(shortestItemTtl, isDynamicCatalog ? cfg.ttlDynamic : 21600));
+      const jsonCacheMaxAge = isTodayCatalog ? 0 : (isDynamicCatalog ? Math.min(cacheMaxAge, 300) : Math.min(cacheMaxAge, 3600));
+      const responseJsonBody = JSON.stringify({
+        metas,
+        cacheMaxAge: jsonCacheMaxAge,
+        staleRevalidate: 300,
+        staleError: 86400
+      });
+
+      const cacheHeaders = {
+        ...headers,
+        "Cache-Control": `public, max-age=${cacheMaxAge}`,
+        "X-Nuvio-Dynamic": isDynamicCatalog ? "1" : "0",
+        "X-Nuvio-Source": "live-tmdb",
+        ...(failedItemsCount > 0 || mapperHealth.failed ? { "X-Nuvio-Degraded": "partial" } : {})
+      };
+      const response = new Response(responseJsonBody, { headers: cacheHeaders });
+
+      if (partialDegraded) cacheLater(ctx, cache, cacheKey, new Response(responseJsonBody, { headers: cacheHeaders }));
+      else storeGood(ctx, cache, cacheKey, responseJsonBody, cacheHeaders, cacheMaxAge);
+      return clientResponse(response, isDynamicCatalog, false);
+    }
+
+    return new Response("Not Found", { status: 404, headers });
+  }
+};
+
+async function diagnoseItemStatus({ rawId, mediaType, apiKey, env, cache, workerOrigin, ctx }) {
+  const health = {failed:false};
+  const cleanId = rawId.trim();
+  const isMovie = mediaType === "movie";
+  const endpointType = isMovie ? "movie" : "tv";
+  let tmdbId = null;
+
+  if (cleanId.startsWith("tmdb:")) {
+    tmdbId = cleanId.replace("tmdb:", "").split(":")[0];
+  } else if (cleanId.startsWith("tt")) {
+    const imdbId = cleanId.split(":")[0];
+    const findData = await fetchTmdbJsonSafe(
+      `https://api.themoviedb.org/3/find/${encodeURIComponent(imdbId)}?api_key=${apiKey}&external_source=imdb_id`,
+      3600, 3500, 1
+    );
+    if (findData) {
+      const hits = isMovie ? findData.movie_results : findData.tv_results;
+      if (Array.isArray(hits) && hits.length > 0) tmdbId = hits[0].id;
+    }
+  } else if (/^\d+$/.test(cleanId)) {
+    tmdbId = cleanId;
+  }
+
+  if (!tmdbId) return { error: "Could not resolve TMDB ID", input: cleanId };
+
+  const append = isMovie ? "release_dates,external_ids,keywords" : "external_ids,keywords";
+
+  const [details, awardsDb] = await Promise.all([
+    fetchTmdbJsonSafe(`https://api.themoviedb.org/3/${endpointType}/${tmdbId}?api_key=${apiKey}&language=en-US&append_to_response=${append}`, 600, 4000, 1),
+    isMovie ? getTmdbAwardsDatabase(apiKey, cache, ctx, workerOrigin, env) : Promise.resolve(null)
+  ]);
+
+  if (!details) return { error: "TMDB details fetch failed", tmdbId };
+
+  const status = isMovie
+    ? await determineMovieStatusAndAwards(details, awardsDb, env, health)
+    : await determineSeriesStatus(details, apiKey, env, undefined, health);
+
+  const kvLock = isMovie
+    ? await getLockedEarlyStatus(env, `movie:${tmdbId}`)
+    : await getSeasonEarlyLockDirect(
+        env,
+        tmdbId,
+        Math.max(1, Number(details.next_episode_to_air?.season_number || details.last_episode_to_air?.season_number || 1))
+      );
+
+  const canonicalId = details.external_ids?.imdb_id || `tmdb:${tmdbId}`;
+  const cachedItem = await getCachedResolvedItem(cache, workerOrigin, mediaType, tmdbId);
+  const cachedMeta = cache ? await cache.match(
+    new Request(`${workerOrigin}/__meta-endpoint-v3/${ADDON_VERSION}/${mediaType}/${encodeURIComponent(canonicalId)}`)
+  ) : null;
+  const snapshot = cachedMeta ? await cachedMeta.json().catch(() => null) : null;
+  const expected = details.poster_path
+    ? buildCinematicTopBanner(workerOrigin, env, 
+        `https://image.tmdb.org/t/p/w500${details.poster_path}`,
+        status.label,
+        status.pillColor || status.textColor,
+        status.secondaryLabel
+      )
+    : null;
+
+  return {
+    version: ADDON_VERSION,
+    calendar: "Asia/Riyadh",
+    day: releaseDay(),
+    filterVersions: { movie: MOVIE_FILTER_VER, series: SERIES_LOCK_VER },
+    movieWindowDays: MOVIE_WINDOW,
+    cacheChecks: {
+      itemMatches: cachedItem?.meta?.poster ? cachedItem.meta.poster === expected : null,
+      metaMatches: snapshot?.meta?.poster ? snapshot.meta.poster === expected : null,
+      cachedEarlyEpisodes: snapshot?.meta?.videos?.filter((v) => v.earlySource).map((v) => v.episode) ?? null
+    },
+    tmdbId,
+    imdbId: details.external_ids?.imdb_id || null,
+    type: mediaType,
+    title: details.title || details.name,
+    tmdbStatus: details.status,
+    releaseOrFirstAir: details.release_date || details.first_air_date,
+    lastEpisode: details.last_episode_to_air || null,
+    nextEpisode: details.next_episode_to_air || null,
+    computedStatus: status,
+    kvEarlyLock: kvLock
+  };
+}
+
+async function resolveStyledPosterUrl({ rawId, mediaType, apiKey, env, cache, workerOrigin, ctx, cfg }) {
+  const health = {failed:false};
+  const cleanId = rawId.trim();
+  const isMovie = mediaType === "movie";
+  const endpointType = isMovie ? "movie" : "tv";
+  let tmdbId = null;
+
+  if (cleanId.startsWith("tmdb:")) {
+    tmdbId = cleanId.replace("tmdb:", "").split(":")[0];
+  } else if (cleanId.startsWith("tt")) {
+    const imdbId = cleanId.split(":")[0];
+    const findData = await fetchTmdbJsonSafe(
+      `https://api.themoviedb.org/3/find/${encodeURIComponent(imdbId)}?api_key=${apiKey}&external_source=imdb_id`,
+      86400, 3500, 1, health
+    );
+    if (findData) {
+      const hits = isMovie ? findData.movie_results : findData.tv_results;
+      if (Array.isArray(hits) && hits.length > 0) tmdbId = hits[0].id;
+    }
+  } else if (/^\d+$/.test(cleanId)) {
+    tmdbId = cleanId;
+  }
+
+  if (!tmdbId) return null;
+
+  const append = isMovie ? "release_dates,external_ids,keywords" : "external_ids,keywords";
+
+  const [details, awardsDb] = await Promise.all([
+    fetchTmdbJsonSafe(
+      `https://api.themoviedb.org/3/${endpointType}/${tmdbId}?api_key=${apiKey}&language=en-US&append_to_response=${append}`,
+      isMovie ? 3600 : 1800, 4000, 1, health
+    ),
+    isMovie ? getTmdbAwardsDatabase(apiKey, cache, ctx, workerOrigin, env, health) : Promise.resolve(null)
+  ]);
+
+  if (!details || !details.poster_path) return null;
+
+  const status = isMovie
+    ? await determineMovieStatusAndAwards(details, awardsDb, env, health)
+    : await determineSeriesStatus(details, apiKey, env, undefined, health);
+
+  const tmdbImg = `https://image.tmdb.org/t/p/w500${details.poster_path}`;
+  const posterUrl = buildCinematicTopBanner(workerOrigin, env, 
+    tmdbImg,
+    status.label,
+    status.pillColor || status.textColor,
+    status.secondaryLabel
+  );
+
+  return {
+    posterUrl: health.failed ? tmdbImg : posterUrl,
+    ttlSeconds: health.awardsDegraded ? Math.min(cfg.ttlDynamic,getItemCacheTtlByStatus(status,cfg)) : getItemCacheTtlByStatus(status, cfg),
+    degraded: health.failed
+  };
+}
+
+function getSeasonEpisodeCount(details, seasonNumber) {
+  if (!details || !Array.isArray(details.seasons)) return null;
+  const target = details.seasons.find((s) => Number(s.season_number) === Number(seasonNumber));
+  return target && target.episode_count > 0 ? Number(target.episode_count) : null;
+}
+
+
+async function fetchOscarCatalogItems(apiKey, sortMode, page, health = null) {
+  try {
+    const [data1, data2] = await Promise.all([
+      fetchTmdbJsonSafe(`https://api.themoviedb.org/3/list/28?api_key=${apiKey}&language=en-US&page=${page}`, 3600, 4500, 1, health),
+      fetchTmdbJsonSafe(`https://api.themoviedb.org/3/list/3679?api_key=${apiKey}&language=en-US&page=${page}`, 3600, 4500, 1, health)
+    ]);
+
+    if (!Array.isArray(data1?.items) && !Array.isArray(data2?.items)) fault(health,"oscar-list-data");
+    const seen = new Set();
+    const combined = [];
+    for (const item of [...(data1?.items || []), ...(data2?.items || [])]) {
+      if (item && item.id && !seen.has(item.id) && !EXCLUDED_INDIAN_LANGS.has(item.original_language)) {
+        seen.add(item.id);
+        combined.push(item);
+      }
+    }
+
+    if (sortMode === "Top Rated") {
+      combined.sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0));
+    } else if (sortMode === "New Releases") {
+      combined.sort((a, b) => (b.release_date || "").localeCompare(a.release_date || ""));
+    } else if (sortMode === "Coming Soon") {
+      combined.sort((a, b) => (a.release_date || "9999-12-31").localeCompare(b.release_date || "9999-12-31"));
+    } else {
+      combined.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
+    }
+
+    return combined.slice(0, 20);
+  } catch (e) {
+    fault(health,"oscar-list");
+    return [];
+  }
+}
+
+async function getTmdbAwardsDatabase(apiKey, cache, ctx, workerOrigin, env = null, health = null) {
+  const awardsCacheReq = new Request(`${workerOrigin}/__awards-cache/tmdb-awards-v1`);
+  const cached = await safeCacheMatch(cache, awardsCacheReq);
+  if (cached) {
+    try {
+      const data = await cached.json();
+      return {
+        oscarSet: new Set([...GUARANTEED_OSCAR_IDS, ...(data.oscarIds || [])]),
+        otherAwardsSet: new Set(data.otherAwardIds || []),
+        degraded: false
+      };
+    } catch { warnOnce("awards-cache-json"); }
+  }
+
+  // Primary source: pre-warmed awards database stored daily in EARLY_KV by scanner.mjs (1 fast KV read, 0 TMDB calls)
+  if (env?.EARLY_KV) {
+    try {
+      const kvData = await env.EARLY_KV.get(AWARDS_KV_KEY, { type: "json" });
+      if (validateAwardsDoc(kvData)) {
+        recordTelemetry("awardsKvHits");
+        const oscarIds = [...new Set([...GUARANTEED_OSCAR_IDS, ...kvData.oscarIds])];
+        const otherAwardIds = Array.isArray(kvData.otherAwardIds) ? kvData.otherAwardIds : [];
+        const cacheResp = new Response(JSON.stringify({ oscarIds, otherAwardIds }), {
+          headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=21600" }
+        });
+        if (ctx) cacheLater(ctx, cache, awardsCacheReq, cacheResp);
+        else try { await cache.put(awardsCacheReq, cacheResp); } catch { warnOnce("cache-write"); }
+        return { oscarSet: new Set(oscarIds), otherAwardsSet: new Set(otherAwardIds), degraded: false };
+      }
+    } catch {
+      warnOnce("awards-kv-read");
+    }
+  }
+
+  // Zero-subrequest fallback until scanner populates KV (prevents Cloudflare 50-subrequest limit failures)
+  recordTelemetry("awardsFallback", "kv-empty-using-guaranteed");
+  if (health) health.awardsDegraded = true;
+  return {
+    oscarSet: new Set(GUARANTEED_OSCAR_IDS),
+    otherAwardsSet: new Set(),
+    degraded: true
+  };
+}
+
+async function getPrebuiltCatalogsBundle(env, cache, workerOrigin, ctx) {
+  if (!env?.EARLY_KV) return null;
+  const edgeReq = new Request(`${workerOrigin}/__prebuilt-catalogs/v1`);
+  const cached = await safeCacheMatch(cache, edgeReq);
+  if (cached) {
+    try {
+      const doc = await cached.json();
+      if (validatePrebuiltBundle(doc, releaseDay())) {
+        return doc;
+      }
+    } catch { warnOnce("prebuilt-cache-json"); }
+  }
+  try {
+    const doc = await env.EARLY_KV.get(PREBUILT_KV_KEY, { type: "json" });
+    if (!validatePrebuiltBundle(doc, releaseDay())) {
+      return null;
+    }
+    const resp = new Response(JSON.stringify(doc), {
+      headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=120" }
+    });
+    if (ctx) cacheLater(ctx, cache, edgeReq, resp);
+    else try { await cache.put(edgeReq, resp); } catch {}
+    return doc;
+  } catch {
+    warnOnce("prebuilt-kv-read");
+    return null;
+  }
+}
+
+function renderPrebuiltMeta(row, workerOrigin, env) {
+  const posterUrl = row.posterPath
+    ? buildCinematicTopBanner(
+        workerOrigin,
+        env,
+        `https://image.tmdb.org/t/p/w500${row.posterPath}`,
+        row.label,
+        row.color,
+        row.secondaryLabel
+      )
+    : null;
+  return {
+    id: row.id,
+    type: row.type,
+    name: row.name,
+    poster: posterUrl,
+    imdbRating: row.imdbRating || undefined,
+    releaseInfo: row.releaseInfo || "",
+    description: [row.label, row.secondaryLabel, row.overview].filter(Boolean).join(" • ")
+  };
+}
+
+async function buildEarlyCatalogLiveFallback(mediaType, apiKey, env, cache, workerOrigin, ctx) {
+  if (!env?.EARLY_KV?.list) return [];
+  const isMovie = mediaType === "movie";
+  const prefix = `${LOCK_NAMESPACE}:${isMovie ? "movie:" : "tv:"}`;
+  let listRes;
+  try {
+    listRes = await env.EARLY_KV.list({ prefix, limit: 40 });
+  } catch {
+    warnOnce("early-kv-list");
+    return [];
+  }
+  const keys = (listRes?.keys || []).map((k) => k.name).slice(0, 20);
+  if (keys.length === 0) return [];
+
+  const locks = await mapWithConcurrencyLimit(keys, 6, async (fullKey) => {
+    try {
+      const val = await env.EARLY_KV.get(fullKey, { type: "json" });
+      if (!val || val.status !== "active") return null;
+      if (isMovie && val.filterVer !== MOVIE_FILTER_VER) return null;
+      if (!isMovie && val.seriesLockVer !== SERIES_LOCK_VER) return null;
+      const m = isMovie
+        ? fullKey.match(/:movie:(\d+)$/)
+        : fullKey.match(/:tv:(\d+):s(\d+):range$/);
+      if (!m) return null;
+      return { tmdbId: m[1], lock: val };
+    } catch {
+      return null;
+    }
+  });
+
+  const validLocks = locks
+    .filter(Boolean)
+    .sort((a, b) => Date.parse(b.lock.updatedAt || 0) - Date.parse(a.lock.updatedAt || 0))
+    .slice(0, 15);
+
+  const awardsDb = isMovie ? await getTmdbAwardsDatabase(apiKey, cache, ctx, workerOrigin, env) : null;
+  const endpointType = isMovie ? "movie" : "tv";
+  const append = isMovie
+    ? "release_dates,external_ids,keywords,alternative_titles,translations"
+    : "external_ids,keywords,alternative_titles,translations";
+
+  const metas = await mapWithConcurrencyLimit(validLocks, 5, async ({ tmdbId }) => {
+    const details = await fetchTmdbJsonSafe(
+      `https://api.themoviedb.org/3/${endpointType}/${tmdbId}?api_key=${apiKey}&language=en-US&append_to_response=${append}`,
+      900, 4000, 0
+    );
+    if (!details?.id || !details.poster_path) return null;
+    const status = isMovie
+      ? await determineMovieStatusAndAwards(details, awardsDb, env)
+      : await determineSeriesStatus(details, apiKey, env);
+    if (!status || status.pillColor !== "f43f5e") return null;
+    const titleRes = await resolveGlobalEnglishOrArabicTitle(details, null, isMovie);
+    const title = titleRes.title || (isMovie ? details.title : details.name);
+    if (!title) return null;
+    const contentId = details.external_ids?.imdb_id || `tmdb:${details.id}`;
+    const imdbRating = details.vote_average > 0 ? details.vote_average.toFixed(1) : undefined;
+    const dateStr = isMovie ? details.release_date : details.first_air_date;
+    const year = dateStr ? dateStr.split("-")[0] : "";
+    const posterUrl = buildCinematicTopBanner(
+      workerOrigin,
+      env,
+      `https://image.tmdb.org/t/p/w500${details.poster_path}`,
+      status.label,
+      status.pillColor || status.textColor,
+      status.secondaryLabel
+    );
+    return {
+      id: contentId,
+      type: mediaType,
+      name: title,
+      poster: posterUrl,
+      imdbRating,
+      releaseInfo: year,
+      description: [status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details)].filter(Boolean).join(" • ")
+    };
+  });
+
+  return metas.filter(Boolean);
+}
+
+
+// طلب فحص لمرة واحدة عبر كاش الحافة + سقف ساعي لحماية حصة كتابة KV المجانية
+const MAX_MOVIE_HINTS_PER_HOUR = 40;
+let movieHintHourBucket = { hour: -1, count: 0 };
+
+async function requestMovieCheck(env, cache, workerOrigin, details) {
+  const kv = env?.EARLY_KV;
+  if (!kv?.put || !Number.isSafeInteger(details.id) || !details.external_ids?.imdb_id) return;
+
+  const currentHour = Math.floor(Date.now() / 3600000);
+  if (movieHintHourBucket.hour !== currentHour) {
+    movieHintHourBucket = { hour: currentHour, count: 0 };
+  }
+  if (movieHintHourBucket.count >= MAX_MOVIE_HINTS_PER_HOUR) return;
+
+  const cooldownReq = cache && workerOrigin
+    ? new Request(`${workerOrigin}/__movie-req-cooldown/${ADDON_VERSION}/${details.id}`)
+    : null;
+
+  try {
+    if (cooldownReq && (await cache.match(cooldownReq))) return;
+
+    const key = `${LOCK_NAMESPACE}:movie-request:${details.id}`;
+    if (!(await kv.get(key))) {
+      movieHintHourBucket.count++;
+      await kv.put(key, "1", { expirationTtl: 6 * 3600 });
+    }
+
+    if (cooldownReq) {
+      await cache.put(
+        cooldownReq,
+        new Response("1", { headers: { "Cache-Control": "public, max-age=21600" } })
+      );
+    }
+  } catch {
+    console.warn("[MOVIE] Check request unavailable");
+  }
+}
+
+async function determineMovieStatusAndAwards(details, awardsDb, env, health = null) {
+  const todayStr = releaseDay();
+  const releaseYear = Number(details.release_date?.slice(0, 4)) || 2020;
+  const rel = movieCalendar(details, todayStr);
+  const { hasHomeRelease } = rel;
+
+  const withinFutureLimit = !rel.isUnreleased || rel.daysSinceRelease >= -120;
+  const isEarlyCandidate =
+    !hasHomeRelease &&
+    releaseYear >= 2024 &&
+    withinFutureLimit &&
+    (rel.isUnreleased || rel.daysSinceRelease <= MOVIE_WINDOW || Boolean(rel.upcomingHome));
+
+  const isNewDigitalWindow =
+    hasHomeRelease &&
+    rel.daysSinceHome !== null &&
+    rel.daysSinceHome >= 0 &&
+    rel.daysSinceHome <= NEW_DIGITAL_TTL_DAYS;
+
+  if (isEarlyCandidate) {
+    const lock = await getLockedEarlyStatus(env, `movie:${details.id}`, health);
+    const valid = validateMovieLock(lock, details.external_ids?.imdb_id, Date.now(), rel.isUnreleased);
+
+    if (valid) {
+      return {
+        label: "نسخة مبكرة",
+        pillColor: "f43f5e",
+        textColor: "f43f5e",
+        isDynamicEarly: true,
+        reason: "DIGITAL_SOURCE_MATCH",
+        checkedAt: lock.updatedAt
+      };
+    }
+  }
+
+  if (rel.isUnreleased) {
+    return {
+      label: formatArabicComingDate(details.release_date),
+      pillColor: "4f46e5",
+      textColor: "4f46e5",
+      isDynamicEarly: true,
+      needsMovieCheck: isEarlyCandidate,
+      reason: "FUTURE_RELEASE"
+    };
+  }
+
+  if (isEarlyCandidate) {
+    if (rel.hasTheatrical) {
+      const next = formatArabicDayMonth(rel.upcomingHome);
+      return {
+        label: "سينما",
+        pillColor: "ea580c",
+        textColor: "ea580c",
+        isDynamicEarly: true,
+        needsMovieCheck: true,
+        reason: "NO_CONFIRMED_SOURCE",
+        ...(next ? { secondaryLabel: `قادم ${next}` } : {})
+      };
+    }
+    return {
+      label: formatArabicComingDate(rel.upcomingHome),
+      pillColor: "4f46e5",
+      textColor: "4f46e5",
+      isDynamicEarly: true,
+      needsMovieCheck: true,
+      reason: "NO_CONFIRMED_SOURCE"
+    };
+  }
+
+  if (isNewDigitalWindow) {
+    return {
+      label: "جديد",
+      pillColor: "0284c7",
+      textColor: "0284c7",
+      reason: "NEW_HOME_RELEASE"
+    };
+  }
+
+  const keywordsList = (details.keywords?.keywords || []).map((k) => k.name.toLowerCase());
+  const isOscarWinner =
+    (awardsDb && awardsDb.oscarSet.has(details.id)) ||
+    GUARANTEED_OSCAR_IDS.has(details.id) ||
+    keywordsList.some(
+      (k) => k.includes("oscar winner") || k.includes("academy award winner") || k.includes("won an oscar")
+    );
+
+  if (isOscarWinner) return { label: "أوسكار", pillColor: "d97706", textColor: "d97706" };
+
+  const isMajorAwardWinner =
+    (awardsDb && awardsDb.otherAwardsSet.has(details.id)) ||
+    keywordsList.some(
+      (k) =>
+        k.includes("palme d'or") || k.includes("cannes") || k.includes("golden globe") ||
+        k.includes("bafta") || k.includes("golden lion") || k.includes("golden bear") ||
+        k.includes("award winner")
+    );
+
+  if (isMajorAwardWinner) return { label: "جوائز كبرى", pillColor: "b45309", textColor: "b45309" };
+  if (releaseYear < 2000) return { label: "كلاسيكي", pillColor: "7c3aed", textColor: "7c3aed" };
+  if (hasHomeRelease || (details.release_date && details.release_date <= todayStr)) {
+    return { label: "متوفر", pillColor: "059669", textColor: "059669" };
+  }
+
+  return {
+    label: formatArabicComingDate(rel.upcomingHome || details.release_date),
+    pillColor: "4f46e5",
+    textColor: "4f46e5"
+  };
+}
+
+function buildLiveLockedSeriesStatus(lock, details, season, seasonData, today, now) {
+  if (
+    !validateSeriesLock(lock, details.external_ids?.imdb_id, season, Number(now)) ||
+    Number(seasonData?.season_number) !== season ||
+    !Array.isArray(seasonData.episodes)
+  ) {
+    return null;
+  }
+
+  const maxFuture = releaseDay(Number(now) + 30 * 86400000);
+  const dates = new Map(seasonData.episodes.map((e) => [Number(e.episode_number), e.air_date]));
+  const numbers = [
+    ...new Set(
+      lock.confirmed
+        .filter(
+          (e) =>
+            e &&
+            Number.isInteger(e.episode) &&
+            e.episode > 0 &&
+            e.airDate === dates.get(e.episode) &&
+            e.airDate > today &&
+            e.airDate <= maxFuture
+        )
+        .map((e) => e.episode)
+    )
+  ].sort((a, b) => a - b);
+
+  if (!numbers.length) return null;
+
+  const total = getSeasonEpisodeCount(details, season);
+  return {
+    label: episodeLabel(numbers, total === dates.size ? total : 0),
+    pillColor: "f43f5e",
+    textColor: "f43f5e",
+    isDynamicEarly: true,
+    season,
+    earlyEpisodes: numbers,
+    checkedAt: lock.updatedAt
+  };
+}
+
+function markEarlyVideos(videos, status) {
+  if (!status?.earlyEpisodes?.length) return;
+  const known = new Set(status.earlyEpisodes);
+  for (const v of videos) {
+    if (v.season !== status.season || !known.has(v.episode)) continue;
+    v.title = "نسخة مبكرة • " + v.title;
+    v.overview = "رُصد مصدر مطابق قبل موعد العرض الرسمي. " + (v.overview || "");
+    v.earlySource = true;
+  }
+}
+
+async function determineSeriesStatus(details, apiKey, env, seasonSnapshot, health = null) {
+  const now = new Date();
+  const todayStr = releaseDay(now);
+  const maxLeakCheckDate = releaseDay(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+  const firstAirStr = details.first_air_date || "";
+  const lastAirStr = details.last_air_date || "";
+  const lastAir = lastAirStr ? new Date(lastAirStr + "T00:00:00Z") : null;
+  const lastEp = details.last_episode_to_air;
+  const nextEp = details.next_episode_to_air;
+
+  const activeSeason = Math.max(1, Number(nextEp?.season_number || lastEp?.season_number || 1));
+
+  if (details.status === "Ended" && (!lastAir || (now - lastAir) / 86400000 > 14)) {
+    return { label: "منتهي", pillColor: "059669", textColor: "059669" };
+  }
+  if (details.status === "Canceled" && (!lastAir || (now - lastAir) / 86400000 > 14)) {
+    return { label: "ملغى", pillColor: "dc2626", textColor: "dc2626" };
+  }
+
+  const isUnscheduledOrDistantPremiere =
+    details.status === "Planned" ||
+    details.status === "Pilot" ||
+    (!lastEp && (!nextEp || !nextEp.air_date)) ||
+    !firstAirStr ||
+    firstAirStr > maxLeakCheckDate ||
+    (nextEp && (!nextEp.air_date || nextEp.air_date > maxLeakCheckDate) && !lastEp);
+
+  const lockedSeasonEarly = !isUnscheduledOrDistantPremiere
+    ? await getSeasonEarlyLockDirect(env, details.id, activeSeason, health)
+    : null;
+
+  const validLockedSeasonEarly =
+    lockedSeasonEarly?.status === "active" && lockedSeasonEarly?.seriesLockVer === SERIES_LOCK_VER
+      ? lockedSeasonEarly
+      : null;
+
+  const needsSeasonData =
+    Boolean(validLockedSeasonEarly) ||
+    Boolean(nextEp) ||
+    (lastAir && (now - lastAir) / (1000 * 60 * 60 * 24) <= 14);
+
+  let activeSeasonData = seasonSnapshot?.get(activeSeason) || null;
+  if (!activeSeasonData && needsSeasonData && details?.id && apiKey) {
+    activeSeasonData = await fetchTmdbJsonSafe(
+      `https://api.themoviedb.org/3/tv/${details.id}/season/${activeSeason}?api_key=${apiKey}&language=en-US`,
+      900, 3000, 1, health
+    );
+  }
+
+  if (needsSeasonData && !Array.isArray(activeSeasonData?.episodes)) fault(health,"active-season-data");
+  const trueOfficialAiredEp = getTrueOfficialAiredEpisodeFromSeason(details, activeSeason, todayStr, activeSeasonData);
+
+  if (validLockedSeasonEarly && details.status !== "Ended" && details.status !== "Canceled") {
+    const live = buildLiveLockedSeriesStatus(validLockedSeasonEarly, details, activeSeason, activeSeasonData, todayStr, now);
+    if (live) return live;
+  }
+
+  if (isUnscheduledOrDistantPremiere || !firstAirStr || firstAirStr > todayStr) {
+    return { label: formatArabicComingDate(firstAirStr), pillColor: "4f46e5", textColor: "4f46e5", isDynamicEarly: true };
+  }
+
+  const todayBatch = getBatchInfoFromSeason(activeSeasonData, todayStr);
+  if (
+    (nextEp && nextEp.air_date === todayStr) ||
+    (lastEp && lastEp.air_date === todayStr) ||
+    (todayBatch && todayBatch.sameDayEps.length > 0)
+  ) {
+    if (todayBatch && todayBatch.sameDayEps.length >= 2) {
+      if (todayBatch.isFullSeasonSingleDrop) {
+        return { label: "الموسم كامل", pillColor: "0284c7", textColor: "0284c7", isDynamicEarly: true };
+      }
+      const minEp = todayBatch.sameDayEps[0];
+      const maxEp = todayBatch.sameDayEps[todayBatch.sameDayEps.length - 1];
+      return { label: `اليوم ح${minEp}-${maxEp}`, pillColor: "0284c7", textColor: "0284c7", isDynamicEarly: true };
+    }
+
+    const todayEpObj = (nextEp && nextEp.air_date === todayStr) ? nextEp : lastEp;
+    const singleEpNum = (todayBatch && todayBatch.sameDayEps.length === 1)
+      ? todayBatch.sameDayEps[0]
+      : Number(todayEpObj?.episode_number || 1);
+
+    return { label: `اليوم ح${singleEpNum}`, pillColor: "0284c7", textColor: "0284c7", isDynamicEarly: true };
+  }
+
+  const effectiveLastEpNum = Math.max(
+    lastEp && (!trueOfficialAiredEp || Number(lastEp.season_number) === activeSeason) ? Number(lastEp.episode_number) : 0,
+    trueOfficialAiredEp
+  );
+
+  if ((lastAir && lastAir <= now && lastEp) || effectiveLastEpNum > 0) {
+    const epSeason = trueOfficialAiredEp > 0 ? activeSeason : Number(lastEp?.season_number || activeSeason);
+    let effectiveAirStr = lastAirStr;
+
+    if (
+      trueOfficialAiredEp &&
+      (activeSeason !== lastEp?.season_number || effectiveLastEpNum > Number(lastEp?.episode_number || 0)) &&
+      activeSeasonData?.episodes
+    ) {
+      const latestEpObj = activeSeasonData.episodes.find((e) => Number(e?.episode_number) === effectiveLastEpNum);
+      if (latestEpObj?.air_date) effectiveAirStr = latestEpObj.air_date;
+    }
+
+    const effectiveLastAir = effectiveAirStr ? new Date(effectiveAirStr + "T00:00:00Z") : lastAir;
+    const daysSinceLastAir = effectiveLastAir ? (now - effectiveLastAir) / (1000 * 60 * 60 * 24) : 999;
+
+    if (daysSinceLastAir <= 14 && effectiveAirStr) {
+      const batchInfo = getBatchInfoFromSeason(activeSeasonData, effectiveAirStr);
+      const isSeasonCompletedNow =
+        details.status === "Ended" ||
+        details.status === "Canceled" ||
+        Boolean(batchInfo?.isFullSeasonSingleDrop) ||
+        Boolean(batchInfo?.reachesSeasonEnd && !nextEp);
+
+      const newBadgeWindowDays = isSeasonCompletedNow ? 4 : 7;
+
+      if (batchInfo && batchInfo.isFullSeasonSingleDrop) {
+        if (daysSinceLastAir <= 4) {
+          return {
+            label: epSeason > 1 ? `موسم جديد ${epSeason}` : "موسم جديد 1",
+            pillColor: "7c3aed",
+            textColor: "7c3aed",
+            isDynamicEarly: true
+          };
+        }
+      } else {
+        const isNewSeasonPremiere = epSeason > 1 && effectiveLastEpNum === 1;
+        if (isNewSeasonPremiere && daysSinceLastAir <= 14) {
+          return { label: `موسم جديد ${epSeason}`, pillColor: "7c3aed", textColor: "7c3aed", isDynamicEarly: true };
+        }
+        if (daysSinceLastAir <= newBadgeWindowDays) {
+          if (batchInfo && batchInfo.sameDayEps.length >= 2) {
+            const minEp = batchInfo.sameDayEps[0];
+            const maxEp = batchInfo.sameDayEps[batchInfo.sameDayEps.length - 1];
+            return { label: `جديد ح${minEp}-${maxEp}`, pillColor: "ea580c", textColor: "ea580c", isDynamicEarly: true };
+          }
+          return { label: `جديد ح${effectiveLastEpNum}`, pillColor: "ea580c", textColor: "ea580c", isDynamicEarly: true };
+        }
+      }
+    }
+  }
+
+  if (nextEp && nextEp.air_date && nextEp.air_date > todayStr) {
+    const nextDayMonth = formatArabicDayMonth(nextEp.air_date);
+    if (nextEp.episode_number === 1 && nextEp.season_number > 1 && nextDayMonth) {
+      return { label: `موسم ${nextEp.season_number} قريباً ${nextDayMonth}`, pillColor: "4f46e5", textColor: "4f46e5", isDynamicEarly: true };
+    }
+    if (nextDayMonth) {
+      return {
+        label: "مستمر",
+        pillColor: "ad1681",
+        textColor: "ad1681",
+        secondaryLabel: `قادم ${nextDayMonth}`,
+        isDynamicEarly: true
+      };
+    }
+  }
+
+  if (details.status === "Ended") return { label: "منتهي", pillColor: "059669", textColor: "059669" };
+  if (details.status === "Canceled") return { label: "ملغى", pillColor: "dc2626", textColor: "dc2626" };
+
+  return { label: "مستمر", pillColor: "ad1681", textColor: "ad1681" };
+}
+
+function getDynamicGenreAndLangParams(mediaType, genreName, excludeSoap = false) {
+  const isMovie = mediaType === "movie";
+  const g = (genreName || "All").trim();
+
+  let genreParam = "";
+  let langParam = `&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}`;
+  const tvBaseExcludes = excludeSoap ? "10763,10764,10766,10767" : "10763,10764,10767";
+  const tvExcludeParam = isMovie ? "" : `&without_genres=${tvBaseExcludes}`;
+
+  if (g === "All" || !g) return `${genreParam}${langParam}${tvExcludeParam}`;
+  if (g === "Anime") return `&with_genres=16&with_original_language=ja${tvExcludeParam}`;
+  if (g === "Animation") return `&with_genres=16&without_original_language=ja|${EXCLUDED_INDIAN_LANGS_PARAM}${tvExcludeParam}`;
+  if (g === "Korean") return `&with_original_language=ko${tvExcludeParam}`;
+  if (g === "Arabic") return `&with_original_language=ar${tvExcludeParam}`;
+  if (g === "Asian") {
+    const asianWithoutGenres = isMovie ? "&without_genres=16" : `&without_genres=16,${tvBaseExcludes}`;
+    return `&with_original_language=ja|zh|cn|th|tl|vi|id${asianWithoutGenres}`;
+  }
+
+  const movieGenreIds = {
+    Action: "28", Adventure: "12", Comedy: "35", Crime: "80", Documentary: "99",
+    Drama: "18", Family: "10751", Fantasy: "14", History: "36", Horror: "27",
+    Mystery: "9648", Romance: "10749", "Sci-Fi": "878", Thriller: "53", War: "10752", Western: "37"
+  };
+
+  const tvGenreIds = {
+    Action: "10759", Adventure: "10759", Comedy: "35", Crime: "80", Documentary: "99",
+    Drama: "18", Family: "10751", Fantasy: "10765", History: "36", Horror: "9648|10765",
+    Mystery: "9648", Romance: "10749", "Sci-Fi": "10765", Thriller: "80|9648", War: "10768", Western: "37"
+  };
+
+  const map = isMovie ? movieGenreIds : tvGenreIds;
+  if (map[g]) genreParam = `&with_genres=${map[g]}`;
+
+  return `${genreParam}${langParam}${tvExcludeParam}`;
+}
+
+function getSortAndDateParams(isMovie, mode, today, tomorrow, nextYear, past45Days, next14Days) {
+  let sortBy = "popularity.desc";
+  let dateAndVoteFilters = "";
+
+  if (mode === "New Releases") {
+    sortBy = isMovie ? "primary_release_date.desc" : "first_air_date.desc";
+    dateAndVoteFilters = isMovie
+      ? `&primary_release_date.lte=${today}&vote_count.gte=6`
+      : `&first_air_date.lte=${today}&vote_count.gte=2`;
+  } else if (mode === "Today") {
+    sortBy = "popularity.desc";
+    dateAndVoteFilters = `&air_date.gte=${today}&air_date.lte=${today}`;
+  } else if (mode === "Now Playing" || mode === "Airing Now") {
+    sortBy = "popularity.desc";
+    dateAndVoteFilters = isMovie
+      ? `&with_release_type=2|3&release_date.gte=${past45Days}&release_date.lte=${today}`
+      : `&air_date.gte=${today}&air_date.lte=${next14Days}`;
+  } else if (mode === "Top Rated") {
+    sortBy = "vote_average.desc";
+    dateAndVoteFilters = isMovie
+      ? `&primary_release_date.lte=${today}&vote_count.gte=250`
+      : `&first_air_date.lte=${today}&vote_count.gte=150`;
+  } else if (mode === "Coming Soon") {
+    sortBy = isMovie ? "primary_release_date.asc" : "first_air_date.asc";
+    dateAndVoteFilters = isMovie
+      ? `&primary_release_date.gte=${tomorrow}&primary_release_date.lte=${nextYear}&popularity.gte=5`
+      : `&first_air_date.gte=${tomorrow}&first_air_date.lte=${nextYear}&popularity.gte=3`;
+  } else {
+    sortBy = "popularity.desc";
+    dateAndVoteFilters = isMovie ? `&primary_release_date.lte=${today}` : `&first_air_date.lte=${today}`;
+  }
+
+  return { sortBy, dateAndVoteFilters };
+}
+
+function buildTmdbUrl(mediaType, catalogId, extraFilter, searchQuery, page, apiKey) {
+  const isMovie = mediaType === "movie";
+  const endpoint = isMovie ? "movie" : "tv";
+  const p = `&page=${page}&language=en-US`;
+
+  if (catalogId.endsWith("-search") && searchQuery) {
+    return `https://api.themoviedb.org/3/search/${endpoint}?api_key=${apiKey}&query=${encodeURIComponent(searchQuery.trim())}${p}`;
+  }
+
+  const now = new Date();
+  const today = releaseDay(now);
+  const tomorrow = releaseDay(now.getTime() + 24 * 60 * 60 * 1000);
+  const nextYear = releaseDay(now.getTime() + 365 * 24 * 60 * 60 * 1000);
+  const past45Days = releaseDay(now.getTime() - 45 * 24 * 60 * 60 * 1000);
+  const next14Days = releaseDay(now.getTime() + 14 * 24 * 60 * 60 * 1000);
+
+  if (catalogId === "mov-pixar" || catalogId === "mov-disney-anim") {
+    const companyFilter = catalogId === "mov-pixar"
+      ? "with_companies=3"
+      : "with_companies=6125|171656|3166|5391|3475|13021|2&with_genres=16&without_genres=878";
+    const sortMode = extraFilter || "Popular";
+    const { sortBy, dateAndVoteFilters } = getSortAndDateParams(
+      true, sortMode, today, tomorrow, nextYear, past45Days, next14Days
+    );
+    return `https://api.themoviedb.org/3/discover/movie?api_key=${apiKey}&${companyFilter}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&sort_by=${sortBy}${dateAndVoteFilters}${p}`;
+  }
+
+  if (catalogId.endsWith("-trending")) {
+    const selectedGenre = extraFilter || "All";
+    if (selectedGenre === "All") {
+      return `https://api.themoviedb.org/3/trending/${endpoint}/week?api_key=${apiKey}${p}`;
+    }
+    const dynamicParams = getDynamicGenreAndLangParams(mediaType, selectedGenre);
+    const recentWindow = releaseDay(now.getTime() - 90 * 24 * 60 * 60 * 1000);
+    const trendDateFilter = isMovie
+      ? `&primary_release_date.gte=${recentWindow}&primary_release_date.lte=${today}`
+      : `&air_date.gte=${recentWindow}&air_date.lte=${today}`;
+    return `https://api.themoviedb.org/3/discover/${endpoint}?api_key=${apiKey}&sort_by=popularity.desc${trendDateFilter}${dynamicParams}${p}`;
+  }
+
+  let sectionMode = "Popular";
+  if (catalogId.endsWith("-new")) sectionMode = "New Releases";
+  else if (catalogId.endsWith("-today")) sectionMode = "Today";
+  else if (catalogId.endsWith("-now")) sectionMode = isMovie ? "Now Playing" : "Airing Now";
+  else if (catalogId.endsWith("-top")) sectionMode = "Top Rated";
+  else if (catalogId.endsWith("-soon")) sectionMode = "Coming Soon";
+
+  const { sortBy, dateAndVoteFilters } = getSortAndDateParams(
+    isMovie, sectionMode, today, tomorrow, nextYear, past45Days, next14Days
+  );
+  const dynamicParams = getDynamicGenreAndLangParams(mediaType, extraFilter || "All", sectionMode === "Today");
+
+  return `https://api.themoviedb.org/3/discover/${endpoint}?api_key=${apiKey}&sort_by=${sortBy}${dateAndVoteFilters}${dynamicParams}${p}`;
+}
+
+// Best-effort per-isolate rate limiter; for global enforcement use Cloudflare WAF/rate limits.
+const rateBuckets = new Map();
+function rateLimited(request, path, env) {
+  if (!/^\/(?:catalog|meta|poster|art[123]|p11|photo4)(?:\/|$)/.test(path)) return false;
+  const ip = request.headers.get("CF-Connecting-IP");
+  const limit = Number(env.RATE_LIMIT_PER_MINUTE ?? DEFAULT_RATE_LIMIT_PER_MINUTE);
+  if (!ip || !Number.isFinite(limit) || limit <= 0) return false;
+  const minute = Math.floor(Date.now()/60000);
+  const key = ip.slice(0,64);
+  let bucket = rateBuckets.get(key);
+  if (!bucket || bucket.minute !== minute) {
+    if (rateBuckets.size >= 2048) {
+      for (const [k,v] of rateBuckets) if (v.minute !== minute) rateBuckets.delete(k);
+      if (rateBuckets.size >= 2048 && !rateBuckets.has(key)) rateBuckets.delete(rateBuckets.keys().next().value);
+    }
+    bucket = {minute,count:0}; rateBuckets.set(key,bucket);
+  }
+  return ++bucket.count > Math.min(10000,Math.max(1,Math.floor(limit)));
+}
+function makeRequestId() {
+  try {
+    if (typeof crypto?.randomUUID === "function") return crypto.randomUUID().slice(0, 8);
+  } catch {}
+  return Math.random().toString(36).slice(2, 10);
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const requestId = makeRequestId();
+    try {
+      const resp = await handleRequest(request, env, ctx);
+      const outHeaders = new Headers(resp.headers);
+      outHeaders.set("X-Request-Id", requestId);
+      return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: outHeaders });
+    } catch (err) {
+      let safePath = "/";
+      try { safePath = new URL(request.url).pathname.slice(0, 120); } catch {}
+      console.error(JSON.stringify({
+        level: "error",
+        event: "request-failed",
+        requestId,
+        method: request?.method || "UNKNOWN",
+        path: safePath,
+        error: err?.name || "UNKNOWN"
+      }));
+      return new Response(
+        JSON.stringify({ error: "Temporary service error", requestId }),
+        {
+          status: 503,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+            "Retry-After": "30",
+            "X-Request-Id": requestId
+          }
+        }
+      );
+    }
+  }
+};
+
+export async function handleRequest(request, env, ctx) {
+    if (request.method === "OPTIONS") return nuvioOriginal.fetch(request, env, ctx);
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method not allowed", {
+        status: 405,
+        headers: { Allow: "GET, HEAD, OPTIONS", "Access-Control-Allow-Origin": "*" }
+      });
+    }
+    const u = new URL(request.url);
+    const version = /^\/v\d+(?:\.\d+){1,3}(?=\/|$)/i;
+    u.pathname = u.pathname.replace(version, "") || "/";
+    const { forced, mode } = kRoute(u, request, env);
+    if (forced) u.pathname = u.pathname.slice(5).replace(version, "") || "/";
+    const path = u.pathname;
+    if (rateLimited(request, path, env)) {
+      return new Response("Too many requests", {
+        status: 429,
+        headers: { "Retry-After": "60", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" }
+      });
+    }
+    // Early HEAD handling: avoid triggering expensive TMDB or JPEG compositing pipelines
+    if (request.method === "HEAD") {
+      if (/^\/(?:catalog|meta|poster)(?:\/|$)/.test(path)) {
+        return new Response(null, {
+          status: 405,
+          headers: { Allow: "GET, OPTIONS", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" }
+        });
+      }
+      if (path === "/" || path === "/manifest.json") {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-cache",
+            "Access-Control-Allow-Origin": "*",
+            "X-Nuvio-Version": ADDON_VERSION
+          }
+        });
+      }
+      if (path.startsWith("/p11/") || path.startsWith("/photo4/") || KART.test(path)) {
+        const ctype = (KART.test(path) && mode === "svg") ? "image/svg+xml; charset=utf-8" : "image/jpeg";
+        return new Response(null, {
+          status: 200,
+          headers: {
+            "Content-Type": ctype,
+            "Cache-Control": "public, max-age=604800",
+            "Access-Control-Allow-Origin": "*",
+            "X-Nuvio-Version": ADDON_VERSION,
+            "X-Nuvio-Format": mode
+          }
+        });
+      }
+    }
+    // Honor Save-Data only when no explicit fixed size is configured.
+    const posterEnv = env.IPAD_SIZE == null && request.headers.get("Save-Data") === "on" ? {...env,IPAD_SIZE:"185"} : env;
+    if(path==="/poster-check")return kCheck(u,mode,posterEnv);
+    if(path.startsWith("/p11/")||path.startsWith("/photo4/"))return kPhoto(u,posterEnv,ctx);
+    if(KART.test(path)&&mode!=="svg"){
+      // An old catalog can still point at .svg. Serve image bytes in one
+      // request so a client need not follow a redirect from an SVG URL.
+      const target=new URL(kURL(u.href,mode,u.origin,posterEnv));
+      if(target.pathname.startsWith("/p11/")){
+        const photo=await kPhoto(target,posterEnv,ctx);
+        const headers=new Headers(photo.headers);
+        headers.set("Cache-Control","private, no-store");
+        headers.set("Vary","User-Agent, Save-Data");
+        return new Response(photo.body,{status:photo.status,headers});
+      }
+      if(target.hostname==="image.tmdb.org")return new Response(null,{status:302,headers:{
+        Location:target.href,"Cache-Control":"private, no-store","Vary":"User-Agent, Save-Data","Access-Control-Allow-Origin":"*"
+      }});
+    }
+    const input=forced?new Request(u.href,{method:request.method,headers:request.headers}):request;
+    const result=await nuvioOriginal.fetch(input,env,ctx);
+    const media=/^\/(?:catalog|meta|poster)(?:\/|$)/.test(path);
+    if(!media&&!KART.test(path))return result;
+    const headers=new Headers(result.headers);
+    headers.append("Vary","User-Agent, Save-Data");
+    headers.set("X-Nuvio-Format",mode);
+    let body=result.body;
+    if(media)headers.set("Cache-Control","private, no-store");
+    if(media&&mode!=="svg"){
+      if(headers.has("Location"))headers.set("Location",kURL(headers.get("Location"),mode,getRuntimeConfig(env,u.origin).workerOrigin,posterEnv));
+      else if(result.ok&&headers.get("Content-Type")?.includes("application/json")){
+        const doc=await result.json();
+        const convert=item=>{if(item&&item.poster)item.poster=kURL(item.poster,mode,getRuntimeConfig(env,u.origin).workerOrigin,posterEnv);};
+        if(Array.isArray(doc.metas))doc.metas.forEach(convert);
+        convert(doc.meta);body=JSON.stringify(doc);
+      }
+    }
+    if(KART.test(path) && result.ok && headers.get("Content-Type")?.startsWith("image/svg+xml")) headers.set("Cache-Control","private, max-age=86400");
+    if(typeof body==="string"){headers.delete("Content-Length");headers.delete("ETag");}
+    return new Response(body,{status:result.status,statusText:result.statusText,headers});
+}
+

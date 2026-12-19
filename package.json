@@ -1,0 +1,17 @@
+{
+  "name": "nuvio-ultimate-cinematic-pro",
+  "version": "9.4.3",
+  "private": true,
+  "type": "module",
+  "description": "Nuvio Ultimate Cinematic Pro — Cloudflare Worker + External Scanner (Single Source of Truth)",
+  "scripts": {
+    "check": "node --check worker.js && node --check scanner.mjs && node --check src/shared/constants.mjs && node --check src/shared/calendar.mjs && node --check src/shared/kv-schema.mjs && node --check src/poster-engine.mjs && node --check scripts/aio-check.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "verify": "npm run check && npm test",
+    "scan": "node scanner.mjs",
+    "deploy": "npx wrangler deploy --keep-vars"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

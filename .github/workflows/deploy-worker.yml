@@ -1,0 +1,52 @@
+name: Deploy Cloudflare Worker
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "worker.js"
+      - "src/**"
+      - "wrangler.toml"
+      - "package.json"
+      - ".github/workflows/deploy-worker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-nuvio-worker
+  cancel-in-progress: false
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run verification & tests before deploy
+        run: npm run verify
+
+      - name: Prepare temporary Wrangler config with KV ID from Secrets
+        env:
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+        run: |
+          if [ -z "$CF_KV_NAMESPACE_ID" ]; then
+            echo "Missing CF_KV_NAMESPACE_ID secret"
+            exit 1
+          fi
+          sed "s/REPLACE_WITH_CF_KV_NAMESPACE_ID/${CF_KV_NAMESPACE_ID}/g" wrangler.toml > wrangler.deploy.toml
+
+      - name: Deploy Worker to Cloudflare (preserving existing Secrets)
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CF_API_TOKEN }}
+          accountId: ${{ secrets.CF_ACCOUNT_ID }}
+          command: deploy --config wrangler.deploy.toml --keep-vars
