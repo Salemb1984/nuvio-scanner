@@ -1,16 +1,21 @@
 import { pathToFileURL } from "node:url";
 
 /**
- * Nuvio Ultimate Cinematic Pro — External Scanner v9.4.2
+ * Nuvio Ultimate Cinematic Pro — External Scanner v9.4.3
  * Double-Confirmation Hysteresis (2 hits to activate / 3 misses to purge)
- * Early-Only Movies (Strict 2-Stream + Year) + Smart Cooldown Schedule + Rotating Discovery (strict-v12 / seq-v13)
+ * Early-Only Movies + Smart Cooldown Schedule + Daily KV Awards + Pre-Built Core & Early Catalogs (strict-v12 / seq-v13)
  */
 
-const SCANNER_VERSION = "9.4.2";
+const SCANNER_VERSION = "9.4.3";
 const LOCK_NAMESPACE = "v-lock-kv-v1";
 const MOVIE_FILTER_VER = "strict-v12";
 const SERIES_LOCK_VER = "seq-v13";
-// Worker 9.4.2 uses official home-release dates; no digital-release locks needed.
+const NEW_DIGITAL_TTL_DAYS = 21;
+const AWARDS_KV_KEY = `${LOCK_NAMESPACE}:awards:tmdb-v1`;
+const PREBUILT_KV_KEY = `${LOCK_NAMESPACE}:prebuilt:catalogs-v1`;
+const AWARDS_REFRESH_MS = 24 * 3600 * 1000;
+const PREBUILT_TTL_SEC = 4 * 3600;
+// Worker 9.4.3 reads pre-warmed awards & core catalogs directly from EARLY_KV.
 
 const CONFIRM_HITS_REQUIRED = 2;
 const MISS_STREAK_TO_PURGE = 3;
@@ -92,7 +97,27 @@ function schedulePayload(now) {
 }
 
 const EXCLUDED_INDIAN_LANGS = new Set(["hi", "ta", "ml", "te", "kn", "mr", "bn", "pa", "gu", "or", "as"]);
+const EXCLUDED_INDIAN_LANGS_PARAM = "hi|ta|ml|te|kn|mr|bn|pa|gu|or|as";
 const EXCLUDED_TV_GENRES = new Set([10763, 10764, 10767]);
+const EXCLUDED_TODAY_TV_GENRES = new Set([10763, 10764, 10766, 10767]);
+
+const ARABIC_MONTHS = [
+  "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+  "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"
+];
+
+const BLOCKED_LGBT_KEYWORDS = [
+  "boys' love", "girls' love", "lgbt", "lgbtq", "queer",
+  "same-sex romance", "gay romance", "lesbian romance"
+];
+
+const GUARANTEED_OSCAR_IDS = new Set([
+  597, 155, 27205, 157336, 129, 496243, 872585, 475557, 438631, 693134,
+  238, 240, 424, 13, 122, 120, 121, 98, 680, 274, 769, 14, 857, 603, 197,
+  389, 11216, 637, 244786, 313369, 376867, 490132, 545611, 76600, 19995,
+  335984, 76341, 281957, 194662, 76203, 49047, 68718, 1422, 6977, 7345,
+  12, 862, 10193, 10681, 14160, 150540, 354912, 324857, 508442, 555604, 508883
+]);
 
 // توحيد التقويم اليومي على توقيت الرياض (UTC+3) بين الفاحص والـ Worker
 function releaseDay(time = Date.now()) {
@@ -158,6 +183,10 @@ const stats = {
   scheduleWriteErrors: 0,
   scheduleEntries: 0,
   scheduleWrites: 0,
+  awardsRefreshed: false,
+  prebuiltCatalogs: 0,
+  prebuiltItems: 0,
+  prebuiltWritten: false,
   moviesSkippedMetadata: 0,
   moviesDeferred: 0,
   moviesPending: 0,
@@ -183,6 +212,8 @@ const stats = {
 
 const activeSeriesReport = [];
 const activeMoviesReport = [];
+const liveActiveMovieLocks = new Map();
+const liveActiveSeriesLocks = new Map();
 
 function recordAioError(code) {
   stats.aioErrors++;
@@ -1125,7 +1156,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
   if (EXCLUDED_INDIAN_LANGS.has(details.original_language)) {
     forgetSchedule("movie",idStr);
     if (existing) {
-      if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
+      if (await kvDelete(fullKey)) { stats.purgedStaleLocks++; liveActiveMovieLocks.delete(idStr); }
       else stats.processingErrors++;
     }
     await clearHintIfNeeded();
@@ -1158,6 +1189,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
     if (existing) {
       if (await kvDelete(fullKey)) {
         stats.purgedStaleLocks++;
+        liveActiveMovieLocks.delete(idStr);
         if (existing.isNewDigital === true || existing.label === "جديد رقمي") stats.digitalLocksRetired++;
       } else stats.processingErrors++;
     }
@@ -1217,7 +1249,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
       } else {
         const nextMiss = Number(existing.missStreak || 0) + 1;
         if (nextMiss >= MISS_STREAK_TO_PURGE) {
-          if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
+          if (await kvDelete(fullKey)) { stats.purgedStaleLocks++; liveActiveMovieLocks.delete(idStr); }
           else stats.processingErrors++;
           console.log(`[PURGED MOVIE (${nextMiss}/${MISS_STREAK_TO_PURGE})] ${details.title} (${imdbId}) — ${JSON.stringify(reasons)}`);
         } else {
@@ -1229,6 +1261,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
           };
           if (await kvPutJson(fullKey, heldPayload, holdTtl)) {
             stats.moviesMissHeld++;
+            liveActiveMovieLocks.set(idStr, heldPayload);
             activeMoviesReport.push({
               title: existing.title || details.title,
               imdbId,
@@ -1275,6 +1308,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
     (!rel.isUnreleased || existing.strongSource === true)
   ) {
     stats.moviesUnchanged++;
+    liveActiveMovieLocks.set(idStr, existing);
     await clearHintIfNeeded();
     return;
   }
@@ -1304,6 +1338,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
       console.log(`[PENDING MOVIE (${nextHits}/${CONFIRM_HITS_REQUIRED})] ${details.title} (${imdbId}) => ${label} | ${result.sampleName}`);
     } else {
       stats.moviesLockedEarly++;
+      liveActiveMovieLocks.set(idStr, payload);
       console.log(`[LOCKED MOVIE] ${details.title} (${imdbId}) => ${label} | ${result.sampleName}`);
     }
   }
@@ -1338,7 +1373,7 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
   ) {
     forgetSchedule("series",tvId);
     if (existingLock) {
-      if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
+      if (await kvDelete(fullKey)) { stats.purgedStaleLocks++; liveActiveSeriesLocks.delete(`${tvId}:${activeSeason}`); }
       else stats.processingErrors++;
     }
     return;
@@ -1395,7 +1430,7 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
   if (queue.length === 0) {
     forgetSchedule("series",tvId);
     if (existingLock) {
-      if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
+      if (await kvDelete(fullKey)) { stats.purgedStaleLocks++; liveActiveSeriesLocks.delete(`${tvId}:${activeSeason}`); }
       else stats.processingErrors++;
     }
     return;
@@ -1472,7 +1507,7 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
       } else {
         const nextMiss = Number(existingLock.missStreak || 0) + 1;
         if (nextMiss >= MISS_STREAK_TO_PURGE) {
-          if (await kvDelete(fullKey)) stats.purgedStaleLocks++;
+          if (await kvDelete(fullKey)) { stats.purgedStaleLocks++; liveActiveSeriesLocks.delete(`${tvId}:${activeSeason}`); }
           else stats.processingErrors++;
           console.log(`[PURGED SERIES (${nextMiss}/${MISS_STREAK_TO_PURGE})] ${details.name} S${activeSeason} (${imdbId})`);
         } else {
@@ -1483,6 +1518,7 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
           };
           if (await kvPutJson(fullKey, heldPayload, SERIES_LOCK_TTL_SEC)) {
             stats.seriesMissHeld++;
+            liveActiveSeriesLocks.set(`${tvId}:${activeSeason}`, heldPayload);
             activeSeriesReport.push({
               title: existingLock.title || details.name,
               season: activeSeason,
@@ -1545,6 +1581,7 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
     now.getTime() - updatedTs < SERIES_LOCK_REFRESH_MS
   ) {
     stats.seriesUnchanged++;
+    liveActiveSeriesLocks.set(`${tvId}:${activeSeason}`, existingLock);
     return;
   }
 
@@ -1572,9 +1609,626 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
       console.log(`[PENDING SERIES (${nextHits}/${CONFIRM_HITS_REQUIRED})] ${details.name} S${activeSeason} (${imdbId}) => ${label} | ${firstSample}`);
     } else {
       stats.seriesLockedEarly++;
+      liveActiveSeriesLocks.set(`${tvId}:${activeSeason}`, payload);
       console.log(`[LOCKED SERIES] ${details.name} S${activeSeason} (${imdbId}) => ${label} | ${firstSample}`);
     }
   }
+}
+
+// -------------------- Daily Awards Sync & Pre-Built Core Catalogs --------------------
+
+function isPureLatinEnglish(str) {
+  if (!str) return false;
+  const trimmed = str.trim();
+  if (!trimmed) return false;
+  const hasLatinLetter = /[A-Za-z]/.test(trimmed);
+  const hasNonLatinScript = /[^\u0000-\u024F\u1E00-\u1EFF\u2000-\u206F]/.test(trimmed);
+  return hasLatinLetter && !hasNonLatinScript;
+}
+
+function isPureArabicOrLatin(str) {
+  if (!str) return false;
+  const trimmed = str.trim();
+  if (!trimmed) return false;
+  if (isPureLatinEnglish(trimmed)) return true;
+  const hasArabicLetter = /[\u0600-\u06FF]/.test(trimmed);
+  const hasOtherNonLatin = /[^\u0000-\u024F\u1E00-\u1EFF\u2000-\u206F\u0600-\u06FF]/.test(trimmed);
+  return hasArabicLetter && !hasOtherNonLatin;
+}
+
+async function fetchCinemetaEnglishTitle(imdbId, mediaType) {
+  if (!imdbId) return "";
+  try {
+    const res = await fetch(`https://v3-cinemeta.strem.io/meta/${mediaType}/${imdbId}.json`, {
+      signal: AbortSignal.timeout(3000)
+    });
+    if (!res.ok) return "";
+    const data = await res.json();
+    const name = data?.meta?.name || "";
+    return isPureLatinEnglish(name) ? name.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+async function resolvePrebuiltTitle(details, fallbackItem, isMovie) {
+  const candidates = [];
+  const origLang = (details?.original_language || fallbackItem?.original_language || "").toLowerCase();
+  const isArabicWork = origLang === "ar";
+
+  if (isMovie) {
+    if (details?.title) candidates.push(details.title);
+    if (fallbackItem?.title) candidates.push(fallbackItem.title);
+    for (const tr of details?.translations?.translations || []) {
+      if (tr.iso_639_1 === "en" && tr.data?.title) candidates.push(tr.data.title);
+    }
+    const altTitles = details?.alternative_titles?.titles || [];
+    for (const alt of altTitles) {
+      if (["US", "GB", "CA", "AU", "NZ", "IE", "SG", "PH", "INT"].includes(alt.iso_3166_1) && alt.title) {
+        candidates.push(alt.title);
+      }
+    }
+    for (const alt of altTitles) if (alt.title) candidates.push(alt.title);
+    if (details?.original_title) candidates.push(details.original_title);
+    if (fallbackItem?.original_title) candidates.push(fallbackItem.original_title);
+  } else {
+    if (details?.name) candidates.push(details.name);
+    if (fallbackItem?.name) candidates.push(fallbackItem.name);
+    for (const tr of details?.translations?.translations || []) {
+      if (tr.iso_639_1 === "en" && tr.data?.name) candidates.push(tr.data.name);
+    }
+    const altResults = details?.alternative_titles?.results || [];
+    for (const alt of altResults) {
+      if (["US", "GB", "CA", "AU", "NZ", "IE", "SG", "PH", "INT"].includes(alt.iso_3166_1) && alt.title) {
+        candidates.push(alt.title);
+      }
+    }
+    for (const alt of altResults) if (alt.title) candidates.push(alt.title);
+    if (details?.original_name) candidates.push(details.original_name);
+    if (fallbackItem?.original_name) candidates.push(fallbackItem.original_name);
+  }
+
+  const clean = candidates.map((t) => (t || "").trim()).filter(Boolean);
+  const pureEn = clean.find((t) => isPureLatinEnglish(t));
+  if (pureEn) return pureEn;
+
+  const imdbId = details?.external_ids?.imdb_id;
+  if (imdbId) {
+    const cmTitle = await fetchCinemetaEnglishTitle(imdbId, isMovie ? "movie" : "series");
+    if (cmTitle) return cmTitle;
+  }
+
+  if (isArabicWork) {
+    const ar = clean.find((t) => isPureArabicOrLatin(t));
+    if (ar) return ar;
+    for (const tr of details?.translations?.translations || []) {
+      if (tr.iso_639_1 === "ar") {
+        const arName = isMovie ? tr.data?.title : tr.data?.name;
+        if (arName && isPureArabicOrLatin(arName)) return arName.trim();
+      }
+    }
+  }
+  return null;
+}
+
+function isLowVoteLgbtWork(details, item, isMovie) {
+  if (!details) return false;
+  const voteCount = Math.max(details.vote_count || 0, item?.vote_count || 0);
+  if (voteCount >= 20) return false;
+  const rawKeywords = isMovie
+    ? (details.keywords?.keywords || [])
+    : (details.keywords?.results || []);
+  const kwList = rawKeywords.map((k) => (k.name || "").toLowerCase());
+  return kwList.some((kw) => BLOCKED_LGBT_KEYWORDS.some((blocked) => kw.includes(blocked)));
+}
+
+function formatArabicDayMonth(dateString) {
+  if (!dateString) return "";
+  const d = new Date(dateString + "T00:00:00Z");
+  if (isNaN(d.getTime())) return "";
+  return `${d.getUTCDate()} ${ARABIC_MONTHS[d.getUTCMonth()]}`;
+}
+
+function formatArabicComingDate(dateString, todayStr) {
+  if (!dateString) return "قريباً";
+  const d = new Date(dateString + "T00:00:00Z");
+  if (isNaN(d.getTime())) return "قريباً";
+  const day = d.getUTCDate();
+  const month = ARABIC_MONTHS[d.getUTCMonth()];
+  const year = d.getUTCFullYear();
+  const currentYear = Number(todayStr.slice(0, 4));
+  return year > currentYear ? `قريباً ${day} ${month} ${year}` : `قريباً ${day} ${month}`;
+}
+
+function getBatchInfoFromSeason(seasonData, targetDateStr) {
+  if (!seasonData || !Array.isArray(seasonData.episodes) || !targetDateStr) return null;
+  const episodes = seasonData.episodes;
+  if (episodes.length === 0) return null;
+  const sameDayEps = episodes
+    .filter((e) => e && e.air_date === targetDateStr)
+    .map((e) => Number(e.episode_number))
+    .sort((a, b) => a - b);
+  const maxEpInSeason = Math.max(...episodes.map((e) => Number(e.episode_number || 0)));
+  const isFullSeasonSingleDrop = sameDayEps.length === episodes.length && episodes.length >= 2;
+  const reachesSeasonEnd = sameDayEps.length > 0 && sameDayEps[sameDayEps.length - 1] >= maxEpInSeason;
+  return { sameDayEps, totalEpisodes: episodes.length, maxEpInSeason, isFullSeasonSingleDrop, reachesSeasonEnd };
+}
+
+function getTrueOfficialAiredEp(details, activeSeason, todayStr, seasonData) {
+  const lastEp = details?.last_episode_to_air;
+  let highest = (lastEp && Number(lastEp.season_number) === activeSeason) ? Number(lastEp.episode_number) : 0;
+  if (!seasonData || !Array.isArray(seasonData.episodes)) return highest;
+  for (const ep of seasonData.episodes) {
+    const epNum = Number(ep?.episode_number || 0);
+    if (epNum > highest && ep?.air_date && ep.air_date <= todayStr) highest = epNum;
+  }
+  return highest;
+}
+
+function computeMovieBadgeForPrebuilt(details, awardsDb, activeMovieLocks, now, todayStr) {
+  const releaseYear = Number(details.release_date?.slice(0, 4)) || 2020;
+  const rel = movieCalendar(details, todayStr);
+  const { hasHomeRelease } = rel;
+  const withinFutureLimit = !rel.isUnreleased || rel.daysSinceRelease >= -MAX_FUTURE_DAYS_MOVIE;
+  const isEarlyCandidate =
+    !hasHomeRelease &&
+    releaseYear >= 2024 &&
+    withinFutureLimit &&
+    (rel.isUnreleased || rel.daysSinceRelease <= MOVIE_WINDOW || Boolean(rel.upcomingHome));
+  const isNewDigitalWindow =
+    hasHomeRelease &&
+    rel.daysSinceHome !== null &&
+    rel.daysSinceHome >= 0 &&
+    rel.daysSinceHome <= NEW_DIGITAL_TTL_DAYS;
+
+  if (isEarlyCandidate) {
+    const lock = activeMovieLocks.get(String(details.id));
+    const age = lock?.updatedAt ? now.getTime() - Date.parse(lock.updatedAt) : Infinity;
+    const valid =
+      lock?.status === "active" &&
+      lock?.filterVer === MOVIE_FILTER_VER &&
+      lock.imdbId &&
+      lock.imdbId === details.external_ids?.imdb_id &&
+      Number.isFinite(age) &&
+      age >= -60000 &&
+      age < MOVIE_EARLY_TTL_SEC * 1000 &&
+      lock.distinctMatches >= 2 &&
+      (!rel.isUnreleased || lock.strongSource === true);
+    if (valid) {
+      return { label: "نسخة مبكرة", color: "f43f5e", isDynamic: true };
+    }
+  }
+
+  if (rel.isUnreleased) {
+    return { label: formatArabicComingDate(details.release_date, todayStr), color: "4f46e5", isDynamic: true };
+  }
+
+  if (isEarlyCandidate) {
+    if (rel.hasTheatrical) {
+      const next = formatArabicDayMonth(rel.upcomingHome);
+      return {
+        label: "سينما",
+        color: "ea580c",
+        isDynamic: true,
+        ...(next ? { secondaryLabel: `قادم ${next}` } : {})
+      };
+    }
+    return { label: formatArabicComingDate(rel.upcomingHome, todayStr), color: "4f46e5", isDynamic: true };
+  }
+
+  if (isNewDigitalWindow) {
+    return { label: "جديد", color: "0284c7", isDynamic: false };
+  }
+
+  const keywordsList = (details.keywords?.keywords || []).map((k) => k.name.toLowerCase());
+  const isOscar =
+    (awardsDb && awardsDb.oscarSet.has(details.id)) ||
+    GUARANTEED_OSCAR_IDS.has(details.id) ||
+    keywordsList.some((k) => k.includes("oscar winner") || k.includes("academy award winner") || k.includes("won an oscar"));
+  if (isOscar) return { label: "أوسكار", color: "d97706", isDynamic: false };
+
+  const isMajor =
+    (awardsDb && awardsDb.otherAwardsSet.has(details.id)) ||
+    keywordsList.some(
+      (k) =>
+        k.includes("palme d'or") || k.includes("cannes") || k.includes("golden globe") ||
+        k.includes("bafta") || k.includes("golden lion") || k.includes("golden bear") ||
+        k.includes("award winner")
+    );
+  if (isMajor) return { label: "جوائز كبرى", color: "b45309", isDynamic: false };
+  if (releaseYear < 2000) return { label: "كلاسيكي", color: "7c3aed", isDynamic: false };
+  if (hasHomeRelease || (details.release_date && details.release_date <= todayStr)) {
+    return { label: "متوفر", color: "059669", isDynamic: false };
+  }
+  return { label: formatArabicComingDate(rel.upcomingHome || details.release_date, todayStr), color: "4f46e5", isDynamic: true };
+}
+
+async function computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonCache, now, todayStr) {
+  const maxLeakCheckDate = releaseDay(now.getTime() + MAX_FUTURE_DAYS_SERIES * 86400000);
+  const firstAirStr = details.first_air_date || "";
+  const lastAirStr = details.last_air_date || "";
+  const lastAir = lastAirStr ? new Date(lastAirStr + "T00:00:00Z") : null;
+  const lastEp = details.last_episode_to_air;
+  const nextEp = details.next_episode_to_air;
+  const activeSeason = Math.max(1, Number(nextEp?.season_number || lastEp?.season_number || 1));
+
+  if (details.status === "Ended" && (!lastAir || (now - lastAir) / 86400000 > 14)) {
+    return { label: "منتهي", color: "059669", isDynamic: false };
+  }
+  if (details.status === "Canceled" && (!lastAir || (now - lastAir) / 86400000 > 14)) {
+    return { label: "ملغى", color: "dc2626", isDynamic: false };
+  }
+
+  const isUnscheduledOrDistant =
+    details.status === "Planned" ||
+    details.status === "Pilot" ||
+    (!lastEp && (!nextEp || !nextEp.air_date)) ||
+    !firstAirStr ||
+    firstAirStr > maxLeakCheckDate ||
+    (nextEp && (!nextEp.air_date || nextEp.air_date > maxLeakCheckDate) && !lastEp);
+
+  const lock = !isUnscheduledOrDistant ? activeSeriesLocks.get(`${details.id}:${activeSeason}`) : null;
+  const validLock = lock?.status === "active" && lock?.seriesLockVer === SERIES_LOCK_VER ? lock : null;
+  const needsSeason = Boolean(validLock) || Boolean(nextEp) || (lastAir && (now - lastAir) / 86400000 <= 14);
+
+  let seasonData = null;
+  if (needsSeason) {
+    const sk = `${details.id}:${activeSeason}`;
+    if (seasonCache.has(sk)) {
+      seasonData = seasonCache.get(sk);
+    } else {
+      seasonData = await fetchJsonSafe(
+        `https://api.themoviedb.org/3/tv/${details.id}/season/${activeSeason}?api_key=${ENV.TMDB_API_KEY}&language=en-US`,
+        TMDB_TIMEOUT_MS, 1
+      );
+      seasonCache.set(sk, seasonData);
+    }
+  }
+
+  if (validLock && details.status !== "Ended" && details.status !== "Canceled" && Array.isArray(seasonData?.episodes)) {
+    const age = now.getTime() - Date.parse(validLock.updatedAt);
+    if (
+      details.external_ids?.imdb_id &&
+      validLock.imdbId === details.external_ids.imdb_id &&
+      Number.isFinite(age) && age >= -60000 && age < SERIES_LOCK_TTL_SEC * 1000 &&
+      Array.isArray(validLock.confirmed)
+    ) {
+      const dates = new Map(seasonData.episodes.map((e) => [Number(e.episode_number), e.air_date]));
+      const nums = [
+        ...new Set(
+          validLock.confirmed
+            .filter((e) => e && Number.isInteger(e.episode) && e.episode > 0 && e.airDate === dates.get(e.episode) && e.airDate > todayStr && e.airDate <= maxLeakCheckDate)
+            .map((e) => e.episode)
+        )
+      ].sort((a, b) => a - b);
+      if (nums.length > 0) {
+        const target = details.seasons?.find((s) => Number(s.season_number) === activeSeason);
+        const total = target?.episode_count > 0 ? Number(target.episode_count) : 0;
+        return { label: episodeLabel(nums, total === dates.size ? total : 0), color: "f43f5e", isDynamic: true };
+      }
+    }
+  }
+
+  if (isUnscheduledOrDistant || !firstAirStr || firstAirStr > todayStr) {
+    return { label: formatArabicComingDate(firstAirStr, todayStr), color: "4f46e5", isDynamic: true };
+  }
+
+  const todayBatch = getBatchInfoFromSeason(seasonData, todayStr);
+  if (
+    (nextEp && nextEp.air_date === todayStr) ||
+    (lastEp && lastEp.air_date === todayStr) ||
+    (todayBatch && todayBatch.sameDayEps.length > 0)
+  ) {
+    if (todayBatch && todayBatch.sameDayEps.length >= 2) {
+      if (todayBatch.isFullSeasonSingleDrop) return { label: "الموسم كامل", color: "0284c7", isDynamic: true };
+      return { label: `اليوم ح${todayBatch.sameDayEps[0]}-${todayBatch.sameDayEps.at(-1)}`, color: "0284c7", isDynamic: true };
+    }
+    const epObj = (nextEp && nextEp.air_date === todayStr) ? nextEp : lastEp;
+    const singleNum = (todayBatch && todayBatch.sameDayEps.length === 1) ? todayBatch.sameDayEps[0] : Number(epObj?.episode_number || 1);
+    return { label: `اليوم ح${singleNum}`, color: "0284c7", isDynamic: true };
+  }
+
+  const trueOfficialAiredEp = getTrueOfficialAiredEp(details, activeSeason, todayStr, seasonData);
+  const effectiveLastEpNum = Math.max(
+    lastEp && (!trueOfficialAiredEp || Number(lastEp.season_number) === activeSeason) ? Number(lastEp.episode_number) : 0,
+    trueOfficialAiredEp
+  );
+
+  if ((lastAir && lastAir <= now && lastEp) || effectiveLastEpNum > 0) {
+    const epSeason = trueOfficialAiredEp > 0 ? activeSeason : Number(lastEp?.season_number || activeSeason);
+    let effectiveAirStr = lastAirStr;
+    if (
+      trueOfficialAiredEp &&
+      (activeSeason !== lastEp?.season_number || effectiveLastEpNum > Number(lastEp?.episode_number || 0)) &&
+      seasonData?.episodes
+    ) {
+      const latestObj = seasonData.episodes.find((e) => Number(e?.episode_number) === effectiveLastEpNum);
+      if (latestObj?.air_date) effectiveAirStr = latestObj.air_date;
+    }
+    const effectiveLastAir = effectiveAirStr ? new Date(effectiveAirStr + "T00:00:00Z") : lastAir;
+    const daysSinceLastAir = effectiveLastAir ? (now - effectiveLastAir) / 86400000 : 999;
+
+    if (daysSinceLastAir <= 14 && effectiveAirStr) {
+      const batchInfo = getBatchInfoFromSeason(seasonData, effectiveAirStr);
+      const isSeasonCompletedNow =
+        details.status === "Ended" ||
+        details.status === "Canceled" ||
+        Boolean(batchInfo?.isFullSeasonSingleDrop) ||
+        Boolean(batchInfo?.reachesSeasonEnd && !nextEp);
+      const newBadgeWindowDays = isSeasonCompletedNow ? 4 : 7;
+
+      if (batchInfo && batchInfo.isFullSeasonSingleDrop) {
+        if (daysSinceLastAir <= 4) {
+          return { label: epSeason > 1 ? `موسم جديد ${epSeason}` : "موسم جديد 1", color: "7c3aed", isDynamic: true };
+        }
+      } else {
+        if (epSeason > 1 && effectiveLastEpNum === 1 && daysSinceLastAir <= 14) {
+          return { label: `موسم جديد ${epSeason}`, color: "7c3aed", isDynamic: true };
+        }
+        if (daysSinceLastAir <= newBadgeWindowDays) {
+          if (batchInfo && batchInfo.sameDayEps.length >= 2) {
+            return { label: `جديد ح${batchInfo.sameDayEps[0]}-${batchInfo.sameDayEps.at(-1)}`, color: "ea580c", isDynamic: true };
+          }
+          return { label: `جديد ح${effectiveLastEpNum}`, color: "ea580c", isDynamic: true };
+        }
+      }
+    }
+  }
+
+  if (nextEp && nextEp.air_date && nextEp.air_date > todayStr) {
+    const nextDayMonth = formatArabicDayMonth(nextEp.air_date);
+    if (nextEp.episode_number === 1 && nextEp.season_number > 1 && nextDayMonth) {
+      return { label: `موسم ${nextEp.season_number} قريباً ${nextDayMonth}`, color: "4f46e5", isDynamic: true };
+    }
+    if (nextDayMonth) {
+      return { label: "مستمر", color: "ad1681", secondaryLabel: `قادم ${nextDayMonth}`, isDynamic: true };
+    }
+  }
+
+  if (details.status === "Ended") return { label: "منتهي", color: "059669", isDynamic: false };
+  if (details.status === "Canceled") return { label: "ملغى", color: "dc2626", isDynamic: false };
+  return { label: "مستمر", color: "ad1681", isDynamic: false };
+}
+
+async function syncAwardsToKv(now) {
+  try {
+    const existing = await kvGetJson(AWARDS_KV_KEY);
+    if (
+      existing &&
+      Array.isArray(existing.oscarIds) &&
+      existing.updatedAt &&
+      Number.isFinite(Date.parse(existing.updatedAt)) &&
+      now.getTime() - Date.parse(existing.updatedAt) < AWARDS_REFRESH_MS
+    ) {
+      return {
+        oscarSet: new Set([...GUARANTEED_OSCAR_IDS, ...existing.oscarIds]),
+        otherAwardsSet: new Set(existing.otherAwardIds || [])
+      };
+    }
+
+    const fetchListAllPages = async (listId, maxPages) => {
+      const ids = [];
+      const first = await fetchJsonSafe(`https://api.themoviedb.org/3/list/${listId}?api_key=${ENV.TMDB_API_KEY}&page=1`);
+      if (!Array.isArray(first?.items)) return null;
+      for (const m of first.items) if (m?.id) ids.push(m.id);
+      const totalPages = Math.min(first.total_pages || 1, maxPages);
+      if (totalPages > 1) {
+        const nums = Array.from({ length: totalPages - 1 }, (_, i) => i + 2);
+        const pages = await mapWithConcurrency(nums, 4, (p) =>
+          fetchJsonSafe(`https://api.themoviedb.org/3/list/${listId}?api_key=${ENV.TMDB_API_KEY}&page=${p}`)
+        );
+        for (const pd of pages) {
+          if (Array.isArray(pd?.items)) {
+            for (const m of pd.items) if (m?.id) ids.push(m.id);
+          }
+        }
+      }
+      return ids;
+    };
+
+    const [bestPic, oscarAll, goldenGlobe] = await Promise.all([
+      fetchListAllPages(28, 6),
+      fetchListAllPages(3679, 8),
+      fetchListAllPages(3682, 8)
+    ]);
+
+    if (bestPic || oscarAll || goldenGlobe) {
+      const oscarIds = [...new Set([...GUARANTEED_OSCAR_IDS, ...(bestPic || []), ...(oscarAll || [])])];
+      const otherAwardIds = [...new Set([...(goldenGlobe || [])])];
+      const ok = await kvPutJson(
+        AWARDS_KV_KEY,
+        { version: 1, oscarIds, otherAwardIds, updatedAt: now.toISOString() },
+        7 * 86400
+      );
+      if (ok) stats.awardsRefreshed = true;
+      return { oscarSet: new Set(oscarIds), otherAwardsSet: new Set(otherAwardIds) };
+    }
+  } catch (err) {
+    console.warn("[AWARDS SYNC WARN]", err?.name || "UNKNOWN");
+  }
+  return { oscarSet: new Set(GUARANTEED_OSCAR_IDS), otherAwardsSet: new Set() };
+}
+
+async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, awardsDb, now, todayStr) {
+  const past45Days = releaseDay(now.getTime() - 45 * 86400000);
+  const next14Days = releaseDay(now.getTime() + 14 * 86400000);
+  const detailsCache = new Map();
+  const seasonCache = new Map();
+
+  const getDetails = async (mediaType, tmdbId) => {
+    const key = `${mediaType}:${tmdbId}`;
+    if (detailsCache.has(key)) return detailsCache.get(key);
+    const isMovie = mediaType === "movie";
+    const endpoint = isMovie ? "movie" : "tv";
+    const append = isMovie
+      ? "release_dates,external_ids,keywords,alternative_titles,translations"
+      : "external_ids,keywords,alternative_titles,translations";
+    const data = await fetchJsonSafe(
+      `https://api.themoviedb.org/3/${endpoint}/${tmdbId}?api_key=${ENV.TMDB_API_KEY}&language=en-US&append_to_response=${append}`
+    );
+    detailsCache.set(key, data);
+    return data;
+  };
+
+  const buildItemRow = async (mediaType, item, isTodayCatalog = false, requireEarlyOnly = false) => {
+    const isMovie = mediaType === "movie";
+    const tmdbId = String(item.id);
+    const details = await getDetails(mediaType, tmdbId);
+    if (!details?.id || !details.poster_path) return null;
+
+    const isIndianBlocked =
+      EXCLUDED_INDIAN_LANGS.has(details.original_language) ||
+      (Array.isArray(details.origin_country) && details.origin_country.includes("IN")) ||
+      (Array.isArray(details.production_countries) && details.production_countries.some((c) => c.iso_3166_1 === "IN"));
+    if (isIndianBlocked || isLowVoteLgbtWork(details, item, isMovie)) return null;
+
+    if (isTodayCatalog && Array.isArray(details.genres) && details.genres.some((g) => Number(g.id) === 10766)) {
+      return null;
+    }
+
+    const title = await resolvePrebuiltTitle(details, item, isMovie);
+    if (!title) return null;
+
+    const badgeInfo = isMovie
+      ? computeMovieBadgeForPrebuilt(details, awardsDb, activeMovieLocks, now, todayStr)
+      : await computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonCache, now, todayStr);
+
+    if (requireEarlyOnly && badgeInfo.color !== "f43f5e") return null;
+
+    const contentId = details.external_ids?.imdb_id || `tmdb:${details.id}`;
+    const ratingVal = Number(item.vote_average || details.vote_average || 0);
+    const imdbRating = ratingVal > 0 ? ratingVal.toFixed(1) : undefined;
+    const dateStr = isMovie ? (item.release_date || details.release_date) : (item.first_air_date || details.first_air_date);
+    const year = dateStr ? dateStr.split("-")[0] : "";
+    const overview = String(item.overview || details.overview || "").trim().slice(0, 400);
+
+    const row = {
+      id: contentId,
+      type: mediaType,
+      name: title,
+      posterPath: details.poster_path,
+      label: badgeInfo.label,
+      color: badgeInfo.color,
+      ...(badgeInfo.secondaryLabel ? { secondaryLabel: badgeInfo.secondaryLabel } : {}),
+      ...(imdbRating ? { imdbRating } : {}),
+      releaseInfo: year,
+      overview,
+      isDynamic: Boolean(badgeInfo.isDynamic)
+    };
+
+    if (isTodayCatalog) {
+      const isAnimeShow = Array.isArray(details.genres) && details.genres.some((g) => Number(g.id) === 16);
+      const epNum = Number(details.next_episode_to_air?.episode_number || details.last_episode_to_air?.episode_number || 0);
+      const isLongDaily = !isAnimeShow && (epNum >= 35 || Number(details.number_of_episodes || 0) >= 150);
+      return { ...row, _todayRank: isLongDaily ? 1 : 0 };
+    }
+    return row;
+  };
+
+  const catalogs = {};
+
+  // 1. Dedicated Early Releases catalogs (from active locks)
+  const earlyMovieIds = [...activeMovieLocks.entries()]
+    .filter(([, v]) => v?.status === "active" && v.filterVer === MOVIE_FILTER_VER)
+    .sort((a, b) => Date.parse(b[1].updatedAt || 0) - Date.parse(a[1].updatedAt || 0))
+    .slice(0, 20)
+    .map(([id]) => ({ id }));
+  const earlyMovieRows = (await mapWithConcurrency(earlyMovieIds, 5, (it) => buildItemRow("movie", it, false, true))).filter(Boolean);
+  catalogs["movie:mov-early"] = earlyMovieRows;
+
+  const seenEarlySeries = new Set();
+  const earlySeriesIds = [...activeSeriesLocks.entries()]
+    .filter(([, v]) => v?.status === "active" && v.seriesLockVer === SERIES_LOCK_VER)
+    .sort((a, b) => Date.parse(b[1].updatedAt || 0) - Date.parse(a[1].updatedAt || 0))
+    .map(([key]) => key.split(":")[0])
+    .filter((tvId) => {
+      if (seenEarlySeries.has(tvId)) return false;
+      seenEarlySeries.add(tvId);
+      return true;
+    })
+    .slice(0, 20)
+    .map((id) => ({ id }));
+  const earlySeriesRows = (await mapWithConcurrency(earlySeriesIds, 5, (it) => buildItemRow("series", it, false, true))).filter(Boolean);
+  catalogs["series:tv-early"] = earlySeriesRows;
+
+  // 2. Core Page-1 Default Catalogs
+  const coreDefs = [
+    {
+      key: "movie:mov-trending",
+      type: "movie",
+      url: `https://api.themoviedb.org/3/trending/movie/week?api_key=${ENV.TMDB_API_KEY}&page=1&language=en-US`
+    },
+    {
+      key: "movie:mov-popular",
+      type: "movie",
+      url: `https://api.themoviedb.org/3/discover/movie?api_key=${ENV.TMDB_API_KEY}&sort_by=popularity.desc&primary_release_date.lte=${todayStr}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&page=1&language=en-US`
+    },
+    {
+      key: "movie:mov-new",
+      type: "movie",
+      url: `https://api.themoviedb.org/3/discover/movie?api_key=${ENV.TMDB_API_KEY}&sort_by=primary_release_date.desc&primary_release_date.lte=${todayStr}&vote_count.gte=6&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&page=1&language=en-US`
+    },
+    {
+      key: "movie:mov-now",
+      type: "movie",
+      url: `https://api.themoviedb.org/3/discover/movie?api_key=${ENV.TMDB_API_KEY}&sort_by=popularity.desc&with_release_type=2|3&release_date.gte=${past45Days}&release_date.lte=${todayStr}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&page=1&language=en-US`
+    },
+    {
+      key: "series:tv-trending",
+      type: "series",
+      url: `https://api.themoviedb.org/3/trending/tv/week?api_key=${ENV.TMDB_API_KEY}&page=1&language=en-US`
+    },
+    {
+      key: "series:tv-popular",
+      type: "series",
+      url: `https://api.themoviedb.org/3/discover/tv?api_key=${ENV.TMDB_API_KEY}&sort_by=popularity.desc&first_air_date.lte=${todayStr}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&without_genres=10763,10764,10767&page=1&language=en-US`
+    },
+    {
+      key: "series:tv-today",
+      type: "series",
+      isToday: true,
+      url: `https://api.themoviedb.org/3/discover/tv?api_key=${ENV.TMDB_API_KEY}&sort_by=popularity.desc&air_date.gte=${todayStr}&air_date.lte=${todayStr}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&without_genres=10763,10764,10766,10767&page=1&language=en-US`
+    },
+    {
+      key: "series:tv-now",
+      type: "series",
+      url: `https://api.themoviedb.org/3/discover/tv?api_key=${ENV.TMDB_API_KEY}&sort_by=popularity.desc&air_date.gte=${todayStr}&air_date.lte=${next14Days}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&without_genres=10763,10764,10767&page=1&language=en-US`
+    }
+  ];
+
+  const fetchedLists = await mapWithConcurrency(coreDefs, 4, async (def) => ({
+    def,
+    data: await fetchJsonSafe(def.url)
+  }));
+
+  for (const { def, data } of fetchedLists) {
+    if (!Array.isArray(data?.results)) continue;
+    const tvEx = def.isToday ? EXCLUDED_TODAY_TV_GENRES : EXCLUDED_TV_GENRES;
+    const filtered = data.results.filter((item) => {
+      if (!item?.id || !item.poster_path) return false;
+      if (EXCLUDED_INDIAN_LANGS.has(item.original_language)) return false;
+      if (Array.isArray(item.origin_country) && item.origin_country.includes("IN")) return false;
+      if (def.type === "series" && Array.isArray(item.genre_ids) && item.genre_ids.some((g) => tvEx.has(g))) {
+        return false;
+      }
+      return true;
+    });
+
+    let rows = (await mapWithConcurrency(filtered, 6, (it) => buildItemRow(def.type, it, Boolean(def.isToday), false))).filter(Boolean);
+    if (def.isToday) {
+      rows.sort((a, b) => (a._todayRank || 0) - (b._todayRank || 0));
+      rows = rows.map(({ _todayRank, ...clean }) => clean);
+    }
+    if (rows.length > 0) catalogs[def.key] = rows;
+  }
+
+  return {
+    schema: 1,
+    version: SCANNER_VERSION,
+    day: todayStr,
+    generatedAt: now.toISOString(),
+    catalogs
+  };
 }
 
 // -------------------- Entry Point --------------------
@@ -1606,6 +2260,8 @@ async function main() {
       k !== `${LOCK_NAMESPACE}:scanner:heartbeat` &&
       k !== `${LOCK_NAMESPACE}:scanner:lastRun` &&
       k !== SCHEDULE_KEY &&
+      k !== AWARDS_KV_KEY &&
+      k !== PREBUILT_KV_KEY &&
       !k.startsWith(`${LOCK_NAMESPACE}:movie-request:`)
   );
   stats.existingKeysFound = lockKeys.length;
@@ -1622,6 +2278,8 @@ async function main() {
   try { loadSchedule(await kvGetJson(SCHEDULE_KEY,true),now.getTime()); }
   catch { scanSchedule.clear(); scheduleWritable = false; stats.scheduleReadErrors++; console.warn("[SCHEDULE] read failed; full scan without saved cooldowns"); }
 
+  liveActiveMovieLocks.clear();
+  liveActiveSeriesLocks.clear();
   await mapWithConcurrency(lockKeys, 8, async (fullKey) => {
     const movieMatch = fullKey.match(movieKeyRe);
     if (movieMatch) {
@@ -1629,6 +2287,9 @@ async function main() {
       if (val) {
         existingLockMap.set(fullKey, val);
         lockedMovieIds.add(movieMatch[1]);
+        if (val.status === "active" && val.filterVer === MOVIE_FILTER_VER && !val.isNewDigital) {
+          liveActiveMovieLocks.set(movieMatch[1], val);
+        }
       }
       return;
     }
@@ -1642,6 +2303,9 @@ async function main() {
         const list = lockedSeriesKeysByTvId.get(tvMatch[1]) || [];
         list.push(fullKey);
         lockedSeriesKeysByTvId.set(tvMatch[1], list);
+        if (val.status === "active" && val.seriesLockVer === SERIES_LOCK_VER) {
+          liveActiveSeriesLocks.set(`${tvMatch[1]}:${tvMatch[2]}`, val);
+        }
       }
     }
   });
@@ -1693,6 +2357,27 @@ async function main() {
     console.log(`* ${m.title} (${m.imdbId}) => ${m.label} | ${m.sample}`);
   }
 
+  // Daily Awards KV sync + Pre-Built Core & Early Catalogs bundle (1 KV write per run)
+  const awardsDb = await syncAwardsToKv(now);
+  try {
+    const prebuiltBundle = await buildPrebuiltCatalogsBundle(
+      liveActiveMovieLocks,
+      liveActiveSeriesLocks,
+      awardsDb,
+      now,
+      todayStr
+    );
+    const catalogNames = Object.keys(prebuiltBundle.catalogs || {});
+    stats.prebuiltCatalogs = catalogNames.length;
+    stats.prebuiltItems = catalogNames.reduce((acc, k) => acc + (prebuiltBundle.catalogs[k]?.length || 0), 0);
+    if (catalogNames.length > 0 && await kvPutJson(PREBUILT_KV_KEY, prebuiltBundle, PREBUILT_TTL_SEC)) {
+      stats.prebuiltWritten = true;
+      console.log(`[PREBUILT] Saved ${stats.prebuiltCatalogs} catalogs (${stats.prebuiltItems} items) to EARLY_KV`);
+    }
+  } catch (err) {
+    console.warn("[PREBUILT WARN]", err?.name || "UNKNOWN");
+  }
+
   const state = schedulePayload(now.getTime());
   stats.scheduleEntries = state.entries.length;
   if (scheduleWritable) {
@@ -1701,7 +2386,7 @@ async function main() {
       else stats.scheduleWriteErrors++;
     } catch { stats.scheduleWriteErrors++; console.warn("[SCHEDULE] write failed"); }
   }
-  console.log(`[EFFICIENCY] home-release skipped=${stats.moviesSkippedHomeRelease} | negative cooldown skipped=${stats.moviesSkippedNegative+stats.seriesSkippedNegative} | retired digital locks=${stats.digitalLocksRetired} | schedule entries=${stats.scheduleEntries} | discovery failures=${stats.discoveryFailures}`);
+  console.log(`[EFFICIENCY] home-release skipped=${stats.moviesSkippedHomeRelease} | negative cooldown skipped=${stats.moviesSkippedNegative+stats.seriesSkippedNegative} | retired digital locks=${stats.digitalLocksRetired} | schedule entries=${stats.scheduleEntries} | prebuilt=${stats.prebuiltCatalogs}(${stats.prebuiltItems}) | discovery failures=${stats.discoveryFailures}`);
   stats.finishedAt = new Date().toISOString();
   stats.durationSec = Math.round((Date.now() - startMs) / 1000);
 
@@ -1736,6 +2421,7 @@ export {
   processSeries,
   fetchAioStreams,
   rotationPage, negativeDelayMs, loadSchedule, schedulePayload, shouldSkipNegative, dueBacklog,
+  syncAwardsToKv, buildPrebuiltCatalogsBundle,
   stats,
   main
 };
