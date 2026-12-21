@@ -3,9 +3,9 @@
  * Used by both Cloudflare Worker (worker.js) and External Scanner (scanner.mjs).
  */
 
-export const ADDON_VERSION = "9.4.8";
-export const RENDER_VERSION = "9.4.8";
-export const SCANNER_VERSION = "9.4.8";
+export const ADDON_VERSION = "9.4.9";
+export const RENDER_VERSION = "9.4.9";
+export const SCANNER_VERSION = "9.4.9";
 export const STATIC_ADDON_ID = "com.nuvio.ultimate.tmdb.pro";
 
 export const LOCK_NAMESPACE = "v-lock-kv-v1";
@@ -53,3 +53,9 @@ export const GUARANTEED_OSCAR_IDS = new Set([
   335984, 76341, 281957, 194662, 76203, 49047, 68718, 1422, 6977, 7345,
   12, 862, 10193, 10681, 14160, 150540, 354912, 324857, 508442, 555604, 508883
 ]);
+
+export const DATA_SOURCES_ATTRIBUTION = [
+  { name: "TMDB", url: "https://www.themoviedb.org", role: "Primary metadata, artwork, and external IDs" },
+  { name: "Cinemeta", url: "https://v3-cinemeta.strem.io", role: "Stremio/IMDb episode compatibility and season splitting" },
+  { name: "TVMaze", url: "https://www.tvmaze.com", license: "CC BY-SA 4.0", role: "On-demand missing episode rescue" }
+];

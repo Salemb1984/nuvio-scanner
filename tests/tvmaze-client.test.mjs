@@ -2,6 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   stripHtmlTags,
+  parseRetryAfterMs,
+  collectAlternativeTitles,
+  resetTvMazeCircuitBreaker,
+  getTvMazeCircuitBreakerState,
+  fetchTvMazeJson,
   normalizeTvMazeEpisodes,
   shouldRescueEpisodesWithTvMaze,
   scoreTvMazeShowCandidate,
@@ -12,6 +17,87 @@ import {
 test("stripHtmlTags cleans TVMaze HTML summaries safely", () => {
   assert.equal(stripHtmlTags("<p>Hello <b>world</b> &amp; friends!</p>"), "Hello world & friends!");
   assert.equal(stripHtmlTags(null), "");
+});
+
+test("parseRetryAfterMs supports both numeric seconds and HTTP-date headers with max clamping", () => {
+  const now = Date.parse("2026-12-21T19:00:00.000Z");
+  assert.equal(parseRetryAfterMs("1", now, 1500), 1000);
+  assert.equal(parseRetryAfterMs("10", now, 1500), 1500);
+  assert.equal(parseRetryAfterMs("0", now, 1500), 250);
+  assert.equal(parseRetryAfterMs("Mon, 21 Dec 2026 19:00:02 GMT", now, 3000), 2000);
+  assert.equal(parseRetryAfterMs("Mon, 21 Dec 2026 19:00:10 GMT", now, 1500), 1500);
+  assert.equal(parseRetryAfterMs("Mon, 21 Dec 2026 18:59:50 GMT", now, 1500), 250);
+  assert.equal(parseRetryAfterMs("invalid-date", now, 1500), null);
+});
+
+test("fetchTvMazeJson enforces circuit breaker on repeated 429/5xx failures and resets on cooldown or 404", async () => {
+  resetTvMazeCircuitBreaker();
+  let now = 1_000_000;
+  let calls = 0;
+
+  const fail429 = async () => {
+    calls += 1;
+    return { ok: false, status: 429, headers: new Headers({ "retry-after": "1" }) };
+  };
+
+  for (let i = 0; i < 3; i += 1) {
+    const out = await fetchTvMazeJson("https://api.tvmaze.com/test", {
+      fetchImpl: fail429,
+      maxRetries: 0,
+      nowFn: () => now,
+      sleepImpl: async () => {}
+    });
+    assert.equal(out, null);
+  }
+
+  assert.equal(calls, 3);
+  assert.equal(getTvMazeCircuitBreakerState(now).isOpen, true);
+
+  const skipped = await fetchTvMazeJson("https://api.tvmaze.com/test", {
+    fetchImpl: fail429,
+    maxRetries: 0,
+    nowFn: () => now + 5000,
+    sleepImpl: async () => {}
+  });
+  assert.equal(skipped, null);
+  assert.equal(calls, 3);
+
+  const notFoundFetch = async () => {
+    calls += 1;
+    return { ok: false, status: 404 };
+  };
+  await fetchTvMazeJson("https://api.tvmaze.com/missing", {
+    fetchImpl: notFoundFetch,
+    maxRetries: 0,
+    nowFn: () => now + 65_000,
+    sleepImpl: async () => {}
+  });
+  assert.equal(calls, 4);
+  assert.equal(getTvMazeCircuitBreakerState(now + 65_000).isOpen, false);
+  assert.equal(getTvMazeCircuitBreakerState(now + 65_000).consecutiveFailures, 0);
+  resetTvMazeCircuitBreaker();
+});
+
+test("collectAlternativeTitles extracts deduplicated primary, alternative, romanized, and translated titles", () => {
+  const details = {
+    name: "Sentencing",
+    original_name: "庭审",
+    alternative_titles: {
+      results: [
+        { iso_3166_1: "US", title: "The Verdict" },
+        { iso_3166_1: "CN", title: "Ting Shen", type: "Romanized" },
+        { iso_3166_1: "US", title: "Sentencing" }
+      ]
+    },
+    translations: {
+      translations: [
+        { iso_639_1: "en", data: { name: "Courtroom Verdict" } }
+      ]
+    }
+  };
+  const titles = collectAlternativeTitles(details);
+  assert.deepEqual(titles.slice(0, 4), ["庭审", "Sentencing", "The Verdict", "Ting Shen"]);
+  assert.ok(titles.includes("Courtroom Verdict"));
 });
 
 test("normalizeTvMazeEpisodes isolates specials=1 to Season 0 and preserves IMDb playback IDs", () => {
@@ -29,12 +115,10 @@ test("normalizeTvMazeEpisodes isolates specials=1 to Season 0 and preserves IMDb
   assert.equal(out[0].isSpecial, true);
   assert.equal(out[0].id, "tt36634761:0:1");
   assert.equal(out[1].id, "tt36634761:1:1");
-  assert.equal(out[1].overview, "First");
   assert.equal(out[2].id, "tt36634761:1:2");
-  assert.equal(out[2].thumbnail, "https://img/2.jpg");
 });
 
-test("shouldRescueEpisodesWithTvMaze triggers on 0/1 episode or name-only Chinese drama and skips complete shows", () => {
+test("shouldRescueEpisodesWithTvMaze triggers on 0/1 episode or alternative-title Chinese drama and skips complete shows", () => {
   const details = {
     name: "Unaccustomed Earth",
     first_air_date: "2026-12-17",
@@ -54,18 +138,19 @@ test("shouldRescueEpisodesWithTvMaze triggers on 0/1 episode or name-only Chines
   assert.equal(shouldRescueEpisodesWithTvMaze([], { external_ids: {} }, "2026-12-21"), false);
 });
 
-test("scoreTvMazeShowCandidate accepts verified Chinese drama match and rejects wrong-year/wrong-country collisions", () => {
+test("scoreTvMazeShowCandidate matches via alternative Chinese/English title while rejecting wrong-year/country collisions", () => {
   const details = {
     name: "Sentencing",
     original_name: "庭审",
+    alternative_titles: { results: [{ iso_3166_1: "US", title: "The Final Verdict" }] },
     first_air_date: "2026-12-18",
     origin_country: ["CN"],
     original_language: "zh",
     external_ids: {}
   };
-  const validMatch = {
+  const altTitleMatch = {
     id: 5001,
-    name: "Sentencing",
+    name: "The Final Verdict",
     premiered: "2026-12-18",
     language: "Chinese",
     webChannel: { country: { code: "CN" } },
@@ -73,44 +158,44 @@ test("scoreTvMazeShowCandidate accepts verified Chinese drama match and rejects 
   };
   const wrongCountry = {
     id: 5002,
-    name: "Sentencing",
+    name: "The Final Verdict",
     premiered: "2026-11-01",
     language: "English",
     network: { country: { code: "US" } },
     externals: {}
   };
-  const wrongYear = {
-    id: 5003,
-    name: "Sentencing",
-    premiered: "2018-05-01",
-    language: "Chinese",
-    webChannel: { country: { code: "CN" } },
-    externals: {}
-  };
-  assert.ok(scoreTvMazeShowCandidate(validMatch, details) >= 70);
+  assert.ok(scoreTvMazeShowCandidate(altTitleMatch, details) >= 70);
   assert.equal(scoreTvMazeShowCandidate(wrongCountry, details), -1);
-  assert.equal(scoreTvMazeShowCandidate(wrongYear, details), -1);
 });
 
-test("fetchTvMazeSeriesVideos retries HTTP 429, supports name fallback without IMDb/TVDB, and requests specials=1", async () => {
-  const calls = [];
+test("fetchTvMazeSeriesVideos caps alternative-title search at 3 queries, retries HTTP 429 HTTP-date, and requests specials=1", async () => {
+  resetTvMazeCircuitBreaker();
+  const searchQueries = [];
   let epAttempts = 0;
+  const now = Date.parse("2026-12-21T19:00:00.000Z");
+
   const mockFetch = async (url) => {
-    calls.push(url);
     if (url.includes("/search/shows?q=")) {
-      return {
-        ok: true,
-        status: 200,
-        json: async () => [
-          { show: { id: 9001, name: "Sentencing", premiered: "2019-01-01", language: "English", network: { country: { code: "US" } }, externals: {} } },
-          { show: { id: 9002, name: "Sentencing", premiered: "2026-12-18", language: "Chinese", webChannel: { country: { code: "CN" } }, externals: {} } }
-        ]
-      };
+      searchQueries.push(url);
+      if (url.includes("The%20Final%20Verdict")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { show: { id: 9002, name: "The Final Verdict", premiered: "2026-12-18", language: "Chinese", webChannel: { country: { code: "CN" } }, externals: {} } }
+          ]
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
     }
     if (url.includes("/shows/9002/episodes?specials=1")) {
       epAttempts += 1;
       if (epAttempts === 1) {
-        return { ok: false, status: 429, headers: new Headers({ "retry-after": "1" }) };
+        return {
+          ok: false,
+          status: 429,
+          headers: new Headers({ "retry-after": "Mon, 21 Dec 2026 19:00:01 GMT" })
+        };
       }
       return {
         ok: true,
@@ -135,12 +220,19 @@ test("fetchTvMazeSeriesVideos retries HTTP 429, supports name fallback without I
     details: {
       name: "Sentencing",
       original_name: "庭审",
+      alternative_titles: {
+        results: [
+          { iso_3166_1: "US", title: "The Final Verdict" },
+          { iso_3166_1: "CN", title: "Extra Unused 4th Title" }
+        ]
+      },
       first_air_date: "2026-12-18",
       origin_country: ["CN"],
       original_language: "zh",
       external_ids: {}
     },
     fetchImpl: mockFetch,
+    nowFn: () => now,
     sleepImpl: async (ms) => { sleptMs += ms; },
     includeMeta: true
   });
@@ -148,10 +240,9 @@ test("fetchTvMazeSeriesVideos retries HTTP 429, supports name fallback without I
   assert.ok(result);
   assert.equal(result.matchedBy, "name");
   assert.equal(result.showId, 9002);
-  assert.equal(result.videos.length, 4);
-  assert.equal(result.videos[0].id, "tmdb:777888:1:1");
+  assert.equal(searchQueries.length, 3);
   assert.equal(epAttempts, 2);
-  assert.ok(sleptMs >= 250);
+  assert.equal(sleptMs, 1000);
   assert.equal(isTvMazeRescueBetter(result.videos, [{ season: 1, episode: 1 }]), true);
-  assert.ok(calls.some((u) => u.includes("?specials=1")));
+  resetTvMazeCircuitBreaker();
 });

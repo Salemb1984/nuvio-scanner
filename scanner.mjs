@@ -46,7 +46,7 @@ import {
   buildCinemetaSeriesOverlay
 } from "./src/shared/cinemeta-series.mjs";
 import { fetchTvMazeSeriesVideos } from "./src/shared/tvmaze-client.mjs";
-import { buildSeasonDataFromVideos } from "./src/shared/episode-resolver.mjs";
+import { buildSeasonDataFromVideos, shouldScannerRescueSeasonWithTvMaze, mergeSeasonDataWithTvMaze } from "./src/shared/episode-resolver.mjs";
 
 const cinemetaSeriesVideosCache = new Map();
 async function getCachedCinemetaSeriesVideos(imdbId) {
@@ -74,6 +74,8 @@ async function getCachedTvMazeSeasonData(details, seasonNumber) {
       baseContentId: imdbId || `tmdb:${details.id}`,
       details,
       cacheTtl: 900,
+      maxRetries: 2,
+      maxRetryWaitMs: 3000,
       includeMeta: true
     });
     videos = res?.videos || null;
@@ -1398,11 +1400,9 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
   let seasonData = cinemetaOverlay?.seasonSnapshot?.get(activeSeason) || await fetchJsonSafe(
     `https://api.themoviedb.org/3/tv/${tvId}/season/${activeSeason}?api_key=${ENV.TMDB_API_KEY}&language=en-US`
   );
-  if (!seasonData || !Array.isArray(seasonData.episodes) || seasonData.episodes.length <= 1) {
+  if (shouldScannerRescueSeasonWithTvMaze(seasonData, details, activeSeason, todayStr)) {
     const tvMazeSeason = await getCachedTvMazeSeasonData(details, activeSeason);
-    if (tvMazeSeason && tvMazeSeason.episodes.length > (seasonData?.episodes?.length || 0)) {
-      seasonData = tvMazeSeason;
-    }
+    seasonData = mergeSeasonDataWithTvMaze(seasonData, tvMazeSeason, activeSeason);
   }
   if (!seasonData || !Array.isArray(seasonData.episodes) || seasonData.episodes.length === 0) {
     stats.seriesSkippedMetadata++;
@@ -1840,11 +1840,9 @@ async function computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonC
         `https://api.themoviedb.org/3/tv/${details.id}/season/${activeSeason}?api_key=${ENV.TMDB_API_KEY}&language=en-US`,
         TMDB_TIMEOUT_MS, 1
       );
-      if (!seasonData || !Array.isArray(seasonData.episodes) || seasonData.episodes.length <= 1) {
+      if (shouldScannerRescueSeasonWithTvMaze(seasonData, details, activeSeason, todayStr)) {
         const tvMazePrebuilt = await getCachedTvMazeSeasonData(details, activeSeason);
-        if (tvMazePrebuilt && tvMazePrebuilt.episodes.length > (seasonData?.episodes?.length || 0)) {
-          seasonData = tvMazePrebuilt;
-        }
+        seasonData = mergeSeasonDataWithTvMaze(seasonData, tvMazePrebuilt, activeSeason);
       }
       seasonCache.set(sk, seasonData);
     }

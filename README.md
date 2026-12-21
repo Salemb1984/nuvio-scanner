@@ -1,4 +1,4 @@
-# Nuvio Ultimate Cinematic Pro (v9.4.8)
+# Nuvio Ultimate Cinematic Pro (v9.4.9)
 
 المصدر الرسمي الموحّد لـ **Cloudflare Worker (`worker.js`)** و**الفاحص الخارجي (`scanner.mjs`)**.
 
@@ -20,3 +20,11 @@ npm run verify
 ## النشر التلقائي (CI/CD)
 * أي رفع إلى فرع `main` يشغّل `ci.yml` للتحقق من الصياغة والاختبارات.
 * يقوم `deploy-worker.yml` بنشر `worker.js` تلقائياً إلى `nuvio-s` باستخدام أسرار GitHub الحالية (`CF_API_TOKEN`، `CF_ACCOUNT_ID`، `CF_KV_NAMESPACE_ID`) مع `--keep-vars` للحفاظ على جميع أسرار Cloudflare كما هي.
+
+## مصادر البيانات والإسناد (Data Sources & Attribution)
+
+يعتمد **Nuvio Ultimate Cinematic Pro** على المصادر التالية:
+
+- **TMDB (The Movie Database):** المصدر الأساسي لبيانات الأعمال والصور والمعرّفات الخارجية — https://www.themoviedb.org
+- **Cinemeta:** مصدر توافق الحلقات وتقسيم المواسم مع Stremio / IMDb — https://v3-cinemeta.strem.io
+- **TVMaze:** مصدر الإنقاذ الاحتياطي للحلقات الناقصة عند الطلب — بيانات الحلقات مقدَّمة من [TVMaze](https://www.tvmaze.com) ومرخَّصة بموجب **CC BY-SA 4.0** (https://www.tvmaze.com/api).
