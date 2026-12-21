@@ -1,19 +1,30 @@
-import { fetchCinemetaSeriesVideos } from "../worker/cinemeta-videos.mjs";
+import {
+  extractIsoDate,
+  daysBetweenIsoDates,
+  fetchCinemetaSeriesVideos
+} from "./cinemeta-client.mjs";
 
 export const CINEMETA_SNAPSHOT_KEY = "__cinemetaVideos";
 
-function extractAirDate(released) {
-  if (typeof released !== "string" || released.length < 10) return null;
-  const d = released.slice(0, 10);
-  return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : null;
+function isSameOrBeforeEpisode(a, b) {
+  return (
+    a.season_number < b.season_number ||
+    (a.season_number === b.season_number && a.episode_number <= b.episode_number)
+  );
 }
 
-function daysDiff(d1, d2) {
-  if (!d1 || !d2) return null;
-  const t1 = Date.parse(`${d1}T00:00:00.000Z`);
-  const t2 = Date.parse(`${d2}T00:00:00.000Z`);
-  if (!Number.isFinite(t1) || !Number.isFinite(t2)) return null;
-  return Math.round((t1 - t2) / 86400000);
+function compareByAirDateAsc(a, b) {
+  if (a.air_date !== b.air_date) return a.air_date < b.air_date ? -1 : 1;
+  return a.season_number - b.season_number || a.episode_number - b.episode_number;
+}
+
+export function shouldDeferPriorSeasonPurge({ cinemetaOverlay, existingLock, priorSeasonKeys }) {
+  return Boolean(
+    cinemetaOverlay &&
+    !existingLock &&
+    Array.isArray(priorSeasonKeys) &&
+    priorSeasonKeys.length > 0
+  );
 }
 
 export function shouldFetchCinemetaForSeriesBadge(details) {
@@ -78,7 +89,7 @@ export function buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr) {
       flatRegular.push({
         season_number: sn,
         episode_number: v.episode,
-        air_date: extractAirDate(v.released),
+        air_date: extractIsoDate(v.released),
         name: v.title || `Episode ${v.episode}`,
         _absIdx: flatRegular.length + 1
       });
@@ -106,6 +117,7 @@ export function buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr) {
     return seasonNums[seasonNums.length - 1];
   };
 
+  const epKey = (ep) => `${ep.season_number}:${ep.episode_number}`;
   const toCleanEp = (ep) => ({
     season_number: ep.season_number,
     episode_number: ep.episode_number,
@@ -113,9 +125,11 @@ export function buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr) {
     name: ep.name
   });
 
-  const mapTmdbEp = (tmdbEp) => {
+  const usedKeys = new Set();
+
+  const mapTmdbEp = (tmdbEp, minAfter = null) => {
     if (!tmdbEp) return null;
-    const tmdbAir = extractAirDate(tmdbEp.air_date);
+    const tmdbAir = extractIsoDate(tmdbEp.air_date);
     const absEp =
       isTmdbSingleS1 && Number(tmdbEp.season_number) === 1
         ? Number(tmdbEp.episode_number || 0)
@@ -125,22 +139,26 @@ export function buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr) {
       const candidates = [];
       for (const ep of flatRegular) {
         if (!ep.air_date) continue;
-        const diff = Math.abs(daysDiff(tmdbAir, ep.air_date));
+        if (usedKeys.has(epKey(ep))) continue;
+        if (minAfter && isSameOrBeforeEpisode(ep, minAfter)) continue;
+        const diff = Math.abs(daysBetweenIsoDates(tmdbAir, ep.air_date));
         if (diff <= 2) {
           const idxDist = absEp > 0 ? Math.abs(ep._absIdx - absEp) : 0;
           candidates.push({ diff, idxDist, ep });
         }
       }
       if (candidates.length > 0) {
-        candidates.sort(
-          (a, b) =>
-            a.diff - b.diff ||
-            a.idxDist - b.idxDist ||
-            b.ep.season_number - a.ep.season_number ||
-            b.ep.episode_number - a.ep.episode_number
-        );
+        candidates.sort((a, b) => {
+          if (a.diff !== b.diff) return a.diff - b.diff;
+          if (a.idxDist !== b.idxDist) return a.idxDist - b.idxDist;
+          if (minAfter) {
+            return a.ep.season_number - b.ep.season_number || a.ep.episode_number - b.ep.episode_number;
+          }
+          return b.ep.season_number - a.ep.season_number || b.ep.episode_number - a.ep.episode_number;
+        });
         const best = candidates[0].ep;
         best.air_date = tmdbAir;
+        usedKeys.add(epKey(best));
         return toCleanEp(best);
       }
     }
@@ -148,15 +166,23 @@ export function buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr) {
     if (absEp > 0) {
       if (absEp <= flatRegular.length) {
         const ep = flatRegular[absEp - 1];
-        const diff = tmdbAir && ep.air_date ? Math.abs(daysDiff(tmdbAir, ep.air_date)) : 0;
-        if (diff <= 30) {
+        const diff = tmdbAir && ep.air_date ? Math.abs(daysBetweenIsoDates(tmdbAir, ep.air_date)) : 0;
+        if (
+          !usedKeys.has(epKey(ep)) &&
+          (!minAfter || !isSameOrBeforeEpisode(ep, minAfter)) &&
+          diff <= 30
+        ) {
           if (tmdbAir) ep.air_date = tmdbAir;
+          usedKeys.add(epKey(ep));
           return toCleanEp(ep);
         }
       }
 
-      const targetSn = pickActiveSeason(tmdbAir || todayStr);
-      const localEpNum = absEp - (cumBefore.get(targetSn) || 0);
+      const targetSn = minAfter ? minAfter.season_number : pickActiveSeason(tmdbAir || todayStr);
+      let localEpNum = absEp - (cumBefore.get(targetSn) || 0);
+      if (minAfter && targetSn === minAfter.season_number && localEpNum <= minAfter.episode_number) {
+        localEpNum = minAfter.episode_number + 1;
+      }
       if (localEpNum > 0) {
         const synth = {
           season_number: targetSn,
@@ -164,44 +190,55 @@ export function buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr) {
           air_date: tmdbAir,
           name: tmdbEp.name || `Episode ${localEpNum}`
         };
-        const targetList = seasonSnapshot.get(targetSn).episodes;
-        if (!targetList.some((e) => e.episode_number === localEpNum)) {
-          targetList.push(synth);
-          targetList.sort((a, b) => a.episode_number - b.episode_number);
+        if (!usedKeys.has(epKey(synth))) {
+          const targetList = seasonSnapshot.get(targetSn).episodes;
+          if (!targetList.some((e) => e.episode_number === localEpNum)) {
+            targetList.push(synth);
+            targetList.sort((a, b) => a.episode_number - b.episode_number);
+          }
+          usedKeys.add(epKey(synth));
+          return toCleanEp(synth);
         }
-        return toCleanEp(synth);
       }
     }
 
     return null;
   };
 
-  const mappedLast = mapTmdbEp(details.last_episode_to_air);
-  const mappedNext = mapTmdbEp(details.next_episode_to_air);
+  const mappedLast = mapTmdbEp(details.last_episode_to_air, null);
+  const mappedNext = mapTmdbEp(details.next_episode_to_air, mappedLast);
 
   const allEps = [];
   for (const sn of seasonNums) {
     allEps.push(...seasonSnapshot.get(sn).episodes);
   }
-  const aired = allEps.filter((e) => e.air_date && e.air_date <= todayStr);
-  const upcoming = allEps.filter((e) => e.air_date && e.air_date > todayStr);
+  const aired = allEps
+    .filter((e) => e.air_date && e.air_date <= todayStr)
+    .sort(compareByAirDateAsc);
+  const upcoming = allEps
+    .filter((e) => e.air_date && e.air_date > todayStr)
+    .sort(compareByAirDateAsc);
 
   const finalLast =
     mappedLast && (!mappedLast.air_date || mappedLast.air_date <= todayStr)
       ? mappedLast
       : (aired.length > 0 ? toCleanEp(aired[aired.length - 1]) : null);
 
+  const pickNextFromUpcoming = () => {
+    for (const e of upcoming) {
+      if (finalLast && isSameOrBeforeEpisode(e, finalLast)) continue;
+      return toCleanEp(e);
+    }
+    return null;
+  };
+
   let finalNext =
     mappedNext && (!mappedNext.air_date || mappedNext.air_date > todayStr)
       ? mappedNext
-      : (upcoming.length > 0 ? toCleanEp(upcoming[0]) : null);
+      : pickNextFromUpcoming();
 
-  if (!mappedNext && finalNext && finalLast) {
-    const isBeforeOrSame =
-      finalNext.season_number < finalLast.season_number ||
-      (finalNext.season_number === finalLast.season_number &&
-        finalNext.episode_number <= finalLast.episode_number);
-    if (isBeforeOrSame) finalNext = null;
+  if (finalNext && finalLast && isSameOrBeforeEpisode(finalNext, finalLast)) {
+    finalNext = pickNextFromUpcoming();
   }
 
   const specials = Array.isArray(details.seasons)

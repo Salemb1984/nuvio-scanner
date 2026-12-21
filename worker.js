@@ -23,7 +23,7 @@ import {
   EXCLUDED_TODAY_TV_GENRES,
   GUARANTEED_OSCAR_IDS
 } from "./src/shared/constants.mjs";
-import { fetchCinemetaSeriesVideos, applyEarlyEpisodeMarks } from "./src/worker/cinemeta-videos.mjs";
+import { fetchCinemetaSeriesVideos, isCinemetaVideoListComplete, applyEarlyEpisodeMarks } from "./src/shared/cinemeta-client.mjs";
 import { CINEMETA_SNAPSHOT_KEY, shouldFetchCinemetaForSeriesBadge, buildCinemetaSeriesOverlay } from "./src/shared/cinemeta-series.mjs";
 
 import {
@@ -540,9 +540,7 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
   if (imdbId) {
     const cinemetaEnded = details?.status === "Ended" || details?.status === "Canceled";
     const cinemetaVideos = await fetchCinemetaSeriesVideos(imdbId, cinemetaEnded ? 86400 : 900);
-    const hasTmdbRegular = Array.isArray(details?.seasons) && details.seasons.some((s) => Number(s.season_number) > 0 && Number(s.episode_count) > 0);
-    const cinemetaHasRegular = Array.isArray(cinemetaVideos) && cinemetaVideos.some((v) => v.season > 0);
-    if (Array.isArray(cinemetaVideos) && cinemetaVideos.length > 0 && (!hasTmdbRegular || cinemetaHasRegular)) {
+    if (isCinemetaVideoListComplete(cinemetaVideos, details)) {
       seasonSnapshot?.set(CINEMETA_SNAPSHOT_KEY, cinemetaVideos);
       return cinemetaVideos;
     }
