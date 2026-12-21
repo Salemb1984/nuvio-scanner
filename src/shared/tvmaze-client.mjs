@@ -308,6 +308,7 @@ export function normalizeTvMazeEpisodes(rawEpisodes, baseContentId) {
     released: sp.released,
     overview: sp.overview,
     thumbnail: sp.thumbnail,
+    tvMazeId: sp.tvMazeId || undefined,
     isSpecial: true
   }));
 
@@ -559,11 +560,18 @@ export async function fetchTvMazeSeriesVideos({
         nowFn
       }
     );
-    const videos = normalizeTvMazeEpisodes(rawEpisodes, effectiveBaseId);
+    const rescuedImdbId =
+      (typeof imdbId === "string" && /^tt\d{1,12}$/i.test(imdbId))
+        ? imdbId
+        : (typeof found.show?.externals?.imdb === "string" && /^tt\d{1,12}$/i.test(found.show.externals.imdb)
+            ? found.show.externals.imdb
+            : null);
+    const resolvedBaseId = rescuedImdbId || effectiveBaseId;
+    const videos = normalizeTvMazeEpisodes(rawEpisodes, resolvedBaseId);
     if (videos.length === 0) return null;
 
     if (includeMeta) {
-      return { videos, show: found.show, matchedBy: found.matchedBy, showId: found.id };
+      return { videos, show: found.show, matchedBy: found.matchedBy, showId: found.id, imdbId: rescuedImdbId };
     }
     return videos;
   } catch {

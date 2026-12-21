@@ -28,7 +28,7 @@ jobs:
       - name: Syntax check & Unit tests
         run: npm run verify
 
-      - name: Run Nuvio Scanner v9.4.9
+      - name: Run Nuvio Scanner v9.4.10
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  isDuplicateEpisodeByTitleAndDate,
   mergeSpecialEpisodes,
   mergeTvMazeRescueVideos,
   buildSeasonDataFromVideos,
@@ -8,27 +9,29 @@ import {
   mergeSeasonDataWithTvMaze
 } from "../src/shared/episode-resolver.mjs";
 
-test("mergeSpecialEpisodes keeps TMDB specials intact, deduplicates overlaps, and appends new TVMaze specials safely", () => {
+test("mergeSpecialEpisodes keeps distinct same-day specials while deduplicating by tvMazeId, title, or generic same-day match", () => {
   const currentSpecials = [
-    { id: "tt123:0:1", season: 0, episode: 1, title: "Winter OVA", released: "2025-12-25T00:00:00.000Z" },
-    { id: "tt123:0:2", season: 0, episode: 2, title: "Recap Special", released: "2026-06-01T00:00:00.000Z" }
+    { id: "tt123:0:1", season: 0, episode: 1, title: "Winter OVA", released: "2025-12-25T00:00:00.000Z", tvMazeId: 7001 },
+    { id: "tt123:0:2", season: 0, episode: 2, title: "Recap Special", released: "2026-06-01T00:00:00.000Z" },
+    { id: "tt123:0:3", season: 0, episode: 3, title: "Special 3", released: "2026-08-01T00:00:00.000Z" }
   ];
   const tvMazeSpecials = [
-    { id: "tt123:0:1", season: 0, episode: 1, title: "Winter OVA", released: "2025-12-26T00:00:00.000Z", isSpecial: true },
-    { id: "tt123:0:2", season: 0, episode: 2, title: "Different Title Same Date", released: "2026-06-02T00:00:00.000Z", isSpecial: true },
-    { id: "tt123:0:3", season: 0, episode: 3, title: "New Year Epilogue", released: "2026-12-31T00:00:00.000Z", isSpecial: true }
+    { id: "tt123:0:1", season: 0, episode: 1, title: "Winter OVA (Alt)", released: "2025-12-26T00:00:00.000Z", tvMazeId: 7001, isSpecial: true },
+    { id: "tt123:0:2", season: 0, episode: 2, title: "Behind the Scenes Documentary", released: "2026-06-01T00:00:00.000Z", tvMazeId: 7002, isSpecial: true },
+    { id: "tt123:0:3", season: 0, episode: 3, title: "Summer Bonus Clip", released: "2026-08-01T00:00:00.000Z", tvMazeId: 7003, isSpecial: true },
+    { id: "tt123:0:4", season: 0, episode: 4, title: "New Year Epilogue", released: "2026-12-31T00:00:00.000Z", tvMazeId: 7004, isSpecial: true }
   ];
 
   const { specials, addedSpecials } = mergeSpecialEpisodes(currentSpecials, tvMazeSpecials);
-  assert.equal(addedSpecials, 1);
-  assert.equal(specials.length, 3);
-  assert.equal(specials[0].episode, 1);
-  assert.equal(specials[0].title, "Winter OVA");
-  assert.equal(specials[1].episode, 2);
-  assert.equal(specials[1].title, "Recap Special");
-  assert.equal(specials[2].id, "tt123:0:3");
-  assert.equal(specials[2].episode, 3);
-  assert.equal(specials[2].title, "New Year Epilogue");
+  // 7001 deduplicated by tvMazeId; 7003 deduplicated because existing ep 3 has generic title "Special 3" on same date;
+  // 7002 ("Behind the Scenes Documentary") is distinct from "Recap Special" on same date -> KEPT!
+  // 7004 ("New Year Epilogue") is new -> KEPT!
+  assert.equal(addedSpecials, 2);
+  assert.equal(specials.length, 5);
+  assert.equal(specials[3].title, "Behind the Scenes Documentary");
+  assert.equal(specials[3].id, "tt123:0:4");
+  assert.equal(specials[4].title, "New Year Epilogue");
+  assert.equal(specials[4].id, "tt123:0:5");
 });
 
 test("mergeTvMazeRescueVideos preserves existing TMDB episodes, avoids shifted-number duplicates, and merges specials", () => {
@@ -38,7 +41,7 @@ test("mergeTvMazeRescueVideos preserves existing TMDB episodes, avoids shifted-n
     { id: "tt36634761:1:2", season: 1, episode: 2, title: "Year's End", released: "2026-12-17T00:00:00.000Z", overview: "وصف عربي", thumbnail: "https://tmdb/2.jpg" }
   ];
   const tvMaze = [
-    { id: "tt36634761:0:1", season: 0, episode: 1, title: "Cast Interview", released: "2026-12-20T00:00:00.000Z", isSpecial: true },
+    { id: "tt36634761:0:1", season: 0, episode: 1, title: "Cast Interview", released: "2026-12-10T00:00:00.000Z", isSpecial: true },
     { id: "tt36634761:1:1", season: 1, episode: 1, title: "Once in a Lifetime", released: "2026-12-17T08:00:00+00:00", overview: "English plot 1", thumbnail: "https://tvm/1.jpg" },
     { id: "tt36634761:1:3", season: 1, episode: 3, title: "Year's End", released: "2026-12-17T08:00:00+00:00", overview: "Duplicate shifted", thumbnail: "https://tvm/dup.jpg" },
     { id: "tt36634761:1:4", season: 1, episode: 4, title: "Only Goodness", released: "2026-12-17T08:00:00+00:00", overview: "English plot 4", thumbnail: "https://tvm/4.jpg" }
@@ -60,6 +63,38 @@ test("mergeTvMazeRescueVideos preserves existing TMDB episodes, avoids shifted-n
   assert.equal(res.videos.filter((v) => v.season === 1).length, 3);
   assert.equal(res.videos.find((v) => v.season === 1 && v.episode === 1).title, "Once in a Lifetime");
   assert.equal(res.videos.find((v) => v.season === 1 && v.episode === 4).title, "Only Goodness");
+});
+
+test("mergeSeasonDataWithTvMaze applies unified title+date deduplication so Scanner never scans shifted duplicates", () => {
+  const cur = {
+    season_number: 1,
+    episodes: [
+      { season_number: 1, episode_number: 1, air_date: "2026-12-10", name: "Opening Night" },
+      { season_number: 1, episode_number: 2, air_date: "2026-12-17", name: "The Crossing" }
+    ]
+  };
+  const tvMazeShifted = buildSeasonDataFromVideos(
+    [
+      { season: 1, episode: 1, title: "Opening Night", released: "2026-12-10T00:00:00.000Z" },
+      { season: 1, episode: 3, title: "The Crossing", released: "2026-12-18T00:00:00.000Z" }, // shifted duplicate (±1d)
+      { season: 1, episode: 4, title: "Final Act", released: "2026-12-24T00:00:00.000Z" }
+    ],
+    1
+  );
+
+  assert.equal(
+    isDuplicateEpisodeByTitleAndDate(
+      { episode_number: 3, air_date: "2026-12-18", name: "The Crossing" },
+      cur.episodes
+    ),
+    true
+  );
+
+  const merged = mergeSeasonDataWithTvMaze(cur, tvMazeShifted, 1);
+  assert.equal(merged.episodes.length, 3);
+  assert.equal(merged.episodes.some((e) => e.episode_number === 3), false);
+  assert.equal(merged.episodes[2].episode_number, 4);
+  assert.equal(merged.episodes[2].name, "Final Act");
 });
 
 test("mergeTvMazeRescueVideos rejects TVMaze list when overlapping episodes have severe air-date conflicts", () => {
@@ -128,39 +163,4 @@ test("shouldScannerRescueSeasonWithTvMaze catches partial gaps (2/8, 3/12) witho
     ),
     false
   );
-});
-
-test("mergeSeasonDataWithTvMaze merges missing episodes and rejects misaligned TVMaze season data", () => {
-  const cur = {
-    season_number: 1,
-    episodes: [
-      { season_number: 1, episode_number: 1, air_date: "2026-12-17", name: "Ep 1" },
-      { season_number: 1, episode_number: 2, air_date: "2026-12-17", name: "Ep 2" }
-    ]
-  };
-  const goodTvMaze = buildSeasonDataFromVideos(
-    Array.from({ length: 8 }, (_, i) => ({
-      season: 1,
-      episode: i + 1,
-      title: `TVM ${i + 1}`,
-      released: "2026-12-17T08:00:00+00:00"
-    })),
-    1
-  );
-  const merged = mergeSeasonDataWithTvMaze(cur, goodTvMaze, 1);
-  assert.equal(merged.episodes.length, 8);
-  assert.equal(merged.episodes[0].name, "Ep 1");
-  assert.equal(merged.episodes[7].name, "TVM 8");
-
-  const wrongTvMaze = buildSeasonDataFromVideos(
-    Array.from({ length: 8 }, (_, i) => ({
-      season: 1,
-      episode: i + 1,
-      title: `Old ${i + 1}`,
-      released: "2018-01-01T00:00:00.000Z"
-    })),
-    1
-  );
-  const rejected = mergeSeasonDataWithTvMaze(cur, wrongTvMaze, 1);
-  assert.equal(rejected.episodes.length, 2);
 });

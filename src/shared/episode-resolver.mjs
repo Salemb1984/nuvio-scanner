@@ -9,15 +9,61 @@ function isRegularEpisode(v) {
   return Number.isInteger(v?.season) && v.season > 0 && Number.isInteger(v?.episode) && v.episode > 0;
 }
 
-function isGenericTitle(title, episodeNum) {
+export function isGenericEpisodeTitle(title, episodeNum = null) {
   if (typeof title !== "string" || !title.trim()) return true;
   const t = title.trim().toLowerCase();
-  return t === `episode ${episodeNum}` || t === `الحلقة ${episodeNum}` || t === `حلقة ${episodeNum}` || t === "tba" || t === "tbd";
+  if (t === "tba" || t === "tbd" || t === "ova" || t === "special" || t === "extra") return true;
+  if (/^(episode|ep|special|ova|extra|bonus)\s*#?\d+$/i.test(t)) return true;
+  if (/^(الحلقة|حلقة|الحلقة الخاصة|خاصة)\s*\d*$/i.test(t)) return true;
+  if (episodeNum !== null && (t === `episode ${episodeNum}` || t === `الحلقة ${episodeNum}` || t === `حلقة ${episodeNum}`)) {
+    return true;
+  }
+  return false;
+}
+
+function titleTokenSimilarity(normA, normB) {
+  if (!normA || !normB) return 0;
+  if (normA === normB) return 1;
+  if (normA.length >= 4 && normB.length >= 4 && (normA.includes(normB) || normB.includes(normA))) {
+    return Math.min(normA.length, normB.length) / Math.max(normA.length, normB.length);
+  }
+  const stopWords = new Set(["the", "a", "an", "of", "in", "on", "to", "and", "part", "ep", "episode", "special"]);
+  const tokA = new Set(normA.split(" ").filter((w) => w.length >= 2 && !stopWords.has(w)));
+  const tokB = new Set(normB.split(" ").filter((w) => w.length >= 2 && !stopWords.has(w)));
+  if (tokA.size === 0 || tokB.size === 0) return 0;
+  let inter = 0;
+  for (const w of tokA) {
+    if (tokB.has(w)) inter += 1;
+  }
+  return inter / Math.max(tokA.size, tokB.size);
+}
+
+export function isDuplicateEpisodeByTitleAndDate(candidate, existingList) {
+  if (!candidate || !existingList) return false;
+  const candDate = extractIsoDate(candidate.released || candidate.air_date);
+  const candRawTitle = candidate.title ?? candidate.name ?? "";
+  const candEpNum = candidate.episode ?? candidate.episode_number ?? null;
+  const candTitle = normalizeTitleForMatch(candRawTitle);
+  if (!candDate || !candTitle || isGenericEpisodeTitle(candRawTitle, candEpNum)) return false;
+
+  for (const ex of existingList) {
+    if (!ex) continue;
+    const exDate = extractIsoDate(ex.released || ex.air_date);
+    const exRawTitle = ex.title ?? ex.name ?? "";
+    const exEpNum = ex.episode ?? ex.episode_number ?? null;
+    const exTitle = normalizeTitleForMatch(exRawTitle);
+    if (!exDate || !exTitle || isGenericEpisodeTitle(exRawTitle, exEpNum)) continue;
+    const dayDiff = Math.abs(daysBetweenIsoDates(candDate, exDate));
+    if (dayDiff <= 1 && (exTitle === candTitle || titleTokenSimilarity(candTitle, exTitle) >= 0.75)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function episodeRichness(v) {
   let score = 0;
-  if (!isGenericTitle(v?.title, v?.episode)) score += 2;
+  if (!isGenericEpisodeTitle(v?.title, v?.episode)) score += 2;
   if (extractIsoDate(v?.released)) score += 2;
   if (typeof v?.overview === "string" && v.overview.trim().length >= 10) score += 1;
   if (typeof v?.thumbnail === "string" && v.thumbnail.trim()) score += 1;
@@ -67,16 +113,34 @@ export function mergeSpecialEpisodes(currentSpecials = [], tvMazeSpecials = [], 
   let addedSpecials = 0;
 
   for (const cand of tvMazeSpecials) {
-    const candTitle = normalizeTitleForMatch(cand?.title);
+    const candRawTitle = cand?.title || "";
+    const candTitle = normalizeTitleForMatch(candRawTitle);
+    const candGeneric = isGenericEpisodeTitle(candRawTitle, cand?.episode);
     const candDate = extractIsoDate(cand?.released);
 
     const isDup = kept.some((existing) => {
-      const exTitle = normalizeTitleForMatch(existing?.title);
+      // Priority 1: Explicit external episode ID match
+      if (cand?.tvMazeId && existing?.tvMazeId && Number(cand.tvMazeId) === Number(existing.tvMazeId)) {
+        return true;
+      }
+
+      const exRawTitle = existing?.title || "";
+      const exTitle = normalizeTitleForMatch(exRawTitle);
+      const exGeneric = isGenericEpisodeTitle(exRawTitle, existing?.episode);
       const exDate = extractIsoDate(existing?.released);
-      if (candTitle && exTitle && candTitle === exTitle) return true;
+
+      // Priority 2: Exact non-generic title match
+      if (!candGeneric && !exGeneric && candTitle && exTitle && candTitle === exTitle) {
+        return true;
+      }
+
+      // Priority 3: Close air date (<= 2 days) ONLY with title similarity or generic title
       if (candDate && exDate) {
         const diff = Math.abs(daysBetweenIsoDates(candDate, exDate));
-        if (diff <= 2) return true;
+        if (diff <= 2) {
+          if (candGeneric || exGeneric) return true;
+          if (titleTokenSimilarity(candTitle, exTitle) >= 0.5) return true;
+        }
       }
       return false;
     });
@@ -162,36 +226,22 @@ export function mergeTvMazeRescueVideos({
     };
   }
 
-  const isAlreadyPresentByDateAndTitle = (tvEp) => {
-    const tvDate = extractIsoDate(tvEp.released);
-    const tvTitle = normalizeTitleForMatch(tvEp.title);
-    if (!tvDate || !tvTitle || isGenericTitle(tvEp.title, tvEp.episode)) return false;
-    for (const curEp of currentMap.values()) {
-      const curDate = extractIsoDate(curEp.released);
-      const curTitle = normalizeTitleForMatch(curEp.title);
-      if (!curDate || !curTitle) continue;
-      if (curTitle === tvTitle && Math.abs(daysBetweenIsoDates(curDate, tvDate)) <= 1) {
-        return true;
-      }
-    }
-    return false;
-  };
-
   const tvMazeNewEpisodes = [];
   let enrichedCount = 0;
+  const existingValues = [...currentMap.values()];
 
   for (const tvEp of tvMazeReg) {
     const key = `${tvEp.season}:${tvEp.episode}`;
     const curEp = currentMap.get(key);
     if (!curEp) {
-      if (!isAlreadyPresentByDateAndTitle(tvEp)) {
+      if (!isDuplicateEpisodeByTitleAndDate(tvEp, existingValues)) {
         tvMazeNewEpisodes.push({ ...tvEp });
       }
       continue;
     }
 
     let changed = false;
-    if (isGenericTitle(curEp.title, curEp.episode) && !isGenericTitle(tvEp.title, tvEp.episode)) {
+    if (isGenericEpisodeTitle(curEp.title, curEp.episode) && !isGenericEpisodeTitle(tvEp.title, tvEp.episode)) {
       curEp.title = tvEp.title;
       changed = true;
     }
@@ -348,15 +398,29 @@ export function mergeSeasonDataWithTvMaze(currentSeasonData, tvMazeSeasonData, a
     return currentSeasonData;
   }
 
+  const existingValues = [...curMap.values()];
   let added = 0;
   for (const tvEp of tvMazeSeasonData.episodes) {
     const curEp = curMap.get(tvEp.episode_number);
     if (!curEp) {
-      curMap.set(tvEp.episode_number, { ...tvEp, season_number: activeSeason });
+      if (isDuplicateEpisodeByTitleAndDate(tvEp, existingValues)) {
+        continue;
+      }
+      const nextEp = { ...tvEp, season_number: activeSeason };
+      curMap.set(tvEp.episode_number, nextEp);
+      existingValues.push(nextEp);
       added += 1;
-    } else if (!extractIsoDate(curEp.air_date) && extractIsoDate(tvEp.air_date)) {
-      curEp.air_date = tvEp.air_date;
-      added += 1;
+    } else {
+      let enriched = false;
+      if (!extractIsoDate(curEp.air_date) && extractIsoDate(tvEp.air_date)) {
+        curEp.air_date = tvEp.air_date;
+        enriched = true;
+      }
+      if (isGenericEpisodeTitle(curEp.name, curEp.episode_number) && !isGenericEpisodeTitle(tvEp.name, tvEp.episode_number)) {
+        curEp.name = tvEp.name;
+        enriched = true;
+      }
+      if (enriched) added += 1;
     }
   }
 

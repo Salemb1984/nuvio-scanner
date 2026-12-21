@@ -58,30 +58,37 @@ async function getCachedCinemetaSeriesVideos(imdbId) {
 }
 
 const tvMazeSeriesVideosCache = new Map();
-async function getCachedTvMazeSeasonData(details, seasonNumber) {
-  if (!details || !Number.isInteger(seasonNumber) || seasonNumber <= 0) return null;
+async function getCachedTvMazeRescue(details) {
+  if (!details || typeof details !== "object") return null;
   const imdbId = details.external_ids?.imdb_id || null;
   const tvdbId = details.external_ids?.tvdb_id || null;
   const cacheKey = imdbId || (tvdbId ? `tvdb:${tvdbId}` : `tmdb:${details.id || ""}`);
   if (!cacheKey || cacheKey === "tmdb:") return null;
-  let videos;
   if (tvMazeSeriesVideosCache.has(cacheKey)) {
-    videos = tvMazeSeriesVideosCache.get(cacheKey);
-  } else {
-    const res = await fetchTvMazeSeriesVideos({
-      imdbId,
-      tvdbId,
-      baseContentId: imdbId || `tmdb:${details.id}`,
-      details,
-      cacheTtl: 900,
-      maxRetries: 2,
-      maxRetryWaitMs: 3000,
-      includeMeta: true
-    });
-    videos = res?.videos || null;
-    tvMazeSeriesVideosCache.set(cacheKey, videos);
+    return tvMazeSeriesVideosCache.get(cacheKey);
   }
-  return buildSeasonDataFromVideos(videos, seasonNumber);
+  const res = await fetchTvMazeSeriesVideos({
+    imdbId,
+    tvdbId,
+    baseContentId: imdbId || `tmdb:${details.id}`,
+    details,
+    cacheTtl: 900,
+    maxRetries: 2,
+    maxRetryWaitMs: 3000,
+    includeMeta: true
+  });
+  const cached = res ? { videos: res.videos || null, imdbId: res.imdbId || null, show: res.show || null } : null;
+  tvMazeSeriesVideosCache.set(cacheKey, cached);
+  if (cached?.imdbId && cached.imdbId !== cacheKey) {
+    tvMazeSeriesVideosCache.set(cached.imdbId, cached);
+  }
+  return cached;
+}
+
+async function getCachedTvMazeSeasonData(details, seasonNumber) {
+  if (!details || !Number.isInteger(seasonNumber) || seasonNumber <= 0) return null;
+  const rescue = await getCachedTvMazeRescue(details);
+  return buildSeasonDataFromVideos(rescue?.videos || null, seasonNumber);
 }
 
 /**
@@ -1388,7 +1395,17 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
     return;
   }
 
-  const imdbId = details.external_ids?.imdb_id;
+  let imdbId = details.external_ids?.imdb_id || null;
+  if (!imdbId) {
+    const tvMazeRescue = await getCachedTvMazeRescue(details);
+    if (tvMazeRescue?.imdbId) {
+      imdbId = tvMazeRescue.imdbId;
+      details = {
+        ...details,
+        external_ids: { ...(details.external_ids || {}), imdb_id: imdbId }
+      };
+    }
+  }
   if (!imdbId) {
     stats.seriesSkippedMetadata++;
     if (existingLock && existingLock.seriesLockVer !== SERIES_LOCK_VER) {

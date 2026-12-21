@@ -246,3 +246,46 @@ test("fetchTvMazeSeriesVideos caps alternative-title search at 3 queries, retrie
   assert.equal(isTvMazeRescueBetter(result.videos, [{ season: 1, episode: 1 }]), true);
   resetTvMazeCircuitBreaker();
 });
+
+test("fetchTvMazeSeriesVideos rescues missing IMDb ID from TVMaze externals for playback compatibility", async () => {
+  resetTvMazeCircuitBreaker();
+  const mockFetch = async (url) => {
+    if (url.includes("/search/shows?q=")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            show: {
+              id: 7771,
+              name: "Fire",
+              premiered: "2026-05-01",
+              language: "Chinese",
+              webChannel: { country: { code: "CN" } },
+              externals: { imdb: "tt99887766" }
+            }
+          }
+        ]
+      };
+    }
+    if (url.includes("/shows/7771/episodes?specials=1")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{ id: 1, season: 1, number: 1, type: "regular", name: "Ep 1", airdate: "2026-05-01" }]
+      };
+    }
+    return { ok: false, status: 404 };
+  };
+
+  const res = await fetchTvMazeSeriesVideos({
+    baseContentId: "tmdb:555111",
+    details: { name: "Fire", original_name: "火", first_air_date: "2026-05-01", origin_country: ["CN"], original_language: "zh", external_ids: {} },
+    fetchImpl: mockFetch,
+    includeMeta: true
+  });
+  assert.ok(res);
+  assert.equal(res.imdbId, "tt99887766");
+  assert.equal(res.videos[0].id, "tt99887766:1:1");
+  resetTvMazeCircuitBreaker();
+});

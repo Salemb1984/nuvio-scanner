@@ -9,7 +9,7 @@ import {
   DATA_SOURCES_ATTRIBUTION
 } from "../src/shared/constants.mjs";
 
-test("production wiring: scanner.mjs uses lock controller and episode_count-aware TVMaze season rescue", () => {
+test("production wiring: scanner.mjs uses lock controller, TVMaze IMDb rescue, and unified season matching", () => {
   const scannerSrc = fs.readFileSync("scanner.mjs", "utf8");
   assert.ok(scannerSrc.includes("createPriorSeasonPurgeController"), "scanner.mjs must import/call createPriorSeasonPurgeController");
   assert.ok(scannerSrc.includes("lockTransition.purgeIfImmediate()"), "scanner.mjs must invoke purgeIfImmediate()");
@@ -19,8 +19,9 @@ test("production wiring: scanner.mjs uses lock controller and episode_count-awar
     false,
     "scanner.mjs must not keep an unguarded direct priorSeasonKeys deletion loop"
   );
+  assert.ok(scannerSrc.includes("getCachedTvMazeRescue("), "scanner.mjs must attempt TVMaze IMDb/data rescue before skipping missing-IMDb series");
   assert.ok(scannerSrc.includes("shouldScannerRescueSeasonWithTvMaze"), "scanner.mjs must use episode_count-aware TVMaze rescue check");
-  assert.ok(scannerSrc.includes("mergeSeasonDataWithTvMaze"), "scanner.mjs must merge TVMaze seasonData safely");
+  assert.ok(scannerSrc.includes("mergeSeasonDataWithTvMaze"), "scanner.mjs must merge TVMaze seasonData with unified matching");
 });
 
 test("production wiring: worker.js uses Unified Episode Resolver and preserves STATIC_ADDON_ID", () => {
@@ -30,14 +31,14 @@ test("production wiring: worker.js uses Unified Episode Resolver and preserves S
   assert.ok(typeof STATIC_ADDON_ID === "string" && STATIC_ADDON_ID.length > 0);
 });
 
-test("project housekeeping: versions synced to 9.4.9, npm run check covers shared modules, and TVMaze attribution is present", () => {
-  assert.equal(ADDON_VERSION, "9.4.9");
-  assert.equal(RENDER_VERSION, "9.4.9");
-  assert.equal(SCANNER_VERSION, "9.4.9");
+test("project housekeeping: versions synced to 9.4.10, npm run check covers shared modules, and TVMaze attribution is present", () => {
+  assert.equal(ADDON_VERSION, "9.4.10");
+  assert.equal(RENDER_VERSION, "9.4.10");
+  assert.equal(SCANNER_VERSION, "9.4.10");
   assert.ok(DATA_SOURCES_ATTRIBUTION.some((s) => s.name === "TVMaze" && s.url.includes("tvmaze.com")));
 
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-  assert.equal(pkg.version, "9.4.9");
+  assert.equal(pkg.version, "9.4.10");
   for (const mod of [
     "src/shared/cinemeta-client.mjs",
     "src/shared/cinemeta-series.mjs",
@@ -50,15 +51,15 @@ test("project housekeeping: versions synced to 9.4.9, npm run check covers share
 
   const workerHead = fs.readFileSync("worker.js", "utf8").split("\n").slice(0, 5).join("\n");
   const readmeText = fs.readFileSync("README.md", "utf8");
-  assert.ok(workerHead.includes("9.4.9"), "worker.js header should reference 9.4.9");
-  assert.ok(readmeText.split("\n").slice(0, 5).join("\n").includes("9.4.9"), "README.md header should reference 9.4.9");
+  assert.ok(workerHead.includes("9.4.10"), "worker.js header should reference 9.4.10");
+  assert.ok(readmeText.split("\n").slice(0, 5).join("\n").includes("9.4.10"), "README.md header should reference 9.4.10");
   assert.ok(readmeText.includes("https://www.tvmaze.com"), "README.md must include TVMaze attribution URL");
   assert.ok(readmeText.includes("CC BY-SA"), "README.md must mention TVMaze CC BY-SA license");
 
   for (const wf of [".github/workflows/scanner.yml", ".github/workflows/aio-check.yml"]) {
     if (fs.existsSync(wf)) {
       const wfText = fs.readFileSync(wf, "utf8");
-      assert.equal(/9\.4\.[0-8]/.test(wfText), false, `${wf} contains stale version reference`);
+      assert.equal(/9\.4\.[0-9](?!\d)/.test(wfText), false, `${wf} contains stale version reference`);
     }
   }
 });
