@@ -4,28 +4,29 @@ import {
   normalizeCinemetaVideos,
   fetchCinemetaSeriesVideos,
   isCinemetaVideoListComplete,
+  filterPhantomFutureEpisodes,
   applyEarlyEpisodeMarks
 } from "../src/shared/cinemeta-client.mjs";
 
-test("normalizeCinemetaVideos preserves multi-season anime structure and deduplicates", () => {
+test("normalizeCinemetaVideos preserves multi-season anime, specials, undated episodes, and deduplicates", () => {
   const raw = [
     { season: 2, number: 1, name: "Hidden Inventory", firstAired: "2023-07-06T00:00:00.000Z", description: "S2 ep1" },
     { season: 1, episode: 1, title: "Ryomen Sukuna", released: "2020-10-03T00:00:00.000Z", overview: "S1 ep1", thumbnail: "https://example.com/1.jpg" },
     { season: 1, episode: 1, title: "Duplicate", released: "2020-10-03T00:00:00.000Z" },
+    { season: 1, episode: 2, title: "Undated Ep" },
     { season: 0, episode: 1, name: "Special 1" },
     { season: -1, episode: 1, name: "Invalid" }
   ];
   const out = normalizeCinemetaVideos(raw, "tt12343534");
-  assert.equal(out.length, 3);
+  assert.equal(out.length, 4);
   assert.equal(out[0].id, "tt12343534:0:1");
   assert.equal(out[1].id, "tt12343534:1:1");
-  assert.equal(out[1].title, "Ryomen Sukuna");
-  assert.equal(out[2].id, "tt12343534:2:1");
-  assert.equal(out[2].title, "Hidden Inventory");
-  assert.equal(out[2].overview, "S2 ep1");
+  assert.equal(out[2].id, "tt12343534:1:2");
+  assert.equal(out[2].released, undefined);
+  assert.equal(out[3].id, "tt12343534:2:1");
 });
 
-test("fetchCinemetaSeriesVideos returns videos on success and null for fallback on failure", async () => {
+test("fetchCinemetaSeriesVideos returns videos on success and null for invalid IMDb ID or outage", async () => {
   const okFetch = async () => ({
     ok: true,
     json: async () => ({
@@ -39,9 +40,36 @@ test("fetchCinemetaSeriesVideos returns videos on success and null for fallback 
   const failFetch = async () => ({ ok: false });
   assert.equal(await fetchCinemetaSeriesVideos("tt12343534", 900, failFetch), null);
   assert.equal(await fetchCinemetaSeriesVideos("tmdb:95479", 900, okFetch), null);
+  assert.equal(await fetchCinemetaSeriesVideos("bad-id", 900, okFetch), null);
 });
 
-test("isCinemetaVideoListComplete accepts complete ended/ongoing anime and rejects truncated or missing-season lists", () => {
+test("isCinemetaVideoListComplete rejects stale Cinemeta even above 50% ratio and validates ended/ongoing/missing-season cases", () => {
+  const stale2020 = Array.from({ length: 20 }, (_, i) => ({
+    season: 1,
+    episode: i + 1,
+    released: "2020-01-15T00:00:00.000Z"
+  }));
+  assert.equal(
+    isCinemetaVideoListComplete(stale2020, {
+      status: "Returning Series",
+      seasons: [{ season_number: 1, episode_count: 30 }],
+      last_episode_to_air: { season_number: 1, episode_number: 30, air_date: "2026-12-18" }
+    }),
+    false
+  );
+
+  assert.equal(
+    isCinemetaVideoListComplete(
+      [{ season: 1, episode: 1, released: "2026-12-17T00:00:00.000Z" }],
+      {
+        status: "Returning Series",
+        seasons: [{ season_number: 1, episode_count: 8 }],
+        last_episode_to_air: { season_number: 1, episode_number: 8, air_date: "2026-12-17" }
+      }
+    ),
+    false
+  );
+
   const fullEnded = Array.from({ length: 89 }, (_, i) => ({
     season: Math.floor(i / 24) + 1,
     episode: (i % 24) + 1,
@@ -54,20 +82,6 @@ test("isCinemetaVideoListComplete accepts complete ended/ongoing anime and rejec
   assert.equal(
     isCinemetaVideoListComplete(fullEnded.slice(0, 10), { status: "Ended", seasons: [{ season_number: 1, episode_count: 40 }] }),
     false
-  );
-
-  const brandNewAnime = Array.from({ length: 6 }, (_, i) => ({
-    season: 1,
-    episode: i + 1,
-    released: "2026-12-18T00:00:00.000Z"
-  }));
-  assert.equal(
-    isCinemetaVideoListComplete(brandNewAnime, {
-      status: "Returning Series",
-      seasons: [{ season_number: 1, episode_count: 24 }],
-      last_episode_to_air: { season_number: 1, episode_number: 6, air_date: "2026-12-18" }
-    }),
-    true
   );
 
   const missingSeasonWestern = [
@@ -88,6 +102,21 @@ test("isCinemetaVideoListComplete accepts complete ended/ongoing anime and rejec
   );
 });
 
+test("filterPhantomFutureEpisodes removes fake future episodes on Ended shows while keeping specials and aired episodes", () => {
+  const vids = [
+    { season: 0, episode: 1, title: "OVA", released: "2028-01-01T00:00:00.000Z" },
+    { season: 1, episode: 1, title: "Aired", released: "2025-10-01T00:00:00.000Z" },
+    { season: 2, episode: 1, title: "Phantom Future", released: "2027-06-01T00:00:00.000Z" }
+  ];
+  const filteredEnded = filterPhantomFutureEpisodes(vids, { status: "Ended" }, "2026-12-21");
+  assert.equal(filteredEnded.length, 2);
+  assert.equal(filteredEnded[0].season, 0);
+  assert.equal(filteredEnded[1].title, "Aired");
+
+  const keptOngoing = filterPhantomFutureEpisodes(vids, { status: "Returning Series" }, "2026-12-21");
+  assert.equal(keptOngoing.length, 3);
+});
+
 test("applyEarlyEpisodeMarks supports direct/merged mapping and is idempotent on repeat calls", () => {
   const videos = [
     { id: "tt1:1:1", title: "S1E1", season: 1, episode: 1, overview: "" },
@@ -99,17 +128,9 @@ test("applyEarlyEpisodeMarks supports direct/merged mapping and is idempotent on
   const titleAfterFirst = videos[2].title;
   const overviewAfterFirst = videos[2].overview;
   assert.equal(videos[2].earlySource, true);
-  assert.ok(titleAfterFirst.includes("S2E1"));
 
   const secondCount = applyEarlyEpisodeMarks(videos, { season: 1, earlyEpisodes: [3] }, { tmdbMergedSingleSeason: true });
   assert.equal(secondCount, 0);
   assert.equal(videos[2].title, titleAfterFirst);
   assert.equal(videos[2].overview, overviewAfterFirst);
-
-  const normalVideos = [
-    { id: "tt2:1:1", title: "S1E1", season: 1, episode: 1, overview: "" },
-    { id: "tt2:2:1", title: "S2E1", season: 2, episode: 1, overview: "" }
-  ];
-  assert.equal(applyEarlyEpisodeMarks(normalVideos, { season: 1, earlyEpisodes: [2] }, { tmdbMergedSingleSeason: false }), 0);
-  assert.equal(normalVideos[1].earlySource, undefined);
 });

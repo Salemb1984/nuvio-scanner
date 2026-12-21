@@ -6,6 +6,9 @@ import {
 
 export const CINEMETA_SNAPSHOT_KEY = "__cinemetaVideos";
 
+const ASIAN_ANIM_LANGS = new Set(["ja", "zh", "ko"]);
+const ASIAN_ANIM_COUNTRIES = new Set(["JP", "CN", "TW", "HK", "KR"]);
+
 function isSameOrBeforeEpisode(a, b) {
   return (
     a.season_number < b.season_number ||
@@ -27,6 +30,43 @@ export function shouldDeferPriorSeasonPurge({ cinemetaOverlay, existingLock, pri
   );
 }
 
+export function createPriorSeasonPurgeController({
+  cinemetaOverlay,
+  existingLock,
+  priorSeasonKeys,
+  kvDelete,
+  onPurged = () => {}
+}) {
+  const keys = Array.isArray(priorSeasonKeys) ? priorSeasonKeys : [];
+  const deferred = shouldDeferPriorSeasonPurge({ cinemetaOverlay, existingLock, priorSeasonKeys: keys });
+  let purged = false;
+
+  const purgeNow = async () => {
+    if (purged || keys.length === 0) return 0;
+    purged = true;
+    let deletedCount = 0;
+    for (const staleKey of keys) {
+      if (await kvDelete(staleKey)) {
+        deletedCount += 1;
+        onPurged(staleKey);
+      }
+    }
+    return deletedCount;
+  };
+
+  return {
+    deferred,
+    isPurged: () => purged,
+    purgeIfImmediate: async () => (deferred ? 0 : purgeNow()),
+    purgeNow,
+    finalizeAfterSeasonCheck: async ({ seasonFetched = false, savedNewLock = false, cleanCompletion = false } = {}) => {
+      if (!seasonFetched) return 0;
+      if (savedNewLock || cleanCompletion) return purgeNow();
+      return 0;
+    }
+  };
+}
+
 export function shouldFetchCinemetaForSeriesBadge(details) {
   if (!details || typeof details !== "object") return false;
   if (details.status === "Ended" || details.status === "Canceled") return false;
@@ -45,15 +85,59 @@ export function shouldFetchCinemetaForSeriesBadge(details) {
     genres.some((g) => Number(g?.id) === 16 || g?.name === "Animation") ||
     genreIds.includes(16);
   const origin = Array.isArray(details.origin_country) ? details.origin_country : [];
-  const isAnime = isAnimation && (details.original_language === "ja" || origin.includes("JP"));
+  const lang = String(details.original_language || "").toLowerCase();
+  const isAsianAnime =
+    isAnimation &&
+    (ASIAN_ANIM_LANGS.has(lang) || origin.some((c) => ASIAN_ANIM_COUNTRIES.has(String(c || "").toUpperCase())));
 
   const lastEpNum = Number(details.last_episode_to_air?.episode_number || 0);
   const nextEpNum = Number(details.next_episode_to_air?.episode_number || 0);
   const maxSeasonEps = regSeasons.reduce((m, s) => Math.max(m, Number(s.episode_count || 0)), 0);
   const maxEp = Math.max(maxSeasonEps, lastEpNum, nextEpNum);
 
-  if (isAnime && maxEp >= 13) return true;
+  if (isAsianAnime && maxEp >= 13) return true;
   if (regSeasons.length === 1 && Number(regSeasons[0].season_number) === 1 && maxEp >= 25) return true;
+  return false;
+}
+
+function hasEqualSeasonDistributionMismatch(tmdbRegSeasons, seasonNums, bySeason, details, flatRegular) {
+  if (seasonNums.length !== tmdbRegSeasons.length || seasonNums.length < 2) return false;
+
+  const tmdbCounts = new Map();
+  for (const s of tmdbRegSeasons) {
+    tmdbCounts.set(Number(s.season_number), Number(s.episode_count || 0));
+  }
+  for (const sn of seasonNums) {
+    if (!tmdbCounts.has(sn)) return true;
+  }
+
+  let hasBigPos = false;
+  let hasBigNeg = false;
+  for (const sn of seasonNums) {
+    const diff = bySeason.get(sn).length - tmdbCounts.get(sn);
+    if (diff >= 4) hasBigPos = true;
+    if (diff <= -4) hasBigNeg = true;
+  }
+  if (hasBigPos && hasBigNeg) return true;
+
+  const lastEp = details?.last_episode_to_air;
+  if (lastEp) {
+    const lastAir = extractIsoDate(lastEp.air_date);
+    const tmdbS = Number(lastEp.season_number || 0);
+    const tmdbE = Number(lastEp.episode_number || 0);
+    if (lastAir && tmdbS > 0 && tmdbE > 0) {
+      for (const ep of flatRegular) {
+        if (!ep.air_date) continue;
+        const dayDiff = Math.abs(daysBetweenIsoDates(lastAir, ep.air_date));
+        if (dayDiff <= 2) {
+          if (ep.season_number !== tmdbS || Math.abs(ep.episode_number - tmdbE) >= 3) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
   return false;
 }
 
@@ -78,7 +162,6 @@ export function buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr) {
   const tmdbRegSeasons = Array.isArray(details.seasons)
     ? details.seasons.filter((s) => Number(s?.season_number) > 0 && Number(s?.episode_count) > 0)
     : [];
-  if (seasonNums.length <= tmdbRegSeasons.length) return null;
 
   const cumBefore = new Map();
   const flatRegular = [];
@@ -97,6 +180,12 @@ export function buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr) {
     running += bySeason.get(sn).length;
   }
 
+  const hasMoreSeasons = seasonNums.length > tmdbRegSeasons.length;
+  const hasEqualMismatch =
+    !hasMoreSeasons &&
+    hasEqualSeasonDistributionMismatch(tmdbRegSeasons, seasonNums, bySeason, details, flatRegular);
+  if (!hasMoreSeasons && !hasEqualMismatch) return null;
+
   const seasonSnapshot = new Map();
   for (const sn of seasonNums) {
     seasonSnapshot.set(sn, {
@@ -107,6 +196,7 @@ export function buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr) {
 
   const isTmdbSingleS1 =
     tmdbRegSeasons.length === 1 && Number(tmdbRegSeasons[0].season_number) === 1;
+  const isEnded = details.status === "Ended" || details.status === "Canceled";
 
   const pickActiveSeason = (refDate) => {
     for (let i = seasonNums.length - 1; i >= 0; i -= 1) {
@@ -206,7 +296,7 @@ export function buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr) {
   };
 
   const mappedLast = mapTmdbEp(details.last_episode_to_air, null);
-  const mappedNext = mapTmdbEp(details.next_episode_to_air, mappedLast);
+  const mappedNext = isEnded ? null : mapTmdbEp(details.next_episode_to_air, mappedLast);
 
   const allEps = [];
   for (const sn of seasonNums) {
@@ -215,9 +305,11 @@ export function buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr) {
   const aired = allEps
     .filter((e) => e.air_date && e.air_date <= todayStr)
     .sort(compareByAirDateAsc);
-  const upcoming = allEps
-    .filter((e) => e.air_date && e.air_date > todayStr)
-    .sort(compareByAirDateAsc);
+  const upcoming = isEnded
+    ? []
+    : allEps
+        .filter((e) => e.air_date && e.air_date > todayStr)
+        .sort(compareByAirDateAsc);
 
   const finalLast =
     mappedLast && (!mappedLast.air_date || mappedLast.air_date <= todayStr)
@@ -232,10 +324,11 @@ export function buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr) {
     return null;
   };
 
-  let finalNext =
-    mappedNext && (!mappedNext.air_date || mappedNext.air_date > todayStr)
-      ? mappedNext
-      : pickNextFromUpcoming();
+  let finalNext = isEnded
+    ? null
+    : (mappedNext && (!mappedNext.air_date || mappedNext.air_date > todayStr)
+        ? mappedNext
+        : pickNextFromUpcoming());
 
   if (finalNext && finalLast && isSameOrBeforeEpisode(finalNext, finalLast)) {
     finalNext = pickNextFromUpcoming();

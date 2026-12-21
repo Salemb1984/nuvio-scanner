@@ -57,13 +57,13 @@ export function normalizeCinemetaVideos(rawVideos, imdbId) {
   return normalized;
 }
 
-export async function fetchCinemetaSeriesVideos(imdbId, cacheTtl = 900, fetchImpl = fetch) {
+export async function fetchCinemetaSeriesVideos(imdbId, cacheTtl = 900, fetchImpl = fetch, timeoutMs = 2500) {
   if (!imdbId || !/^tt\d{1,12}$/i.test(imdbId)) return null;
   try {
     const res = await fetchImpl(
       `https://v3-cinemeta.strem.io/meta/series/${encodeURIComponent(imdbId)}.json`,
       {
-        signal: AbortSignal.timeout(4500),
+        signal: AbortSignal.timeout(timeoutMs),
         cf: { cacheTtl, cacheEverything: true }
       }
     );
@@ -74,6 +74,20 @@ export async function fetchCinemetaSeriesVideos(imdbId, cacheTtl = 900, fetchImp
   } catch {
     return null;
   }
+}
+
+export function filterPhantomFutureEpisodes(videos, details, todayStr) {
+  if (!Array.isArray(videos) || videos.length === 0 || !todayStr) return videos;
+  const isEnded = details?.status === "Ended" || details?.status === "Canceled";
+  if (!isEnded) return videos;
+
+  const kept = videos.filter((v) => {
+    if (!v || v.season === 0) return true;
+    const d = extractIsoDate(v.released);
+    return !d || d <= todayStr;
+  });
+  const hasRegularKept = kept.some((v) => Number.isInteger(v?.season) && v.season > 0);
+  return hasRegularKept ? kept : videos;
 }
 
 export function isCinemetaVideoListComplete(cinemetaVideos, details) {
@@ -104,6 +118,21 @@ export function isCinemetaVideoListComplete(cinemetaVideos, details) {
 
   if (tmdbRegSeasons.length >= 2 && lastAirSeason > 1 && cinemetaMaxSeason < lastAirSeason) {
     return false;
+  }
+
+  if (tmdbTotalEps >= 2 && cinemetaReg.length <= 1) {
+    return false;
+  }
+
+  if (lastAirDate) {
+    if (cinemetaLatestDate) {
+      const lagDays = daysBetweenIsoDates(lastAirDate, cinemetaLatestDate);
+      if (lagDays !== null && lagDays > 21) {
+        return false;
+      }
+    } else if (!isEnded && cinemetaReg.length < tmdbTotalEps) {
+      return false;
+    }
   }
 
   const upToDateByAir = Boolean(

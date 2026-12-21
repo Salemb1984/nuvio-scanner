@@ -23,7 +23,8 @@ import {
   EXCLUDED_TODAY_TV_GENRES,
   GUARANTEED_OSCAR_IDS
 } from "./src/shared/constants.mjs";
-import { fetchCinemetaSeriesVideos, isCinemetaVideoListComplete, applyEarlyEpisodeMarks } from "./src/shared/cinemeta-client.mjs";
+import { fetchCinemetaSeriesVideos, isCinemetaVideoListComplete, filterPhantomFutureEpisodes, applyEarlyEpisodeMarks } from "./src/shared/cinemeta-client.mjs";
+import { shouldRescueEpisodesWithTvMaze, isTvMazeRescueBetter, fetchTvMazeSeriesVideos } from "./src/shared/tvmaze-client.mjs";
 import { CINEMETA_SNAPSHOT_KEY, shouldFetchCinemetaForSeriesBadge, buildCinemetaSeriesOverlay } from "./src/shared/cinemeta-series.mjs";
 
 import {
@@ -537,15 +538,43 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
   const imdbId = baseContentId?.startsWith("tt")
     ? baseContentId
     : (details?.external_ids?.imdb_id || null);
+  const tvdbId = details?.external_ids?.tvdb_id || null;
+  const isEnded = details?.status === "Ended" || details?.status === "Canceled";
+  const cacheTtl = isEnded ? 86400 : 900;
+  const todayStr = releaseDay(new Date());
+
+  let videos = null;
   if (imdbId) {
-    const cinemetaEnded = details?.status === "Ended" || details?.status === "Canceled";
-    const cinemetaVideos = await fetchCinemetaSeriesVideos(imdbId, cinemetaEnded ? 86400 : 900);
+    const cinemetaVideos = await fetchCinemetaSeriesVideos(imdbId, cacheTtl);
     if (isCinemetaVideoListComplete(cinemetaVideos, details)) {
-      seasonSnapshot?.set(CINEMETA_SNAPSHOT_KEY, cinemetaVideos);
-      return cinemetaVideos;
+      const sanitized = filterPhantomFutureEpisodes(cinemetaVideos, details, todayStr);
+      seasonSnapshot?.set(CINEMETA_SNAPSHOT_KEY, sanitized);
+      videos = sanitized;
     }
   }
 
+  if (!videos) {
+    videos = await buildTmdbSeriesVideosList(details, baseContentId, apiKey, seasonSnapshot, health);
+  }
+
+  if (shouldRescueEpisodesWithTvMaze(videos, details, todayStr, { imdbId, tvdbId })) {
+    const tvMazeVideos = await fetchTvMazeSeriesVideos({
+      imdbId,
+      tvdbId,
+      baseContentId: imdbId || baseContentId,
+      cacheTtl
+    });
+    if (isTvMazeRescueBetter(tvMazeVideos, videos)) {
+      const sanitizedTvMaze = filterPhantomFutureEpisodes(tvMazeVideos, details, todayStr);
+      seasonSnapshot?.set(CINEMETA_SNAPSHOT_KEY, sanitizedTvMaze);
+      return sanitizedTvMaze;
+    }
+  }
+
+  return videos;
+}
+
+async function buildTmdbSeriesVideosList(details, baseContentId, apiKey, seasonSnapshot, health = null) {
   if (!details?.id || !Array.isArray(details.seasons) || !apiKey) return [];
 
   const specialsSeason = details.seasons.find(
