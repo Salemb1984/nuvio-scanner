@@ -1,5 +1,26 @@
 import { extractIsoDate } from "./cinemeta-client.mjs";
 
+const TVMAZE_LOOKUP_CACHE_TTL = 7 * 86400; // 7 days on Cloudflare edge cache (zero KV writes)
+
+const LANG_NAME_TO_ISO = {
+  english: "en",
+  japanese: "ja",
+  chinese: "zh",
+  mandarin: "zh",
+  cantonese: "zh",
+  korean: "ko",
+  arabic: "ar",
+  spanish: "es",
+  french: "fr",
+  german: "de",
+  italian: "it",
+  turkish: "tr",
+  thai: "th",
+  hindi: "hi",
+  russian: "ru",
+  portuguese: "pt"
+};
+
 export function stripHtmlTags(value) {
   if (typeof value !== "string" || !value) return "";
   return value
@@ -14,24 +35,76 @@ export function stripHtmlTags(value) {
     .trim();
 }
 
+export function normalizeTitleForMatch(value) {
+  if (typeof value !== "string" || !value) return "";
+  return value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\u0027\u2018\u2019\u0060\u00B4]/g, "")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractYear(dateStr) {
+  const iso = extractIsoDate(dateStr);
+  if (!iso) return null;
+  const y = Number(iso.slice(0, 4));
+  return Number.isInteger(y) && y >= 1900 ? y : null;
+}
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function fetchTvMazeJson(url, {
+  cacheTtl = 900,
+  fetchImpl = fetch,
+  timeoutMs = 2500,
+  maxRetries = 1,
+  sleepImpl = defaultSleep
+} = {}) {
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const res = await fetchImpl(url, {
+        signal: AbortSignal.timeout(timeoutMs),
+        cf: { cacheTtl, cacheEverything: true }
+      });
+      if (res?.status === 429 && attempt < maxRetries) {
+        const retryHeader = res.headers?.get?.("retry-after");
+        const retrySec = Number(retryHeader);
+        const waitMs = Number.isFinite(retrySec) && retrySec > 0
+          ? Math.min(1500, Math.max(250, Math.round(retrySec * 1000)))
+          : 400;
+        await sleepImpl(waitMs);
+        continue;
+      }
+      if (!res?.ok) return null;
+      return await res.json();
+    } catch {
+      if (attempt >= maxRetries) return null;
+    }
+  }
+  return null;
+}
+
 export function normalizeTvMazeEpisodes(rawEpisodes, baseContentId) {
   if (!Array.isArray(rawEpisodes) || !baseContentId) return [];
   const seen = new Set();
-  const normalized = [];
+  const regular = [];
+  const rawSpecials = [];
 
   for (const ep of rawEpisodes) {
     if (!ep || typeof ep !== "object") continue;
+    const epType = String(ep.type || "regular").toLowerCase();
     const season = Number(ep.season);
     const episode = Number(ep.number);
-    if (!Number.isInteger(season) || season <= 0 || !Number.isInteger(episode) || episode <= 0) continue;
+    const isSpecial =
+      epType.includes("special") ||
+      !Number.isInteger(episode) ||
+      episode <= 0 ||
+      season === 0;
 
-    const key = `${season}:${episode}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-
-    const title = typeof ep.name === "string" && ep.name.trim()
-      ? ep.name.trim()
-      : `Episode ${episode}`;
     const overview = stripHtmlTags(ep.summary);
     let released;
     if (typeof ep.airstamp === "string" && ep.airstamp.trim()) {
@@ -45,7 +118,31 @@ export function normalizeTvMazeEpisodes(rawEpisodes, baseContentId) {
         ? ep.image.medium.trim()
         : undefined;
 
-    normalized.push({
+    if (isSpecial) {
+      const cleanName = typeof ep.name === "string" ? ep.name.trim() : "";
+      const airDate = extractIsoDate(released || ep.airdate);
+      if (!cleanName || !airDate) continue;
+      rawSpecials.push({
+        title: cleanName,
+        airDate,
+        released,
+        overview,
+        thumbnail: thumb,
+        tvMazeId: Number(ep.id || 0)
+      });
+      continue;
+    }
+
+    if (!Number.isInteger(season) || season <= 0 || !Number.isInteger(episode) || episode <= 0) continue;
+    const key = `${season}:${episode}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const title = typeof ep.name === "string" && ep.name.trim()
+      ? ep.name.trim()
+      : `Episode ${episode}`;
+
+    regular.push({
       id: `${baseContentId}:${season}:${episode}`,
       title,
       season,
@@ -56,8 +153,20 @@ export function normalizeTvMazeEpisodes(rawEpisodes, baseContentId) {
     });
   }
 
-  normalized.sort((a, b) => a.season - b.season || a.episode - b.episode);
-  return normalized;
+  rawSpecials.sort((a, b) => a.airDate.localeCompare(b.airDate) || a.tvMazeId - b.tvMazeId);
+  const specials = rawSpecials.map((sp, idx) => ({
+    id: `${baseContentId}:0:${idx + 1}`,
+    title: sp.title,
+    season: 0,
+    episode: idx + 1,
+    released: sp.released,
+    overview: sp.overview,
+    thumbnail: sp.thumbnail,
+    isSpecial: true
+  }));
+
+  regular.sort((a, b) => a.season - b.season || a.episode - b.episode);
+  return [...specials, ...regular];
 }
 
 export function shouldRescueEpisodesWithTvMaze(currentVideos, details, todayStr, ids = {}) {
@@ -65,7 +174,11 @@ export function shouldRescueEpisodesWithTvMaze(currentVideos, details, todayStr,
   const tvdbId = ids.tvdbId || details?.external_ids?.tvdb_id;
   const hasImdb = typeof imdbId === "string" && /^tt\d{1,12}$/i.test(imdbId);
   const hasTvdb = Number.isInteger(Number(tvdbId)) && Number(tvdbId) > 0;
-  if (!hasImdb && !hasTvdb) return false;
+  const hasNameSearchInfo = Boolean(
+    (typeof details?.name === "string" && details.name.trim()) ||
+    (typeof details?.original_name === "string" && details.original_name.trim())
+  );
+  if (!hasImdb && !hasTvdb && !hasNameSearchInfo) return false;
 
   const regularCount = Array.isArray(currentVideos)
     ? currentVideos.filter((v) => Number.isInteger(v?.season) && v.season > 0 && Number.isInteger(v?.episode) && v.episode > 0).length
@@ -90,6 +203,212 @@ export function shouldRescueEpisodesWithTvMaze(currentVideos, details, todayStr,
   return false;
 }
 
+export function scoreTvMazeShowCandidate(show, details) {
+  if (!show || typeof show !== "object" || !details || typeof details !== "object") return -1;
+
+  const tmdbImdb = details.external_ids?.imdb_id;
+  const showImdb = show.externals?.imdb;
+  if (tmdbImdb && showImdb) {
+    if (String(tmdbImdb).toLowerCase() === String(showImdb).toLowerCase()) return 1000;
+    return -1;
+  }
+
+  const tmdbTvdb = Number(details.external_ids?.tvdb_id || 0);
+  const showTvdb = Number(show.externals?.thetvdb || 0);
+  if (tmdbTvdb > 0 && showTvdb > 0) {
+    if (tmdbTvdb === showTvdb) return 1000;
+    return -1;
+  }
+
+  const targetTitles = [details.name, details.original_name]
+    .filter((t) => typeof t === "string" && t.trim())
+    .map(normalizeTitleForMatch)
+    .filter(Boolean);
+  if (targetTitles.length === 0) return -1;
+
+  const showTitle = normalizeTitleForMatch(show.name);
+  if (!showTitle) return -1;
+
+  let titleScore = 0;
+  for (const t of targetTitles) {
+    if (showTitle === t) {
+      titleScore = Math.max(titleScore, 60);
+    } else if (t.length >= 4 && showTitle.length >= 4 && (showTitle.includes(t) || t.includes(showTitle))) {
+      const ratio = Math.min(t.length, showTitle.length) / Math.max(t.length, showTitle.length);
+      if (ratio >= 0.72) titleScore = Math.max(titleScore, 40);
+    }
+  }
+  if (titleScore === 0) return -1;
+
+  const tmdbYear = extractYear(details.first_air_date);
+  const showYear = extractYear(show.premiered);
+  let yearScore = 0;
+  if (tmdbYear && showYear) {
+    const diff = Math.abs(tmdbYear - showYear);
+    if (diff > 1) return -1;
+    yearScore = diff === 0 ? 25 : 10;
+  } else if (tmdbYear && !showYear) {
+    return -1;
+  }
+
+  const tmdbCountries = new Set(
+    (Array.isArray(details.origin_country) ? details.origin_country : []).map((c) => String(c || "").toUpperCase())
+  );
+  const showCountry = String(
+    show.network?.country?.code || show.webChannel?.country?.code || ""
+  ).toUpperCase();
+
+  const tmdbLang = String(details.original_language || "").toLowerCase();
+  const showLang = LANG_NAME_TO_ISO[String(show.language || "").toLowerCase()] || "";
+
+  let originScore = 0;
+  let countryMatched = false;
+  let langMatched = false;
+
+  if (showCountry && tmdbCountries.size > 0) {
+    if (tmdbCountries.has(showCountry)) {
+      originScore += 20;
+      countryMatched = true;
+    } else {
+      originScore -= 25;
+    }
+  }
+
+  if (showLang && tmdbLang) {
+    if (showLang === tmdbLang) {
+      originScore += 15;
+      langMatched = true;
+    } else {
+      originScore -= 20;
+    }
+  }
+
+  if (tmdbLang && tmdbLang !== "en" && !countryMatched && !langMatched) {
+    return -1;
+  }
+
+  const total = titleScore + yearScore + originScore;
+  return total >= 70 ? total : -1;
+}
+
+async function lookupTvMazeShow({
+  imdbId,
+  tvdbId,
+  details,
+  lookupCacheTtl,
+  fetchImpl,
+  timeoutMs,
+  sleepImpl
+}) {
+  const idLookups = [];
+  if (typeof imdbId === "string" && /^tt\d{1,12}$/i.test(imdbId)) {
+    idLookups.push({
+      matchedBy: "imdb",
+      url: `https://api.tvmaze.com/lookup/shows?imdb=${encodeURIComponent(imdbId)}`
+    });
+  }
+  const numTvdb = Number(tvdbId);
+  if (Number.isInteger(numTvdb) && numTvdb > 0) {
+    idLookups.push({
+      matchedBy: "tvdb",
+      url: `https://api.tvmaze.com/lookup/shows?thetvdb=${numTvdb}`
+    });
+  }
+
+  for (const item of idLookups) {
+    const show = await fetchTvMazeJson(item.url, {
+      cacheTtl: lookupCacheTtl,
+      fetchImpl,
+      timeoutMs,
+      sleepImpl
+    });
+    if (Number.isInteger(Number(show?.id)) && Number(show.id) > 0) {
+      return { id: Number(show.id), show, matchedBy: item.matchedBy };
+    }
+  }
+
+  if (details && typeof details === "object") {
+    const rawNames = [details.original_name, details.name]
+      .filter((n) => typeof n === "string" && n.trim().length >= 2)
+      .map((n) => n.trim());
+    const queries = [];
+    const seenQ = new Set();
+    for (const q of rawNames) {
+      const key = normalizeTitleForMatch(q);
+      if (!key || seenQ.has(key)) continue;
+      seenQ.add(key);
+      queries.push(q);
+      if (queries.length >= 2) break;
+    }
+
+    let bestCandidate = null;
+    for (const q of queries) {
+      const results = await fetchTvMazeJson(
+        `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(q)}`,
+        { cacheTtl: lookupCacheTtl, fetchImpl, timeoutMs, sleepImpl }
+      );
+      if (!Array.isArray(results)) continue;
+      for (const entry of results) {
+        const show = entry?.show;
+        const score = scoreTvMazeShowCandidate(show, details);
+        if (score >= 70 && (!bestCandidate || score > bestCandidate.score)) {
+          bestCandidate = { id: Number(show.id), show, score, matchedBy: "name" };
+        }
+      }
+      if (bestCandidate && bestCandidate.score >= 100) break;
+    }
+    if (bestCandidate) return bestCandidate;
+  }
+
+  return null;
+}
+
+export async function fetchTvMazeSeriesVideos({
+  imdbId = null,
+  tvdbId = null,
+  baseContentId = null,
+  details = null,
+  cacheTtl = 900,
+  lookupCacheTtl = TVMAZE_LOOKUP_CACHE_TTL,
+  fetchImpl = fetch,
+  timeoutMs = 2500,
+  sleepImpl = defaultSleep,
+  includeMeta = false
+} = {}) {
+  const effectiveBaseId =
+    (typeof imdbId === "string" && /^tt\d{1,12}$/i.test(imdbId))
+      ? imdbId
+      : baseContentId;
+  if (!effectiveBaseId) return null;
+
+  try {
+    const found = await lookupTvMazeShow({
+      imdbId,
+      tvdbId,
+      details,
+      lookupCacheTtl,
+      fetchImpl,
+      timeoutMs,
+      sleepImpl
+    });
+    if (!found?.id) return null;
+
+    const rawEpisodes = await fetchTvMazeJson(
+      `https://api.tvmaze.com/shows/${found.id}/episodes?specials=1`,
+      { cacheTtl, fetchImpl, timeoutMs, sleepImpl }
+    );
+    const videos = normalizeTvMazeEpisodes(rawEpisodes, effectiveBaseId);
+    if (videos.length === 0) return null;
+
+    if (includeMeta) {
+      return { videos, show: found.show, matchedBy: found.matchedBy, showId: found.id };
+    }
+    return videos;
+  } catch {
+    return null;
+  }
+}
+
 export function isTvMazeRescueBetter(tvMazeVideos, currentVideos) {
   if (!Array.isArray(tvMazeVideos) || tvMazeVideos.length === 0) return false;
   const tvMazeReg = tvMazeVideos.filter(
@@ -104,66 +423,4 @@ export function isTvMazeRescueBetter(tvMazeVideos, currentVideos) {
     : 0;
 
   return tvMazeReg > currentReg;
-}
-
-async function lookupTvMazeShowId({ imdbId, tvdbId, cacheTtl, fetchImpl, timeoutMs }) {
-  const lookups = [];
-  if (typeof imdbId === "string" && /^tt\d{1,12}$/i.test(imdbId)) {
-    lookups.push(`https://api.tvmaze.com/lookup/shows?imdb=${encodeURIComponent(imdbId)}`);
-  }
-  const numTvdb = Number(tvdbId);
-  if (Number.isInteger(numTvdb) && numTvdb > 0) {
-    lookups.push(`https://api.tvmaze.com/lookup/shows?thetvdb=${numTvdb}`);
-  }
-
-  for (const url of lookups) {
-    try {
-      const res = await fetchImpl(url, {
-        signal: AbortSignal.timeout(timeoutMs),
-        cf: { cacheTtl, cacheEverything: true }
-      });
-      if (!res?.ok) continue;
-      const show = await res.json();
-      if (Number.isInteger(Number(show?.id)) && Number(show.id) > 0) {
-        return Number(show.id);
-      }
-    } catch {
-      // Try next identifier silently
-    }
-  }
-  return null;
-}
-
-export async function fetchTvMazeSeriesVideos({
-  imdbId = null,
-  tvdbId = null,
-  baseContentId = null,
-  cacheTtl = 900,
-  fetchImpl = fetch,
-  timeoutMs = 2500
-} = {}) {
-  const effectiveBaseId =
-    (typeof imdbId === "string" && /^tt\d{1,12}$/i.test(imdbId))
-      ? imdbId
-      : baseContentId;
-  if (!effectiveBaseId) return null;
-
-  try {
-    const showId = await lookupTvMazeShowId({ imdbId, tvdbId, cacheTtl, fetchImpl, timeoutMs });
-    if (!showId) return null;
-
-    const res = await fetchImpl(
-      `https://api.tvmaze.com/shows/${showId}/episodes`,
-      {
-        signal: AbortSignal.timeout(timeoutMs),
-        cf: { cacheTtl, cacheEverything: true }
-      }
-    );
-    if (!res?.ok) return null;
-    const rawEpisodes = await res.json();
-    const videos = normalizeTvMazeEpisodes(rawEpisodes, effectiveBaseId);
-    return videos.length > 0 ? videos : null;
-  } catch {
-    return null;
-  }
 }

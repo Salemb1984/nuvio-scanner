@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.4.3 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.8 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -24,7 +24,8 @@ import {
   GUARANTEED_OSCAR_IDS
 } from "./src/shared/constants.mjs";
 import { fetchCinemetaSeriesVideos, isCinemetaVideoListComplete, filterPhantomFutureEpisodes, applyEarlyEpisodeMarks } from "./src/shared/cinemeta-client.mjs";
-import { shouldRescueEpisodesWithTvMaze, isTvMazeRescueBetter, fetchTvMazeSeriesVideos } from "./src/shared/tvmaze-client.mjs";
+import { shouldRescueEpisodesWithTvMaze, fetchTvMazeSeriesVideos } from "./src/shared/tvmaze-client.mjs";
+import { mergeTvMazeRescueVideos } from "./src/shared/episode-resolver.mjs";
 import { CINEMETA_SNAPSHOT_KEY, shouldFetchCinemetaForSeriesBadge, buildCinemetaSeriesOverlay } from "./src/shared/cinemeta-series.mjs";
 
 import {
@@ -558,16 +559,27 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
   }
 
   if (shouldRescueEpisodesWithTvMaze(videos, details, todayStr, { imdbId, tvdbId })) {
-    const tvMazeVideos = await fetchTvMazeSeriesVideos({
+    const tvMazeRes = await fetchTvMazeSeriesVideos({
       imdbId,
       tvdbId,
       baseContentId: imdbId || baseContentId,
-      cacheTtl
+      details,
+      cacheTtl,
+      includeMeta: true
     });
-    if (isTvMazeRescueBetter(tvMazeVideos, videos)) {
-      const sanitizedTvMaze = filterPhantomFutureEpisodes(tvMazeVideos, details, todayStr);
-      seasonSnapshot?.set(CINEMETA_SNAPSHOT_KEY, sanitizedTvMaze);
-      return sanitizedTvMaze;
+    if (tvMazeRes?.videos?.length) {
+      const merged = mergeTvMazeRescueVideos({
+        currentVideos: videos,
+        tvMazeVideos: tvMazeRes.videos,
+        details,
+        todayStr,
+        tvMazeShow: tvMazeRes.show,
+        matchedBy: tvMazeRes.matchedBy
+      });
+      if (merged.rescued) {
+        seasonSnapshot?.set(CINEMETA_SNAPSHOT_KEY, merged.videos);
+        return merged.videos;
+      }
     }
   }
 

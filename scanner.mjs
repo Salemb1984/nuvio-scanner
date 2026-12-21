@@ -39,6 +39,48 @@ import {
   validateSeriesLock,
   validateAwardsDoc
 } from "./src/shared/kv-schema.mjs";
+import {
+  fetchCinemetaSeriesVideos,
+  shouldFetchCinemetaForSeriesBadge,
+  createPriorSeasonPurgeController,
+  buildCinemetaSeriesOverlay
+} from "./src/shared/cinemeta-series.mjs";
+import { fetchTvMazeSeriesVideos } from "./src/shared/tvmaze-client.mjs";
+import { buildSeasonDataFromVideos } from "./src/shared/episode-resolver.mjs";
+
+const cinemetaSeriesVideosCache = new Map();
+async function getCachedCinemetaSeriesVideos(imdbId) {
+  if (!imdbId || !/^tt\d{1,12}$/i.test(imdbId)) return null;
+  if (cinemetaSeriesVideosCache.has(imdbId)) return cinemetaSeriesVideosCache.get(imdbId);
+  const videos = await fetchCinemetaSeriesVideos(imdbId, 900);
+  cinemetaSeriesVideosCache.set(imdbId, videos);
+  return videos;
+}
+
+const tvMazeSeriesVideosCache = new Map();
+async function getCachedTvMazeSeasonData(details, seasonNumber) {
+  if (!details || !Number.isInteger(seasonNumber) || seasonNumber <= 0) return null;
+  const imdbId = details.external_ids?.imdb_id || null;
+  const tvdbId = details.external_ids?.tvdb_id || null;
+  const cacheKey = imdbId || (tvdbId ? `tvdb:${tvdbId}` : `tmdb:${details.id || ""}`);
+  if (!cacheKey || cacheKey === "tmdb:") return null;
+  let videos;
+  if (tvMazeSeriesVideosCache.has(cacheKey)) {
+    videos = tvMazeSeriesVideosCache.get(cacheKey);
+  } else {
+    const res = await fetchTvMazeSeriesVideos({
+      imdbId,
+      tvdbId,
+      baseContentId: imdbId || `tmdb:${details.id}`,
+      details,
+      cacheTtl: 900,
+      includeMeta: true
+    });
+    videos = res?.videos || null;
+    tvMazeSeriesVideosCache.set(cacheKey, videos);
+  }
+  return buildSeasonDataFromVideos(videos, seasonNumber);
+}
 
 /**
  * Nuvio Ultimate Cinematic Pro — External Scanner v9.4.3 (Modular Production Build)
@@ -1298,7 +1340,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
 }
 
 async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now, todayStr, discovered = true) {
-  const details = await fetchJsonSafe(
+  let details = await fetchJsonSafe(
     `https://api.themoviedb.org/3/tv/${tvId}?api_key=${ENV.TMDB_API_KEY}&language=en-US&append_to_response=external_ids,alternative_titles,translations`
   );
   if (!details || !details.id || String(details.id) !== String(tvId)) {
@@ -1306,6 +1348,12 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
     return;
   }
 
+  let cinemetaOverlay = null;
+  if (shouldFetchCinemetaForSeriesBadge(details)) {
+    const cinemetaVideos = await getCachedCinemetaSeriesVideos(details.external_ids?.imdb_id);
+    cinemetaOverlay = buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr);
+    if (cinemetaOverlay) details = cinemetaOverlay.details;
+  }
   const lastEp = details.last_episode_to_air;
   const nextEp = details.next_episode_to_air;
   const activeSeason = Math.max(1, Number(nextEp?.season_number || lastEp?.season_number || 1));
@@ -1313,9 +1361,14 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
   const existingLock = existingLockMap.get(fullKey) || null;
 
   const priorSeasonKeys = (lockedSeriesKeysByTvId.get(String(tvId)) || []).filter((k) => k !== fullKey);
-  for (const staleKey of priorSeasonKeys) {
-    if (await kvDelete(staleKey)) stats.purgedLegacyLocks++;
-  }
+  const lockTransition = createPriorSeasonPurgeController({
+    cinemetaOverlay,
+    existingLock,
+    priorSeasonKeys,
+    kvDelete,
+    onPurged: () => { stats.purgedLegacyLocks++; }
+  });
+  await lockTransition.purgeIfImmediate();
 
   if (
     EXCLUDED_INDIAN_LANGS.has(details.original_language) ||
@@ -1329,6 +1382,7 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
       if (await kvDelete(fullKey)) { stats.purgedStaleLocks++; liveActiveSeriesLocks.delete(`${tvId}:${activeSeason}`); }
       else stats.processingErrors++;
     }
+    await lockTransition.purgeNow();
     return;
   }
 
@@ -1341,13 +1395,26 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
     return;
   }
 
-  const seasonData = await fetchJsonSafe(
+  let seasonData = cinemetaOverlay?.seasonSnapshot?.get(activeSeason) || await fetchJsonSafe(
     `https://api.themoviedb.org/3/tv/${tvId}/season/${activeSeason}?api_key=${ENV.TMDB_API_KEY}&language=en-US`
   );
+  if (!seasonData || !Array.isArray(seasonData.episodes) || seasonData.episodes.length <= 1) {
+    const tvMazeSeason = await getCachedTvMazeSeasonData(details, activeSeason);
+    if (tvMazeSeason && tvMazeSeason.episodes.length > (seasonData?.episodes?.length || 0)) {
+      seasonData = tvMazeSeason;
+    }
+  }
   if (!seasonData || !Array.isArray(seasonData.episodes) || seasonData.episodes.length === 0) {
     stats.seriesSkippedMetadata++;
     return;
   }
+  const snapFailureStats = () => Object.entries(stats)
+    .filter(([k, v]) => typeof v === "number" && /err|fail|transient|skip|incomplete/i.test(k))
+    .map(([k, v]) => `${k}:${v}`)
+    .join("|");
+  const failSnapBefore = snapFailureStats();
+  let hadProcessErr = false;
+  try {
 
   const maxFutureStr = releaseDay(now.getTime() + MAX_FUTURE_DAYS_SERIES * 86400000);
   const future = new Map();
@@ -1566,6 +1633,16 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
       console.log(`[LOCKED SERIES] ${details.name} S${activeSeason} (${imdbId}) => ${label}${DEBUG_LOGS ? " | " + firstSample : ""}`);
     }
   }
+  } catch (err) {
+    hadProcessErr = true;
+    throw err;
+  } finally {
+    await lockTransition.finalizeAfterSeasonCheck({
+      seasonFetched: true,
+      savedNewLock: liveActiveSeriesLocks.has(`${tvId}:${activeSeason}`),
+      cleanCompletion: !hadProcessErr && snapFailureStats() === failSnapBefore
+    });
+  }
 }
 
 // -------------------- Daily Awards Sync & Pre-Built Core Catalogs --------------------
@@ -1718,6 +1795,12 @@ function computeMovieBadgeForPrebuilt(details, awardsDb, activeMovieLocks, now, 
 }
 
 async function computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonCache, now, todayStr) {
+  let cinemetaOverlay = null;
+  if (shouldFetchCinemetaForSeriesBadge(details)) {
+    const cinemetaVideos = await getCachedCinemetaSeriesVideos(details.external_ids?.imdb_id);
+    cinemetaOverlay = buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr);
+    if (cinemetaOverlay) details = cinemetaOverlay.details;
+  }
   const maxLeakCheckDate = releaseDay(now.getTime() + MAX_FUTURE_DAYS_SERIES * 86400000);
   const firstAirStr = details.first_air_date || "";
   const lastAirStr = details.last_air_date || "";
@@ -1748,13 +1831,21 @@ async function computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonC
   let seasonData = null;
   if (needsSeason) {
     const sk = `${details.id}:${activeSeason}`;
-    if (seasonCache.has(sk)) {
+    if (cinemetaOverlay?.seasonSnapshot?.has(activeSeason)) {
+      seasonData = cinemetaOverlay.seasonSnapshot.get(activeSeason);
+    } else if (seasonCache.has(sk)) {
       seasonData = seasonCache.get(sk);
     } else {
       seasonData = await fetchJsonSafe(
         `https://api.themoviedb.org/3/tv/${details.id}/season/${activeSeason}?api_key=${ENV.TMDB_API_KEY}&language=en-US`,
         TMDB_TIMEOUT_MS, 1
       );
+      if (!seasonData || !Array.isArray(seasonData.episodes) || seasonData.episodes.length <= 1) {
+        const tvMazePrebuilt = await getCachedTvMazeSeasonData(details, activeSeason);
+        if (tvMazePrebuilt && tvMazePrebuilt.episodes.length > (seasonData?.episodes?.length || 0)) {
+          seasonData = tvMazePrebuilt;
+        }
+      }
       seasonCache.set(sk, seasonData);
     }
   }
