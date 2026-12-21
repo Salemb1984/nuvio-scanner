@@ -24,6 +24,7 @@ import {
   GUARANTEED_OSCAR_IDS
 } from "./src/shared/constants.mjs";
 import { fetchCinemetaSeriesVideos, applyEarlyEpisodeMarks } from "./src/worker/cinemeta-videos.mjs";
+import { CINEMETA_SNAPSHOT_KEY, shouldFetchCinemetaForSeriesBadge, buildCinemetaSeriesOverlay } from "./src/shared/cinemeta-series.mjs";
 
 import {
   safeDecode,
@@ -542,6 +543,7 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
     const hasTmdbRegular = Array.isArray(details?.seasons) && details.seasons.some((s) => Number(s.season_number) > 0 && Number(s.episode_count) > 0);
     const cinemetaHasRegular = Array.isArray(cinemetaVideos) && cinemetaVideos.some((v) => v.season > 0);
     if (Array.isArray(cinemetaVideos) && cinemetaVideos.length > 0 && (!hasTmdbRegular || cinemetaHasRegular)) {
+      seasonSnapshot?.set(CINEMETA_SNAPSHOT_KEY, cinemetaVideos);
       return cinemetaVideos;
     }
   }
@@ -1993,6 +1995,17 @@ function markEarlyVideos(videos, status, options = {}) {
 async function determineSeriesStatus(details, apiKey, env, seasonSnapshot, health = null) {
   const now = new Date();
   const todayStr = releaseDay(now);
+  let cinemetaVideos = seasonSnapshot?.get?.(CINEMETA_SNAPSHOT_KEY) || null;
+  if (!cinemetaVideos && shouldFetchCinemetaForSeriesBadge(details)) {
+    cinemetaVideos = await fetchCinemetaSeriesVideos(details.external_ids.imdb_id, 900);
+  }
+  if (cinemetaVideos) {
+    const overlay = buildCinemetaSeriesOverlay(details, cinemetaVideos, todayStr);
+    if (overlay) {
+      details = overlay.details;
+      seasonSnapshot = overlay.seasonSnapshot;
+    }
+  }
   const maxLeakCheckDate = releaseDay(now.getTime() + 30 * 24 * 60 * 60 * 1000);
   const firstAirStr = details.first_air_date || "";
   const lastAirStr = details.last_air_date || "";
