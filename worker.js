@@ -23,6 +23,7 @@ import {
   EXCLUDED_TODAY_TV_GENRES,
   GUARANTEED_OSCAR_IDS
 } from "./src/shared/constants.mjs";
+import { fetchCinemetaSeriesVideos, applyEarlyEpisodeMarks } from "./src/worker/cinemeta-videos.mjs";
 
 import {
   safeDecode,
@@ -532,6 +533,19 @@ async function getSeasonEarlyLockDirect(env, tvId, season, health = null) {
 }
 
 async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnapshot, health = null) {
+  const imdbId = baseContentId?.startsWith("tt")
+    ? baseContentId
+    : (details?.external_ids?.imdb_id || null);
+  if (imdbId) {
+    const cinemetaEnded = details?.status === "Ended" || details?.status === "Canceled";
+    const cinemetaVideos = await fetchCinemetaSeriesVideos(imdbId, cinemetaEnded ? 86400 : 900);
+    const hasTmdbRegular = Array.isArray(details?.seasons) && details.seasons.some((s) => Number(s.season_number) > 0 && Number(s.episode_count) > 0);
+    const cinemetaHasRegular = Array.isArray(cinemetaVideos) && cinemetaVideos.some((v) => v.season > 0);
+    if (Array.isArray(cinemetaVideos) && cinemetaVideos.length > 0 && (!hasTmdbRegular || cinemetaHasRegular)) {
+      return cinemetaVideos;
+    }
+  }
+
   if (!details?.id || !Array.isArray(details.seasons) || !apiKey) return [];
 
   const specialsSeason = details.seasons.find(
@@ -959,7 +973,11 @@ const nuvioOriginal = {
       if (isMovie && Boolean(status?.needsMovieCheck)) {
         ctx?.waitUntil?.(requestMovieCheck(env, cache, workerOrigin, details));
       }
-      if (!statusFailed) markEarlyVideos(videos, status);
+      const tmdbRegularSeasons = !isMovie && Array.isArray(details?.seasons)
+        ? details.seasons.filter((s) => Number(s.season_number) > 0 && Number(s.episode_count) > 0)
+        : [];
+      const tmdbMergedSingleSeason = tmdbRegularSeasons.length === 1 && Number(tmdbRegularSeasons[0].season_number) === 1;
+      if (!statusFailed) markEarlyVideos(videos, status, { tmdbMergedSingleSeason });
 
       // Keep valid non-early badges even if a secondary check (KV/season) had a transient error.
       const directPosterUrl = details.poster_path
@@ -1968,15 +1986,8 @@ function buildLiveLockedSeriesStatus(lock, details, season, seasonData, today, n
   };
 }
 
-function markEarlyVideos(videos, status) {
-  if (!status?.earlyEpisodes?.length) return;
-  const known = new Set(status.earlyEpisodes);
-  for (const v of videos) {
-    if (v.season !== status.season || !known.has(v.episode)) continue;
-    v.title = "نسخة مبكرة • " + v.title;
-    v.overview = "رُصد مصدر مطابق قبل موعد العرض الرسمي. " + (v.overview || "");
-    v.earlySource = true;
-  }
+function markEarlyVideos(videos, status, options = {}) {
+  return applyEarlyEpisodeMarks(videos, status, options);
 }
 
 async function determineSeriesStatus(details, apiKey, env, seasonSnapshot, health = null) {

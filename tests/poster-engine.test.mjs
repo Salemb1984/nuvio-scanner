@@ -71,10 +71,10 @@ test("kPack / kUnpack roundtrip and kURL conversion for iPad JPEG URLs", () => {
   assert.equal(decodeURIComponent(unpacked[3]), "متوفر");
   assert.equal(unpacked[4], "342");
 
-  const svgUrl = "https://nuvio.example/art3/poster12345.jpg/059669/" + encodeURIComponent("متوفر") + ".svg?r=9.4.3";
+  const svgUrl = "https://nuvio.example/art3/poster12345.jpg/059669/" + encodeURIComponent("متوفر") + ".svg?r=9.4.4";
   const converted = kURL(svgUrl, "jpeg", "https://nuvio.example", {});
   assert.ok(converted.startsWith("https://nuvio.example/p11/342/059669/"));
-  assert.ok(converted.endsWith("/poster12345.jpg?r=9.4.3"));
+  assert.ok(converted.endsWith("/poster12345.jpg?r=9.4.4"));
 });
 
 test("kRead / kFlatten cleanly reject truncated, non-JPEG, and malformed bytes", () => {
