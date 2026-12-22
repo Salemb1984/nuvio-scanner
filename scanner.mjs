@@ -1,3 +1,4 @@
+import { shouldSkipBackupScheduledRun } from "./src/shared/cron-guard.mjs";
 import { pathToFileURL } from "node:url";
 import {
   SCANNER_VERSION,
@@ -2213,6 +2214,15 @@ async function main() {
   const todayStr = releaseDay(now);
 
   console.log(`=== Nuvio Scanner v${SCANNER_VERSION} (Hysteresis 2/3 | strict-v12 / seq-v13) ===`);
+
+  if (process.env.GITHUB_EVENT_NAME === "schedule" && process.env.FORCE_SCAN !== "true") {
+    const recentHb = await kvGetJson(`${LOCK_NAMESPACE}:scanner:heartbeat`).catch(() => null);
+    const skipCheck = shouldSkipBackupScheduledRun(recentHb, startMs, { eventName: process.env.GITHUB_EVENT_NAME });
+    if (skipCheck.skip) {
+      console.log(`[BACKUP-GUARD] ${skipCheck.reason} — skipping redundant GitHub scheduled scan.`);
+      return;
+    }
+  }
 
   const manifestCheck = await fetchJsonSafe(`${AIO_BASE_URL}/manifest.json`, 15000, 1);
   if (!manifestCheck?.id) {

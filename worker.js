@@ -1,8 +1,10 @@
-// Nuvio Ultimate Cinematic Pro 9.4.12 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.13 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
-import { handleScheduledCron } from "./src/worker/cron-dispatcher.mjs";
+import { handleScheduledCron, CRON_STATE_KV_KEY, buildCronStatusReport } from "./src/worker/cron-dispatcher.mjs";
+import { computeMergedEpisodesCacheTtl, readMergedVideosEdgeCache, writeMergedVideosEdgeCache } from "./src/worker/series-cache.mjs";
+import { buildSeriesDiagnosticReport } from "./src/worker/series-debug.mjs";
 import {
   ADDON_VERSION,
   RENDER_VERSION,
@@ -544,8 +546,19 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
   const isEnded = details?.status === "Ended" || details?.status === "Canceled";
   const cacheTtl = isEnded ? 86400 : 900;
   const todayStr = releaseDay(new Date());
+  const edgeCache = typeof caches !== "undefined" ? caches.default : null;
+  const edgeCacheKey = details?.id ? `${details.id}:${imdbId || baseContentId}:${todayStr}` : null;
+  const cachedMerged = await readMergedVideosEdgeCache(edgeCache, edgeCacheKey);
+  if (cachedMerged?.videos?.length) {
+    if (cachedMerged.usedCinemeta) seasonSnapshot?.set(CINEMETA_SNAPSHOT_KEY, cachedMerged.videos);
+    if (cachedMerged.activeSeasonData?.season_number) {
+      seasonSnapshot?.set(cachedMerged.activeSeasonData.season_number, cachedMerged.activeSeasonData);
+    }
+    return cachedMerged.videos;
+  }
 
   let videos = null;
+  let supplementedSeasonData = null;
   let usedCinemeta = false;
   if (imdbId) {
     const cinemetaVideos = await fetchCinemetaSeriesVideos(imdbId, cacheTtl);
@@ -567,10 +580,11 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
     if (tmdbGap?.needsTmdb && Number.isInteger(tmdbGap.seasonNumber) && tmdbGap.seasonNumber > 0) {
       const sData = await fetchTmdbJsonSafe(
         `https://api.themoviedb.org/3/tv/${details.id}/season/${tmdbGap.seasonNumber}?api_key=${apiKey}&language=en-US`,
-        cacheTtl, 4500, 1, health
+        cacheTtl, 3000, 1, health
       );
       if (sData && Array.isArray(sData.episodes) && sData.episodes.length > 0) {
         const seasonNum = Number(sData.season_number || tmdbGap.seasonNumber);
+        supplementedSeasonData = sData;
         seasonSnapshot?.set(seasonNum, sData);
         const tmdbSeasonVideos = sData.episodes
           .filter((ep) => Number.isInteger(Number(ep?.episode_number)) && Number(ep.episode_number) > 0)
@@ -632,6 +646,10 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
     }
   }
 
+  if (Array.isArray(videos) && videos.length > 0 && edgeCache && edgeCacheKey) {
+    const mergedTtl = computeMergedEpisodesCacheTtl(videos, details, todayStr);
+    await writeMergedVideosEdgeCache(edgeCache, edgeCacheKey, { videos, usedCinemeta, activeSeasonData: supplementedSeasonData }, mergedTtl);
+  }
   return videos;
 }
 
@@ -761,6 +779,29 @@ const nuvioOriginal = {
     }
 
     if (/^\/art[123]\//.test(url.pathname)) return serveArt(url,env,ctx);
+    const debugSeriesMatch = path.match(/^\/debug\/series\/([^/]+)$/);
+    if (debugSeriesMatch) {
+      headers["Cache-Control"] = "private, no-store";
+      if (!cfg.statusKey) {
+        return new Response(JSON.stringify({ error: "Forbidden: STATUS_KEY is mandatory." }), { status: 403, headers });
+      }
+      const providedHeaderKey =
+        (request.headers.get("X-Status-Key") || "").trim() ||
+        (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
+      const providedQueryKey = cfg.allowQueryStatusKey ? (url.searchParams.get("key") || "").trim() : "";
+      if (!timingSafeEqualStr(providedHeaderKey, cfg.statusKey) && !timingSafeEqualStr(providedQueryKey, cfg.statusKey)) {
+        return new Response(JSON.stringify({ error: "Unauthorized: Invalid status key" }), { status: 401, headers });
+      }
+      const apiKey = env.TMDB_API_KEY;
+      if (!apiKey) return new Response(JSON.stringify({ error: "Missing TMDB_API_KEY" }), { status: 500, headers });
+      const diag = await buildSeriesDiagnosticReport({
+        rawId: decodeURIComponent(debugSeriesMatch[1]),
+        apiKey,
+        fetchTmdbJson: (u, ttl, to, r) => fetchTmdbJsonSafe(u, ttl, to, r)
+      });
+      return new Response(JSON.stringify(diag.ok ? diag.report : { error: diag.error }, null, 2), { status: diag.status, headers });
+    }
+
     if (path === "/status" || path === "/health") {
       headers["Cache-Control"] = "private, no-store";
       if (!cfg.statusKey) {
@@ -825,10 +866,11 @@ const nuvioOriginal = {
         return null;
       };
 
-      const [scannerHeartbeat, prebuiltDoc, awardsDoc, sourceHealth] = await Promise.all([
+      const [scannerHeartbeat, prebuiltDoc, awardsDoc, cronStateDoc, sourceHealth] = await Promise.all([
         readScannerHeartbeat(),
         readKvMeta(PREBUILT_KV_KEY),
         readKvMeta(AWARDS_KV_KEY),
+        readKvMeta(CRON_STATE_KV_KEY),
         Promise.all(
           earlySources.map(async (src) => {
             const t0 = Date.now();
@@ -966,7 +1008,8 @@ const nuvioOriginal = {
       const cleanId = safeDecode(rawIdSeg).trim();
 
       if (!["movie", "series"].includes(mediaType) || ! /^(?:tt\d{1,12}|tmdb:\d{1,12})(?::\d{1,5}:\d{1,5})?$/.test(cleanId)) {
-        return new Response(JSON.stringify({ meta: null }), { headers });
+        return new Response(JSON.stringify({
+        cronStatus: buildCronStatusReport(cronStateDoc, scannerHeartbeat, env), meta: null }), { headers });
       }
 
       const health = {failed:false};

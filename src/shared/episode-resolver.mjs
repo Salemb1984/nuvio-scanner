@@ -99,6 +99,87 @@ function extractBaseContentId(videos, fallbackId = null) {
   return fallbackId;
 }
 
+export function detectSeasonDistributionConflict(currentVideos, details = null, candidateVideos = null) {
+  const curReg = Array.isArray(currentVideos) ? currentVideos.filter(isRegularEpisode) : [];
+  if (curReg.length === 0) return { conflict: false, reason: null };
+
+  const curCounts = new Map();
+  let curMaxSeason = 0;
+  for (const v of curReg) {
+    curCounts.set(v.season, (curCounts.get(v.season) || 0) + 1);
+    if (v.season > curMaxSeason) curMaxSeason = v.season;
+  }
+
+  if (details && Array.isArray(details.seasons)) {
+    const tmdbCounts = new Map();
+    let tmdbMaxSeason = 0;
+    for (const s of details.seasons) {
+      const sn = Number(s?.season_number || 0);
+      const ec = Number(s?.episode_count || 0);
+      if (sn > 0 && ec > 0) {
+        tmdbCounts.set(sn, ec);
+        if (sn > tmdbMaxSeason) tmdbMaxSeason = sn;
+      }
+    }
+    if (tmdbCounts.size > 0) {
+      if (curMaxSeason > tmdbMaxSeason) return { conflict: true, reason: "more_seasons_than_tmdb" };
+      let overflowSeason = null;
+      let underflowSeason = null;
+      for (const [sn, cCount] of curCounts.entries()) {
+        if (tmdbCounts.has(sn) && cCount > tmdbCounts.get(sn)) overflowSeason = sn;
+      }
+      for (const [sn, tCount] of tmdbCounts.entries()) {
+        if ((curCounts.get(sn) || 0) < tCount) underflowSeason = sn;
+      }
+      if (overflowSeason !== null && underflowSeason !== null) {
+        return { conflict: true, reason: `season_count_shift_tmdb:S${overflowSeason}` };
+      }
+    }
+  }
+
+  const candReg = Array.isArray(candidateVideos) ? candidateVideos.filter(isRegularEpisode) : [];
+  if (candReg.length > 0 && curCounts.size >= 2) {
+    const candCounts = new Map();
+    for (const v of candReg) candCounts.set(v.season, (candCounts.get(v.season) || 0) + 1);
+    if (candCounts.size >= 2) {
+      let overflowSeason = null;
+      let underflowSeason = null;
+      for (const [sn, cCount] of curCounts.entries()) {
+        if (candCounts.has(sn) && cCount > candCounts.get(sn)) overflowSeason = sn;
+      }
+      for (const [sn, caCount] of candCounts.entries()) {
+        if ((curCounts.get(sn) || 0) < caCount) underflowSeason = sn;
+      }
+      if (overflowSeason !== null && underflowSeason !== null) {
+        return { conflict: true, reason: `season_count_shift_candidate:S${overflowSeason}` };
+      }
+    }
+  }
+  return { conflict: false, reason: null };
+}
+
+export function isCrossSeasonDateDuplicate(candidate, existingList) {
+  if (!candidate || !Array.isArray(existingList)) return false;
+  const candDate = extractIsoDate(candidate.released || candidate.air_date);
+  if (!candDate || !Number.isInteger(candidate.season)) return false;
+  const candRawTitle = candidate.title ?? candidate.name ?? "";
+  const candEpNum = candidate.episode ?? candidate.episode_number ?? null;
+  const candGeneric = isGenericEpisodeTitle(candRawTitle, candEpNum);
+  const candTitle = normalizeTitleForMatch(candRawTitle);
+
+  for (const ex of existingList) {
+    if (!ex || !Number.isInteger(ex.season) || ex.season === candidate.season) continue;
+    const exDate = extractIsoDate(ex.released || ex.air_date);
+    if (!exDate || exDate !== candDate) continue;
+    const exRawTitle = ex.title ?? ex.name ?? "";
+    const exEpNum = ex.episode ?? ex.episode_number ?? null;
+    if (candGeneric || isGenericEpisodeTitle(exRawTitle, exEpNum)) return true;
+    const exTitle = normalizeTitleForMatch(exRawTitle);
+    if (candTitle && exTitle && (candTitle === exTitle || titleTokenSimilarity(candTitle, exTitle) >= 0.6)) return true;
+  }
+  return false;
+}
+
 export function findActiveSeasonNeedingSupplement(videos, details, todayStr = null) {
   if (!details || typeof details !== "object") return null;
   const regVideos = Array.isArray(videos) ? videos.filter(isRegularEpisode) : [];
@@ -136,7 +217,8 @@ export function findActiveSeasonNeedingSupplement(videos, details, todayStr = nu
     }
   }
 
-  const seasonSplitDiffers = maxVideoSeason > 0 && maxTmdbSeason > 0 && maxVideoSeason > maxTmdbSeason;
+  const distCheck = detectSeasonDistributionConflict(regVideos, details);
+  const seasonSplitDiffers = distCheck.conflict || (maxVideoSeason > 0 && maxTmdbSeason > 0 && maxVideoSeason > maxTmdbSeason);
   const isEnded = details.status === "Ended" || details.status === "Canceled";
 
   if (!seasonSplitDiffers) {
@@ -172,7 +254,7 @@ export function findActiveSeasonNeedingSupplement(videos, details, todayStr = nu
 
   if (!isEnded && todayStr && latestAirDate && !hasFutureEp) {
     const ageDays = daysBetweenIsoDates(todayStr, latestAirDate);
-    if (ageDays >= 8 && ageDays <= 120) {
+    if (ageDays >= 8 && ageDays <= 35) {
       return {
         seasonNumber: activeSeason,
         reason: "ongoing_stale_season",
@@ -279,6 +361,11 @@ export function mergeTvMazeRescueVideos({
     };
   }
 
+  const distConflict = detectSeasonDistributionConflict(currentReg, details, tvMazeReg);
+  if (distConflict.conflict) {
+    return { videos: safeCurrent, rescued: false, addedCount: 0, enrichedCount: 0, addedSpecials: 0, reason: distConflict.reason };
+  }
+
   const currentMap = new Map();
   for (const ep of currentReg) {
     currentMap.set(`${ep.season}:${ep.episode}`, { ...ep });
@@ -317,7 +404,7 @@ export function mergeTvMazeRescueVideos({
     const key = `${tvEp.season}:${tvEp.episode}`;
     const curEp = currentMap.get(key);
     if (!curEp) {
-      if (!isDuplicateEpisodeByTitleAndDate(tvEp, existingValues)) {
+      if (!isDuplicateEpisodeByTitleAndDate(tvEp, existingValues) && !isCrossSeasonDateDuplicate(tvEp, existingValues)) {
         tvMazeNewEpisodes.push({ ...tvEp });
       }
       continue;
@@ -455,7 +542,7 @@ export function shouldScannerRescueSeasonWithTvMaze(seasonData, details, activeS
 
   if (!isEnded && todayStr && latestSeasonDate && !hasFutureEp) {
     const ageDays = daysBetweenIsoDates(todayStr, latestSeasonDate);
-    if (ageDays >= 8 && ageDays <= 120) return true;
+    if (ageDays >= 8 && ageDays <= 35) return true;
   }
 
   return false;
