@@ -27,18 +27,19 @@ test("production wiring: scanner.mjs uses lock controller, TVMaze IMDb rescue, a
 test("production wiring: worker.js uses Unified Episode Resolver and preserves STATIC_ADDON_ID", () => {
   const workerSrc = fs.readFileSync("worker.js", "utf8");
   assert.ok(workerSrc.includes("mergeTvMazeRescueVideos"), "worker.js must use mergeTvMazeRescueVideos");
+  assert.ok(workerSrc.includes("findActiveSeasonNeedingSupplement"), "worker.js must supplement incomplete/stale active seasons");
   assert.ok(workerSrc.includes("isCinemetaVideoListComplete"), "worker.js must enforce Cinemeta completeness gate");
   assert.ok(typeof STATIC_ADDON_ID === "string" && STATIC_ADDON_ID.length > 0);
 });
 
-test("project housekeeping: versions synced to 9.4.10, npm run check covers shared modules, and TVMaze attribution is present", () => {
-  assert.equal(ADDON_VERSION, "9.4.10");
-  assert.equal(RENDER_VERSION, "9.4.10");
-  assert.equal(SCANNER_VERSION, "9.4.10");
+test("project housekeeping: versions synced to 9.4.11, npm run check covers shared modules, and TVMaze attribution is present", () => {
+  assert.equal(ADDON_VERSION, "9.4.11");
+  assert.equal(RENDER_VERSION, "9.4.11");
+  assert.equal(SCANNER_VERSION, "9.4.11");
   assert.ok(DATA_SOURCES_ATTRIBUTION.some((s) => s.name === "TVMaze" && s.url.includes("tvmaze.com")));
 
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-  assert.equal(pkg.version, "9.4.10");
+  assert.equal(pkg.version, "9.4.11");
   for (const mod of [
     "src/shared/cinemeta-client.mjs",
     "src/shared/cinemeta-series.mjs",
@@ -51,8 +52,8 @@ test("project housekeeping: versions synced to 9.4.10, npm run check covers shar
 
   const workerHead = fs.readFileSync("worker.js", "utf8").split("\n").slice(0, 5).join("\n");
   const readmeText = fs.readFileSync("README.md", "utf8");
-  assert.ok(workerHead.includes("9.4.10"), "worker.js header should reference 9.4.10");
-  assert.ok(readmeText.split("\n").slice(0, 5).join("\n").includes("9.4.10"), "README.md header should reference 9.4.10");
+  assert.ok(workerHead.includes("9.4.11"), "worker.js header should reference 9.4.11");
+  assert.ok(readmeText.split("\n").slice(0, 5).join("\n").includes("9.4.11"), "README.md header should reference 9.4.11");
   assert.ok(readmeText.includes("https://www.tvmaze.com"), "README.md must include TVMaze attribution URL");
   assert.ok(readmeText.includes("CC BY-SA"), "README.md must mention TVMaze CC BY-SA license");
 

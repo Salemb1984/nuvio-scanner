@@ -6,7 +6,8 @@ import {
   mergeTvMazeRescueVideos,
   buildSeasonDataFromVideos,
   shouldScannerRescueSeasonWithTvMaze,
-  mergeSeasonDataWithTvMaze
+  mergeSeasonDataWithTvMaze,
+  findActiveSeasonNeedingSupplement
 } from "../src/shared/episode-resolver.mjs";
 
 test("mergeSpecialEpisodes keeps distinct same-day specials while deduplicating by tvMazeId, title, or generic same-day match", () => {
@@ -163,4 +164,65 @@ test("shouldScannerRescueSeasonWithTvMaze catches partial gaps (2/8, 3/12) witho
     ),
     false
   );
+});
+
+test("findActiveSeasonNeedingSupplement catches Family Matters S2 scheduled gap, Mehmed S4 staleness, and protects split-season anime", () => {
+  // 1. Family Matters S2: S1 complete (6), S2 has only 2/8 in Cinemeta, S2E3 scheduled on Dec 25
+  const fmVideos = [
+    ...Array.from({ length: 6 }, (_, i) => ({ season: 1, episode: i + 1, released: "2024-12-01T00:00:00.000Z" })),
+    { season: 2, episode: 1, released: "2026-12-18T00:00:00.000Z" },
+    { season: 2, episode: 2, released: "2026-12-18T00:00:00.000Z" }
+  ];
+  const fmDetails = {
+    status: "Returning Series",
+    seasons: [{ season_number: 1, episode_count: 6 }, { season_number: 2, episode_count: 8 }],
+    last_episode_to_air: { season_number: 2, episode_number: 2, air_date: "2026-12-18" },
+    next_episode_to_air: { season_number: 2, episode_number: 3, air_date: "2026-12-25" }
+  };
+  const fmGap = findActiveSeasonNeedingSupplement(fmVideos, fmDetails, "2026-12-22");
+  assert.ok(fmGap);
+  assert.equal(fmGap.seasonNumber, 2);
+  assert.equal(fmGap.needsTmdb, true);
+
+  // 2. Mehmed S4: 4-season ongoing show stuck at S4E11 (14 days old, no future episode)
+  const mehmedVideos = [
+    ...Array.from({ length: 11 }, (_, i) => ({ season: 4, episode: i + 1, released: i === 10 ? "2026-12-08T00:00:00.000Z" : "2026-11-01T00:00:00.000Z" }))
+  ];
+  const mehmedDetails = {
+    status: "Returning Series",
+    seasons: [
+      { season_number: 1, episode_count: 20 },
+      { season_number: 2, episode_count: 30 },
+      { season_number: 3, episode_count: 33 },
+      { season_number: 4, episode_count: 11 }
+    ],
+    last_episode_to_air: { season_number: 4, episode_number: 11, air_date: "2026-12-08" },
+    next_episode_to_air: null
+  };
+  const mehmedGap = findActiveSeasonNeedingSupplement(mehmedVideos, mehmedDetails, "2026-12-22");
+  assert.ok(mehmedGap);
+  assert.equal(mehmedGap.reason, "ongoing_stale_season");
+  assert.equal(mehmedGap.needsTvMaze, true);
+  assert.equal(
+    shouldScannerRescueSeasonWithTvMaze(
+      { episodes: [{ episode_number: 10, air_date: "2026-12-01" }, { episode_number: 11, air_date: "2026-12-08" }] },
+      mehmedDetails,
+      4,
+      "2026-12-22"
+    ),
+    true
+  );
+
+  // 3. Split-season anime protection (Cinemeta S1+S2 vs TMDB flat S1=48): must NOT trigger needsTmdb
+  const animeVideos = [
+    ...Array.from({ length: 24 }, (_, i) => ({ season: 1, episode: i + 1, released: "2024-03-20T00:00:00.000Z" })),
+    ...Array.from({ length: 24 }, (_, i) => ({ season: 2, episode: i + 1, released: "2025-07-04T00:00:00.000Z" }))
+  ];
+  const animeDetails = {
+    status: "Returning Series",
+    seasons: [{ season_number: 1, episode_count: 48 }],
+    last_episode_to_air: { season_number: 1, episode_number: 48, air_date: "2025-07-04" }
+  };
+  const animeGap = findActiveSeasonNeedingSupplement(animeVideos, animeDetails, "2026-12-22");
+  assert.equal(animeGap, null);
 });

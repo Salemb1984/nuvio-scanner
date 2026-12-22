@@ -1,6 +1,6 @@
 {
   "name": "nuvio-ultimate-cinematic-pro",
-  "version": "9.4.10",
+  "version": "9.4.11",
   "private": true,
   "type": "module",
   "description": "Nuvio Ultimate Cinematic Pro — Cloudflare Worker + External Scanner (Single Source of Truth)",

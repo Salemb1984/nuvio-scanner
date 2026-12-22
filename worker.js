@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.4.10 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.11 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -26,7 +26,7 @@ import {
 } from "./src/shared/constants.mjs";
 import { fetchCinemetaSeriesVideos, isCinemetaVideoListComplete, filterPhantomFutureEpisodes, applyEarlyEpisodeMarks } from "./src/shared/cinemeta-client.mjs";
 import { shouldRescueEpisodesWithTvMaze, fetchTvMazeSeriesVideos } from "./src/shared/tvmaze-client.mjs";
-import { mergeTvMazeRescueVideos } from "./src/shared/episode-resolver.mjs";
+import { mergeTvMazeRescueVideos, findActiveSeasonNeedingSupplement } from "./src/shared/episode-resolver.mjs";
 import { CINEMETA_SNAPSHOT_KEY, shouldFetchCinemetaForSeriesBadge, buildCinemetaSeriesOverlay } from "./src/shared/cinemeta-series.mjs";
 
 import {
@@ -546,12 +546,14 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
   const todayStr = releaseDay(new Date());
 
   let videos = null;
+  let usedCinemeta = false;
   if (imdbId) {
     const cinemetaVideos = await fetchCinemetaSeriesVideos(imdbId, cacheTtl);
     if (isCinemetaVideoListComplete(cinemetaVideos, details)) {
       const sanitized = filterPhantomFutureEpisodes(cinemetaVideos, details, todayStr);
       seasonSnapshot?.set(CINEMETA_SNAPSHOT_KEY, sanitized);
       videos = sanitized;
+      usedCinemeta = true;
     }
   }
 
@@ -559,7 +561,53 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
     videos = await buildTmdbSeriesVideosList(details, baseContentId, apiKey, seasonSnapshot, health);
   }
 
-  if (shouldRescueEpisodesWithTvMaze(videos, details, todayStr, { imdbId, tvdbId })) {
+  // Active-season TMDB supplement (1 lightweight call) when Cinemeta base is missing scheduled/new episodes
+  if (usedCinemeta && details?.id && apiKey) {
+    const tmdbGap = findActiveSeasonNeedingSupplement(videos, details, todayStr);
+    if (tmdbGap?.needsTmdb && Number.isInteger(tmdbGap.seasonNumber) && tmdbGap.seasonNumber > 0) {
+      const sData = await fetchTmdbJsonSafe(
+        `https://api.themoviedb.org/3/tv/${details.id}/season/${tmdbGap.seasonNumber}?api_key=${apiKey}&language=en-US`,
+        4500, 1, health
+      );
+      if (sData && Array.isArray(sData.episodes) && sData.episodes.length > 0) {
+        const seasonNum = Number(sData.season_number || tmdbGap.seasonNumber);
+        seasonSnapshot?.set(seasonNum, sData);
+        const tmdbSeasonVideos = sData.episodes
+          .filter((ep) => Number.isInteger(Number(ep?.episode_number)) && Number(ep.episode_number) > 0)
+          .map((ep) => {
+            const epNum = Number(ep.episode_number);
+            return {
+              id: `${imdbId || baseContentId}:${seasonNum}:${epNum}`,
+              title: (ep.name && ep.name.trim()) ? ep.name.trim() : `Episode ${epNum}`,
+              season: seasonNum,
+              episode: epNum,
+              released: ep.air_date ? `${ep.air_date}T00:00:00.000Z` : undefined,
+              overview: ep.overview || "",
+              thumbnail: ep.still_path ? `https://image.tmdb.org/t/p/w500${ep.still_path}` : undefined
+            };
+          });
+        const mergedTmdb = mergeTvMazeRescueVideos({
+          currentVideos: videos,
+          tvMazeVideos: tmdbSeasonVideos,
+          details,
+          todayStr,
+          matchedBy: "imdb"
+        });
+        if (mergedTmdb.rescued) {
+          videos = mergedTmdb.videos;
+          if (seasonSnapshot?.has(CINEMETA_SNAPSHOT_KEY)) {
+            seasonSnapshot.set(CINEMETA_SNAPSHOT_KEY, videos);
+          }
+        }
+      }
+    }
+  }
+
+  const activeGap = findActiveSeasonNeedingSupplement(videos, details, todayStr);
+  if (
+    shouldRescueEpisodesWithTvMaze(videos, details, todayStr, { imdbId, tvdbId }) ||
+    Boolean(activeGap?.needsTvMaze)
+  ) {
     const tvMazeRes = await fetchTvMazeSeriesVideos({
       imdbId,
       tvdbId,

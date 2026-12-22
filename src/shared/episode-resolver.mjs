@@ -99,6 +99,92 @@ function extractBaseContentId(videos, fallbackId = null) {
   return fallbackId;
 }
 
+export function findActiveSeasonNeedingSupplement(videos, details, todayStr = null) {
+  if (!details || typeof details !== "object") return null;
+  const regVideos = Array.isArray(videos) ? videos.filter(isRegularEpisode) : [];
+  const tmdbRegSeasons = Array.isArray(details.seasons)
+    ? details.seasons
+        .filter((s) => Number(s?.season_number) > 0 && Number(s?.episode_count) > 0)
+        .sort((a, b) => Number(a.season_number) - Number(b.season_number))
+    : [];
+
+  const maxTmdbSeason = tmdbRegSeasons.length > 0
+    ? Number(tmdbRegSeasons[tmdbRegSeasons.length - 1].season_number)
+    : 0;
+  const lastEp = details.last_episode_to_air;
+  const nextEp = details.next_episode_to_air;
+  const lastS = Number(lastEp?.season_number || 0);
+  const lastE = Number(lastEp?.episode_number || 0);
+  const nextS = Number(nextEp?.season_number || 0);
+  const nextE = Number(nextEp?.episode_number || 0);
+
+  const activeSeason = Math.max(maxTmdbSeason, lastS, nextS);
+  if (!Number.isInteger(activeSeason) || activeSeason <= 0) return null;
+
+  let maxVideoSeason = 0;
+  let latestAirDate = null;
+  let hasFutureEp = false;
+  const epKeys = new Set();
+
+  for (const v of regVideos) {
+    if (v.season > maxVideoSeason) maxVideoSeason = v.season;
+    epKeys.add(`${v.season}:${v.episode}`);
+    const d = extractIsoDate(v.released);
+    if (d) {
+      if (!latestAirDate || d > latestAirDate) latestAirDate = d;
+      if (todayStr && d > todayStr) hasFutureEp = true;
+    }
+  }
+
+  const seasonSplitDiffers = maxVideoSeason > 0 && maxTmdbSeason > 0 && maxVideoSeason > maxTmdbSeason;
+  const isEnded = details.status === "Ended" || details.status === "Canceled";
+
+  if (!seasonSplitDiffers) {
+    if (lastS > 0 && lastE > 0 && !epKeys.has(`${lastS}:${lastE}`)) {
+      return { seasonNumber: lastS, reason: "missing_last_aired", needsTmdb: true, needsTvMaze: true };
+    }
+
+    if (nextS > 0 && nextE > 0 && !epKeys.has(`${nextS}:${nextE}`)) {
+      const nextAir = extractIsoDate(nextEp?.air_date);
+      if (!isEnded && (!todayStr || !nextAir || nextAir >= todayStr)) {
+        return { seasonNumber: nextS, reason: "missing_next_scheduled", needsTmdb: true, needsTvMaze: true };
+      }
+    }
+
+    const activeMeta = tmdbRegSeasons.find((s) => Number(s.season_number) === activeSeason);
+    const expectedCount = Number(activeMeta?.episode_count || 0);
+    const activeSeasonCount = regVideos.filter((v) => v.season === activeSeason).length;
+    if (expectedCount > 0 && activeSeasonCount < expectedCount) {
+      const isSeverelyShort = expectedCount >= 4 && activeSeasonCount < Math.floor(expectedCount * 0.5);
+      return {
+        seasonNumber: activeSeason,
+        reason: "active_season_under_count",
+        needsTmdb: true,
+        needsTvMaze: isEnded || isSeverelyShort
+      };
+    }
+  } else {
+    const lastAirDate = extractIsoDate(lastEp?.air_date);
+    if (lastAirDate && (!latestAirDate || daysBetweenIsoDates(lastAirDate, latestAirDate) > 5)) {
+      return { seasonNumber: activeSeason, reason: "split_season_air_lag", needsTmdb: false, needsTvMaze: true };
+    }
+  }
+
+  if (!isEnded && todayStr && latestAirDate && !hasFutureEp) {
+    const ageDays = daysBetweenIsoDates(todayStr, latestAirDate);
+    if (ageDays >= 8 && ageDays <= 120) {
+      return {
+        seasonNumber: activeSeason,
+        reason: "ongoing_stale_season",
+        needsTmdb: !seasonSplitDiffers,
+        needsTvMaze: true
+      };
+    }
+  }
+
+  return null;
+}
+
 export function mergeSpecialEpisodes(currentSpecials = [], tvMazeSpecials = [], baseContentId = null) {
   const kept = Array.isArray(currentSpecials) ? currentSpecials.map((s) => ({ ...s })) : [];
   if (!Array.isArray(tvMazeSpecials) || tvMazeSpecials.length === 0) {
@@ -119,7 +205,6 @@ export function mergeSpecialEpisodes(currentSpecials = [], tvMazeSpecials = [], 
     const candDate = extractIsoDate(cand?.released);
 
     const isDup = kept.some((existing) => {
-      // Priority 1: Explicit external episode ID match
       if (cand?.tvMazeId && existing?.tvMazeId && Number(cand.tvMazeId) === Number(existing.tvMazeId)) {
         return true;
       }
@@ -129,12 +214,10 @@ export function mergeSpecialEpisodes(currentSpecials = [], tvMazeSpecials = [], 
       const exGeneric = isGenericEpisodeTitle(exRawTitle, existing?.episode);
       const exDate = extractIsoDate(existing?.released);
 
-      // Priority 2: Exact non-generic title match
       if (!candGeneric && !exGeneric && candTitle && exTitle && candTitle === exTitle) {
         return true;
       }
 
-      // Priority 3: Close air date (<= 2 days) ONLY with title similarity or generic title
       if (candDate && exDate) {
         const diff = Math.abs(daysBetweenIsoDates(candDate, exDate));
         if (diff <= 2) {
@@ -337,19 +420,24 @@ export function shouldScannerRescueSeasonWithTvMaze(seasonData, details, activeS
 
   if (lastEpNum > eps.length) return true;
 
-  if (lastAirDate) {
-    let latestSeasonDate = null;
-    for (const ep of eps) {
-      const d = extractIsoDate(ep?.air_date);
-      if (d && (!latestSeasonDate || d > latestSeasonDate)) latestSeasonDate = d;
+  let latestSeasonDate = null;
+  let hasFutureEp = false;
+  for (const ep of eps) {
+    const d = extractIsoDate(ep?.air_date);
+    if (d) {
+      if (!latestSeasonDate || d > latestSeasonDate) latestSeasonDate = d;
+      if (todayStr && d > todayStr) hasFutureEp = true;
     }
+  }
+
+  if (lastAirDate) {
     if (!latestSeasonDate || daysBetweenIsoDates(lastAirDate, latestSeasonDate) > 21) {
       return true;
     }
   }
 
+  const isEnded = details.status === "Ended" || details.status === "Canceled";
   if (expectedCount >= 4 && eps.length < Math.floor(expectedCount * 0.5)) {
-    const isEnded = details.status === "Ended" || details.status === "Canceled";
     const isHealthyWeekly = lastInSeason && lastEpNum > 0 && lastEpNum <= eps.length;
     if (isEnded || !isHealthyWeekly) {
       return true;
@@ -363,6 +451,11 @@ export function shouldScannerRescueSeasonWithTvMaze(seasonData, details, activeS
       const nextAir = extractIsoDate(nextEp?.air_date);
       if (!todayStr || !nextAir || nextAir >= todayStr) return true;
     }
+  }
+
+  if (!isEnded && todayStr && latestSeasonDate && !hasFutureEp) {
+    const ageDays = daysBetweenIsoDates(todayStr, latestSeasonDate);
+    if (ageDays >= 8 && ageDays <= 120) return true;
   }
 
   return false;
