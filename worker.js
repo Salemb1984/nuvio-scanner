@@ -2,6 +2,7 @@
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
+import { handleScheduledCron } from "./src/worker/cron-dispatcher.mjs";
 import {
   ADDON_VERSION,
   RENDER_VERSION,
@@ -2359,6 +2360,11 @@ function makeRequestId() {
 }
 
 export default {
+  async scheduled(event, env, ctx) {
+    const job = handleScheduledCron(event, env);
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(job);
+    else await job;
+  },
   async fetch(request, env, ctx) {
     const requestId = makeRequestId();
     try {
