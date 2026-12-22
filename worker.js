@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.4.11 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.12 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -567,7 +567,7 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
     if (tmdbGap?.needsTmdb && Number.isInteger(tmdbGap.seasonNumber) && tmdbGap.seasonNumber > 0) {
       const sData = await fetchTmdbJsonSafe(
         `https://api.themoviedb.org/3/tv/${details.id}/season/${tmdbGap.seasonNumber}?api_key=${apiKey}&language=en-US`,
-        4500, 1, health
+        cacheTtl, 4500, 1, health
       );
       if (sData && Array.isArray(sData.episodes) && sData.episodes.length > 0) {
         const seasonNum = Number(sData.season_number || tmdbGap.seasonNumber);
