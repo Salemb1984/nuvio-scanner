@@ -1,3 +1,4 @@
+import { POSTER_STATE_KV_KEY, POSTER_STATE_SCHEMA_VERSION, POSTER_STATE_TTL_SEC, buildValidatedSeriesBadge, reconcileSeriesPosterState, prunePosterStateEntries } from "./src/shared/poster-state.mjs";
 import { shouldSkipBackupScheduledRun } from "./src/shared/cron-guard.mjs";
 import { pathToFileURL } from "node:url";
 import {
@@ -1894,13 +1895,8 @@ async function computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonC
     (lastEp && lastEp.air_date === todayStr) ||
     (todayBatch && todayBatch.sameDayEps.length > 0)
   ) {
-    if (todayBatch && todayBatch.sameDayEps.length >= 2) {
-      if (todayBatch.isFullSeasonSingleDrop) return { label: "الموسم كامل", color: "0284c7", isDynamic: true };
-      return { label: `اليوم ح${todayBatch.sameDayEps[0]}-${todayBatch.sameDayEps.at(-1)}`, color: "0284c7", isDynamic: true };
-    }
     const epObj = (nextEp && nextEp.air_date === todayStr) ? nextEp : lastEp;
-    const singleNum = (todayBatch && todayBatch.sameDayEps.length === 1) ? todayBatch.sameDayEps[0] : Number(epObj?.episode_number || 1);
-    return { label: `اليوم ح${singleNum}`, color: "0284c7", isDynamic: true };
+    return buildValidatedSeriesBadge({ prefix: "اليوم", batchInfo: todayBatch, anchorEpNum: Number(epObj?.episode_number || 0) || null, allowExceedAnchor: true, color: "0284c7", isDynamic: true, fullSeasonLabel: "الموسم كامل", season: activeSeason, airDate: todayStr });
   }
 
   const trueOfficialAiredEp = getTrueOfficialAiredEpisodeFromSeason(details, activeSeason, todayStr, seasonData);
@@ -1941,10 +1937,7 @@ async function computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonC
           return { label: `موسم جديد ${epSeason}`, color: "7c3aed", isDynamic: true };
         }
         if (daysSinceLastAir <= newBadgeWindowDays) {
-          if (batchInfo && batchInfo.sameDayEps.length >= 2) {
-            return { label: `جديد ح${batchInfo.sameDayEps[0]}-${batchInfo.sameDayEps.at(-1)}`, color: "ea580c", isDynamic: true };
-          }
-          return { label: `جديد ح${effectiveLastEpNum}`, color: "ea580c", isDynamic: true };
+        return buildValidatedSeriesBadge({ prefix: "جديد", batchInfo, anchorEpNum: effectiveLastEpNum, allowExceedAnchor: false, color: "ea580c", isDynamic: true, season: epSeason, airDate: effectiveAirStr });
         }
       }
     }
@@ -2023,11 +2016,14 @@ async function syncAwardsToKv(now) {
   return { oscarSet: new Set(GUARANTEED_OSCAR_IDS), otherAwardsSet: new Set() };
 }
 
+let _lastPosterStateSync = null;
 async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, awardsDb, now, todayStr) {
   const past45Days = releaseDay(now.getTime() - 45 * 86400000);
   const next14Days = releaseDay(now.getTime() + 14 * 86400000);
   const detailsCache = new Map();
   const seasonCache = new Map();
+  const prevPosterStateDoc = await kvGetJson(POSTER_STATE_KV_KEY).catch(() => null);
+  _lastPosterStateSync = { entries: prunePosterStateEntries(prevPosterStateDoc?.entries || {}, now.getTime()), changed: !prevPosterStateDoc };
 
   const getDetails = async (mediaType, tmdbId) => {
     const key = `${mediaType}:${tmdbId}`;
@@ -2068,6 +2064,20 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
       : await computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonCache, now, todayStr);
 
     if (requireEarlyOnly && badgeInfo.color !== "f43f5e") return null;
+    if (!isMovie && details?.id && badgeInfo?.label && _lastPosterStateSync) {
+      const rec = reconcileSeriesPosterState(_lastPosterStateSync.entries[String(details.id)] || null, {
+        tmdbId: details.id, season: badgeInfo.season || Number(details.last_episode_to_air?.season_number || 1),
+        lastVerifiedEp: badgeInfo.lastVerifiedEp ?? null, rangeStart: badgeInfo.rangeStart ?? null, rangeEnd: badgeInfo.rangeEnd ?? null,
+        airDate: badgeInfo.airDate || details.last_episode_to_air?.air_date || null, label: badgeInfo.label, color: badgeInfo.color,
+        secondaryLabel: badgeInfo.secondaryLabel || null, isDynamic: Boolean(badgeInfo.isDynamic)
+      }, { nowMs: now.getTime() });
+      if (rec) {
+        if (rec.changed) _lastPosterStateSync.changed = true;
+        _lastPosterStateSync.entries[String(details.id)] = rec.entry;
+        badgeInfo.label = rec.entry.label; badgeInfo.color = rec.entry.color;
+        badgeInfo.secondaryLabel = rec.entry.secondaryLabel || undefined; badgeInfo.stateHash = rec.entry.stateHash;
+      }
+    }
 
     const contentId = details.external_ids?.imdb_id || `tmdb:${details.id}`;
     const ratingVal = Number(item.vote_average || details.vote_average || 0);
@@ -2087,6 +2097,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
       ...(imdbRating ? { imdbRating } : {}),
       releaseInfo: year,
       overview,
+      ...(badgeInfo.stateHash ? { stateHash: badgeInfo.stateHash } : {}),
       isDynamic: Boolean(badgeInfo.isDynamic)
     };
 
@@ -2356,6 +2367,10 @@ async function main() {
     if (catalogNames.length > 0 && await kvPutJson(PREBUILT_KV_KEY, prebuiltBundle, PREBUILT_TTL_SEC)) {
       stats.prebuiltWritten = true;
       console.log(`[PREBUILT] Saved ${stats.prebuiltCatalogs} catalogs (${stats.prebuiltItems} items) to EARLY_KV`);
+    }
+    if (_lastPosterStateSync?.changed && Object.keys(_lastPosterStateSync.entries).length > 0) {
+      const posterStateDoc = { schema: POSTER_STATE_SCHEMA_VERSION, updatedAt: now.toISOString(), count: Object.keys(_lastPosterStateSync.entries).length, entries: _lastPosterStateSync.entries };
+      if (await kvPutJson(POSTER_STATE_KV_KEY, posterStateDoc, POSTER_STATE_TTL_SEC)) console.log(`[POSTER-STATE] Synced ${posterStateDoc.count} unified series states to EARLY_KV`);
     }
   } catch (err) {
     console.warn("[PREBUILT WARN]", err?.name || "UNKNOWN");

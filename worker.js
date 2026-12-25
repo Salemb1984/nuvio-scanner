@@ -1,10 +1,12 @@
-// Nuvio Ultimate Cinematic Pro 9.4.13 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.14 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
 import { handleScheduledCron, CRON_STATE_KV_KEY, buildCronStatusReport } from "./src/worker/cron-dispatcher.mjs";
 import { computeMergedEpisodesCacheTtl, readMergedVideosEdgeCache, writeMergedVideosEdgeCache } from "./src/worker/series-cache.mjs";
 import { buildSeriesDiagnosticReport } from "./src/worker/series-debug.mjs";
+import { POSTER_STATE_KV_KEY, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
+import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
 import {
   ADDON_VERSION,
   RENDER_VERSION,
@@ -779,6 +781,25 @@ const nuvioOriginal = {
     }
 
     if (/^\/art[123]\//.test(url.pathname)) return serveArt(url,env,ctx);
+    const debugPosterMatch = path.match(/^\/debug\/poster\/([^/]+)$/);
+    if (debugPosterMatch) {
+      headers["Cache-Control"] = "private, no-store";
+      if (!cfg.statusKey) return new Response(JSON.stringify({ error: "Forbidden: STATUS_KEY is mandatory." }), { status: 403, headers });
+      const hdrKey = (request.headers.get("X-Status-Key") || "").trim() || (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
+      const qryKey = cfg.allowQueryStatusKey ? (url.searchParams.get("key") || "").trim() : "";
+      if (!timingSafeEqualStr(hdrKey, cfg.statusKey) && !timingSafeEqualStr(qryKey, cfg.statusKey)) return new Response(JSON.stringify({ error: "Unauthorized: Invalid status key" }), { status: 401, headers });
+      if (!env.TMDB_API_KEY) return new Response(JSON.stringify({ error: "Missing TMDB_API_KEY" }), { status: 500, headers });
+      const diag = await buildPosterDiagnosticReport({
+        rawId: decodeURIComponent(debugPosterMatch[1]), apiKey: env.TMDB_API_KEY, env, workerOrigin,
+        fetchTmdbJson: (u, ttl, to, r) => fetchTmdbJsonSafe(u, ttl, to, r),
+        determineLiveStatus: (d, snap) => computeRawSeriesStatus(d, env.TMDB_API_KEY, env, snap, null),
+        readPosterState: () => readPosterStateBundle(env, typeof caches !== "undefined" ? caches.default : null, ctx),
+        readPrebuilt: () => env?.EARLY_KV ? env.EARLY_KV.get(PREBUILT_KV_KEY, { type: "json" }).catch(() => null) : Promise.resolve(null),
+        buildBannerUrl: buildCinematicTopBanner
+      });
+      return new Response(JSON.stringify(diag.ok ? diag.report : { error: diag.error }, null, 2), { status: diag.status, headers });
+    }
+
     const debugSeriesMatch = path.match(/^\/debug\/series\/([^/]+)$/);
     if (debugSeriesMatch) {
       headers["Cache-Control"] = "private, no-store";
@@ -1827,6 +1848,22 @@ async function getPrebuiltCatalogsBundle(env, cache, workerOrigin, ctx) {
   }
 }
 
+async function readPosterStateBundle(env, cache, ctx = null) {
+  if (!env?.EARLY_KV) return null;
+  const edgeReq = new Request("https://nuvio-edge-cache.internal/v9414/poster-state");
+  if (cache) { try { const hit = await cache.match(edgeReq); if (hit?.ok) { const doc = await hit.json(); if (validatePosterStateBundle(doc)) return doc; } } catch {} }
+  try {
+    const doc = await env.EARLY_KV.get(POSTER_STATE_KV_KEY, { type: "json" });
+    if (!validatePosterStateBundle(doc)) return null;
+    if (cache) {
+      const resp = new Response(JSON.stringify(doc), { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=120" } });
+      const putP = cache.put(edgeReq, resp).catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(putP); else await putP;
+    }
+    return doc;
+  } catch { return null; }
+}
+
 function renderPrebuiltMeta(row, workerOrigin, env) {
   const posterUrl = row.posterPath
     ? buildCinematicTopBanner(
@@ -1835,7 +1872,8 @@ function renderPrebuiltMeta(row, workerOrigin, env) {
         `https://image.tmdb.org/t/p/w500${row.posterPath}`,
         row.label,
         row.color,
-        row.secondaryLabel
+        row.secondaryLabel,
+        row.stateHash || { id: row.id }
       )
     : null;
   return {
@@ -2123,7 +2161,15 @@ function markEarlyVideos(videos, status, options = {}) {
   return applyEarlyEpisodeMarks(videos, status, options);
 }
 
-async function determineSeriesStatus(details, apiKey, env, seasonSnapshot, health = null) {
+async function determineSeriesStatus(...args) {
+  const [details, , env] = args;
+  const liveStatus = await computeRawSeriesStatus(...args);
+  if (!details?.id || !env?.EARLY_KV) return liveStatus;
+  const posterStateDoc = await readPosterStateBundle(env, typeof caches !== "undefined" ? caches.default : null, null);
+  return applyUnifiedPosterStateToLive(liveStatus, posterStateDoc?.entries?.[String(details.id)] || null, details);
+}
+
+async function computeRawSeriesStatus(details, apiKey, env, seasonSnapshot, health = null) {
   const now = new Date();
   const todayStr = releaseDay(now);
   let cinemetaVideos = seasonSnapshot?.get?.(CINEMETA_SNAPSHOT_KEY) || null;
@@ -2201,21 +2247,9 @@ async function determineSeriesStatus(details, apiKey, env, seasonSnapshot, healt
     (lastEp && lastEp.air_date === todayStr) ||
     (todayBatch && todayBatch.sameDayEps.length > 0)
   ) {
-    if (todayBatch && todayBatch.sameDayEps.length >= 2) {
-      if (todayBatch.isFullSeasonSingleDrop) {
-        return { label: "الموسم كامل", pillColor: "0284c7", textColor: "0284c7", isDynamicEarly: true };
-      }
-      const minEp = todayBatch.sameDayEps[0];
-      const maxEp = todayBatch.sameDayEps[todayBatch.sameDayEps.length - 1];
-      return { label: `اليوم ح${minEp}-${maxEp}`, pillColor: "0284c7", textColor: "0284c7", isDynamicEarly: true };
-    }
-
     const todayEpObj = (nextEp && nextEp.air_date === todayStr) ? nextEp : lastEp;
-    const singleEpNum = (todayBatch && todayBatch.sameDayEps.length === 1)
-      ? todayBatch.sameDayEps[0]
-      : Number(todayEpObj?.episode_number || 1);
-
-    return { label: `اليوم ح${singleEpNum}`, pillColor: "0284c7", textColor: "0284c7", isDynamicEarly: true };
+    const bToday = buildValidatedSeriesBadge({ prefix: "اليوم", batchInfo: todayBatch, anchorEpNum: Number(todayEpObj?.episode_number || 0) || null, allowExceedAnchor: true, color: "0284c7", isDynamic: true, fullSeasonLabel: "الموسم كامل", season: activeSeason, airDate: todayStr });
+    return { label: bToday.label, pillColor: bToday.color, textColor: bToday.color, isDynamicEarly: true, season: activeSeason, airDate: todayStr, lastVerifiedEp: bToday.lastVerifiedEp, rangeStart: bToday.rangeStart, rangeEnd: bToday.rangeEnd, batchDecision: bToday.batchDecision };
   }
 
   const effectiveLastEpNum = Math.max(
@@ -2264,12 +2298,8 @@ async function determineSeriesStatus(details, apiKey, env, seasonSnapshot, healt
           return { label: `موسم جديد ${epSeason}`, pillColor: "7c3aed", textColor: "7c3aed", isDynamicEarly: true };
         }
         if (daysSinceLastAir <= newBadgeWindowDays) {
-          if (batchInfo && batchInfo.sameDayEps.length >= 2) {
-            const minEp = batchInfo.sameDayEps[0];
-            const maxEp = batchInfo.sameDayEps[batchInfo.sameDayEps.length - 1];
-            return { label: `جديد ح${minEp}-${maxEp}`, pillColor: "ea580c", textColor: "ea580c", isDynamicEarly: true };
-          }
-          return { label: `جديد ح${effectiveLastEpNum}`, pillColor: "ea580c", textColor: "ea580c", isDynamicEarly: true };
+        const bNew = buildValidatedSeriesBadge({ prefix: "جديد", batchInfo, anchorEpNum: effectiveLastEpNum, allowExceedAnchor: false, color: "ea580c", isDynamic: true, season: epSeason, airDate: effectiveAirStr });
+        return { label: bNew.label, pillColor: bNew.color, textColor: bNew.color, isDynamicEarly: true, season: epSeason, airDate: effectiveAirStr, lastVerifiedEp: bNew.lastVerifiedEp, rangeStart: bNew.rangeStart, rangeEnd: bNew.rangeEnd, batchDecision: bNew.batchDecision };
         }
       }
     }

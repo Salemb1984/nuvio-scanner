@@ -1,3 +1,4 @@
+import { computePosterFingerprint } from "./shared/poster-state.mjs";
 /**
  * Nuvio Ultimate Cinematic Pro — Isolated Local Poster Engine (SVG + Native JPEG)
  * Exact Noto Kufi Arabic Bold outlines & 8-bit quantized DCT JPEG compositing.
@@ -18,14 +19,16 @@ export function setPosterHooks(hooks = {}) {
 function warnOnce(code) { _warnOnce(code); }
 function recordTelemetry(metric, note = null) { _recordTelemetry(metric, note); }
 
-function buildCinematicTopBanner(origin,env,img,label,color,secondary) {
+function buildCinematicTopBanner(origin,env,img,label,color,secondary,stateMeta=null) {
   if(!label)return img;
   const file=img.split("/").pop();
   if(!/^[a-zA-Z0-9_-]{5,80}\.jpg$/.test(file))return img;
   const full=secondary?label+" • "+secondary:label;
   const text=kLabel(full)?full:kLabel(label)?label:null;
   if(!text){warnOnce("unknown-status-label");return img;}
-  return origin+"/art3/"+file+"/"+(color||"059669").replace("#","")+"/"+encodeURIComponent(text)+".svg?r="+RENDER_VERSION;
+  const cleanColor=(color||"059669").replace("#","");
+  const vHash=computePosterFingerprint(typeof stateMeta==="string"?stateMeta:{...(stateMeta&&typeof stateMeta==="object"?stateMeta:{}),file,label:text,color:cleanColor,secondary:secondary||"",renderVersion:RENDER_VERSION});
+  return origin+"/art3/"+file+"/"+cleanColor+"/"+encodeURIComponent(text)+".svg?r="+RENDER_VERSION+"&v="+vHash;
 }
 async function serveArt(url, env, ctx) {
   const m = url.pathname.match(/^\/art[123]\/([a-zA-Z0-9_-]{5,80}\.jpg)\/([a-fA-F0-9]{6})\/([^/]{1,540})\.svg$/);
@@ -175,7 +178,8 @@ function kURL(value,mode,origin,env){
     if(mode==="plain")return "https://image.tmdb.org/t/p/w342/"+m[1];
     const text=safeDecode(m[3]);
     if(!kLabel(text))return "https://image.tmdb.org/t/p/w342/"+m[1];
-    return origin+kPhotoPath(m[1],m[2],text,kSize(env))+"?r="+RENDER_VERSION;
+    const _vm=String(value||"").match(/[?&]v=([a-f0-9]{6,12})/i);
+  return origin+kPhotoPath(m[1],m[2],text,kSize(env))+"?r="+RENDER_VERSION+(_vm?"&v="+_vm[1]:"");
   }catch{return value;}
 }
 function kPhotoResponse(data,state,extraHeaders = {}){
