@@ -1,11 +1,11 @@
-// Nuvio Ultimate Cinematic Pro 9.4.14 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.15 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
 import { handleScheduledCron, CRON_STATE_KV_KEY, buildCronStatusReport } from "./src/worker/cron-dispatcher.mjs";
 import { computeMergedEpisodesCacheTtl, readMergedVideosEdgeCache, writeMergedVideosEdgeCache } from "./src/worker/series-cache.mjs";
 import { buildSeriesDiagnosticReport } from "./src/worker/series-debug.mjs";
-import { POSTER_STATE_KV_KEY, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
+import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
 import {
   ADDON_VERSION,
@@ -794,6 +794,7 @@ const nuvioOriginal = {
         fetchTmdbJson: (u, ttl, to, r) => fetchTmdbJsonSafe(u, ttl, to, r),
         determineLiveStatus: (d, snap) => computeRawSeriesStatus(d, env.TMDB_API_KEY, env, snap, null),
         readPosterState: () => readPosterStateBundle(env, typeof caches !== "undefined" ? caches.default : null, ctx),
+        readPosterHistory: () => env?.EARLY_KV ? env.EARLY_KV.get(POSTER_HISTORY_KV_KEY, { type: "json" }).catch(() => null) : Promise.resolve(null),
         readPrebuilt: () => env?.EARLY_KV ? env.EARLY_KV.get(PREBUILT_KV_KEY, { type: "json" }).catch(() => null) : Promise.resolve(null),
         buildBannerUrl: buildCinematicTopBanner
       });
@@ -1141,7 +1142,8 @@ const nuvioOriginal = {
               `https://image.tmdb.org/t/p/w500${details.poster_path}`,
               status.label,
               status.pillColor || status.textColor,
-              status.secondaryLabel
+              status.secondaryLabel,
+              status.stateHash || null
             )
         : undefined;
 
@@ -1518,7 +1520,8 @@ const nuvioOriginal = {
                 tmdbImg,
                 status.label,
                 status.pillColor || status.textColor,
-                status.secondaryLabel
+                status.secondaryLabel,
+                status.stateHash || null
               );
         }
 
@@ -1650,7 +1653,8 @@ async function diagnoseItemStatus({ rawId, mediaType, apiKey, env, cache, worker
         `https://image.tmdb.org/t/p/w500${details.poster_path}`,
         status.label,
         status.pillColor || status.textColor,
-        status.secondaryLabel
+        status.secondaryLabel,
+        status.stateHash || null
       )
     : null;
 
@@ -1724,7 +1728,8 @@ async function resolveStyledPosterUrl({ rawId, mediaType, apiKey, env, cache, wo
     tmdbImg,
     status.label,
     status.pillColor || status.textColor,
-    status.secondaryLabel
+    status.secondaryLabel,
+    status.stateHash || null
   );
 
   return {
@@ -1848,20 +1853,48 @@ async function getPrebuiltCatalogsBundle(env, cache, workerOrigin, ctx) {
   }
 }
 
+let _posterStateMem = { kvRef: null, doc: null, expiresAt: 0 };
+let _posterStateInflight = null;
+
 async function readPosterStateBundle(env, cache, ctx = null) {
   if (!env?.EARLY_KV) return null;
-  const edgeReq = new Request("https://nuvio-edge-cache.internal/v9414/poster-state");
-  if (cache) { try { const hit = await cache.match(edgeReq); if (hit?.ok) { const doc = await hit.json(); if (validatePosterStateBundle(doc)) return doc; } } catch {} }
-  try {
-    const doc = await env.EARLY_KV.get(POSTER_STATE_KV_KEY, { type: "json" });
-    if (!validatePosterStateBundle(doc)) return null;
+  const nowMs = Date.now();
+  if (_posterStateMem.kvRef === env.EARLY_KV && _posterStateMem.doc && nowMs < _posterStateMem.expiresAt && validatePosterStateBundle(_posterStateMem.doc, nowMs)) {
+    return _posterStateMem.doc;
+  }
+  if (_posterStateInflight && _posterStateInflight.kvRef === env.EARLY_KV) {
+    return _posterStateInflight.promise;
+  }
+  const edgeReq = new Request("https://nuvio-edge-cache.internal/v9415/poster-state");
+  const promise = (async () => {
     if (cache) {
-      const resp = new Response(JSON.stringify(doc), { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=120" } });
-      const putP = cache.put(edgeReq, resp).catch(() => {});
-      if (ctx?.waitUntil) ctx.waitUntil(putP); else await putP;
+      try {
+        const hit = await cache.match(edgeReq);
+        if (hit?.ok) {
+          const doc = await hit.json();
+          if (validatePosterStateBundle(doc)) {
+            _posterStateMem = { kvRef: env.EARLY_KV, doc, expiresAt: Date.now() + 60000 };
+            return doc;
+          }
+        }
+      } catch {}
     }
-    return doc;
-  } catch { return null; }
+    try {
+      const doc = await env.EARLY_KV.get(POSTER_STATE_KV_KEY, { type: "json" });
+      if (!validatePosterStateBundle(doc)) return null;
+      _posterStateMem = { kvRef: env.EARLY_KV, doc, expiresAt: Date.now() + 60000 };
+      if (cache) {
+        const resp = new Response(JSON.stringify(doc), { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=120" } });
+        const putP = cache.put(edgeReq, resp).catch(() => {});
+        if (ctx?.waitUntil) ctx.waitUntil(putP); else await putP;
+      }
+      return doc;
+    } catch { return null; }
+  })();
+  _posterStateInflight = { kvRef: env.EARLY_KV, promise };
+  try { return await promise; } finally {
+    if (_posterStateInflight?.promise === promise) _posterStateInflight = null;
+  }
 }
 
 function renderPrebuiltMeta(row, workerOrigin, env) {
@@ -1951,7 +1984,8 @@ async function buildEarlyCatalogLiveFallback(mediaType, apiKey, env, cache, work
       `https://image.tmdb.org/t/p/w500${details.poster_path}`,
       status.label,
       status.pillColor || status.textColor,
-      status.secondaryLabel
+      status.secondaryLabel,
+      status.stateHash || null
     );
     return {
       id: contentId,
@@ -2166,7 +2200,7 @@ async function determineSeriesStatus(...args) {
   const liveStatus = await computeRawSeriesStatus(...args);
   if (!details?.id || !env?.EARLY_KV) return liveStatus;
   const posterStateDoc = await readPosterStateBundle(env, typeof caches !== "undefined" ? caches.default : null, null);
-  return applyUnifiedPosterStateToLive(liveStatus, posterStateDoc?.entries?.[String(details.id)] || null, details);
+  return applyUnifiedPosterStateToLive(liveStatus, posterStateDoc?.entries?.[String(details.id)] || null, details, { todayStr: releaseDay(new Date()), sourceFailed: Boolean(args[4]?.failed) });
 }
 
 async function computeRawSeriesStatus(details, apiKey, env, seasonSnapshot, health = null) {
@@ -2247,8 +2281,8 @@ async function computeRawSeriesStatus(details, apiKey, env, seasonSnapshot, heal
     (lastEp && lastEp.air_date === todayStr) ||
     (todayBatch && todayBatch.sameDayEps.length > 0)
   ) {
-    const todayEpObj = (nextEp && nextEp.air_date === todayStr) ? nextEp : lastEp;
-    const bToday = buildValidatedSeriesBadge({ prefix: "اليوم", batchInfo: todayBatch, anchorEpNum: Number(todayEpObj?.episode_number || 0) || null, allowExceedAnchor: true, color: "0284c7", isDynamic: true, fullSeasonLabel: "الموسم كامل", season: activeSeason, airDate: todayStr });
+    const { todayAnchorEp, minFloorEp } = resolveTodayAnchorAndFloor(details, activeSeasonData, activeSeason, todayStr);
+    const bToday = buildValidatedSeriesBadge({ prefix: "اليوم", batchInfo: todayBatch, anchorEpNum: todayAnchorEp, minFloorEp, allowExceedAnchor: true, conflictFallbackLabel: "اليوم", color: "0284c7", isDynamic: true, fullSeasonLabel: "الموسم كامل", season: activeSeason, airDate: todayStr });
     return { label: bToday.label, pillColor: bToday.color, textColor: bToday.color, isDynamicEarly: true, season: activeSeason, airDate: todayStr, lastVerifiedEp: bToday.lastVerifiedEp, rangeStart: bToday.rangeStart, rangeEnd: bToday.rangeEnd, batchDecision: bToday.batchDecision };
   }
 

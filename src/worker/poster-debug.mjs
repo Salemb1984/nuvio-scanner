@@ -1,18 +1,11 @@
 import { ADDON_VERSION } from "../shared/constants.mjs";
 import { releaseDay, getBatchInfoFromSeason, getTrueOfficialAiredEpisodeFromSeason } from "../shared/calendar.mjs";
 import { computeNextHalfHourIso } from "../shared/cron-guard.mjs";
-import { validateEpisodeBatchRange, applyUnifiedPosterStateToLive } from "../shared/poster-state.mjs";
+import { resolveTodayAnchorAndFloor, validateEpisodeBatchRange, applyUnifiedPosterStateToLive } from "../shared/poster-state.mjs";
 
 export async function buildPosterDiagnosticReport({
-  rawId,
-  apiKey,
-  env,
-  workerOrigin,
-  fetchTmdbJson,
-  determineLiveStatus,
-  readPosterState,
-  readPrebuilt,
-  buildBannerUrl,
+  rawId, apiKey, env, workerOrigin, fetchTmdbJson, determineLiveStatus,
+  readPosterState, readPosterHistory = async () => null, readPrebuilt, buildBannerUrl,
   todayStr = releaseDay(new Date())
 }) {
   const cleaned = String(rawId || "").trim();
@@ -22,18 +15,12 @@ export async function buildPosterDiagnosticReport({
   if (/^\d+$/.test(cleaned)) tmdbId = cleaned;
   else if (/^tmdb:\d+$/i.test(cleaned)) tmdbId = cleaned.slice(5);
   else if (/^tt\d+$/i.test(cleaned)) {
-    const found = await fetchTmdbJson(
-      `https://api.themoviedb.org/3/find/${cleaned}?api_key=${apiKey}&external_source=imdb_id`,
-      300, 4500, 1
-    );
+    const found = await fetchTmdbJson(`https://api.themoviedb.org/3/find/${cleaned}?api_key=${apiKey}&external_source=imdb_id`, 300, 4500, 1);
     tmdbId = found?.tv_results?.[0]?.id ? String(found.tv_results[0].id) : null;
   }
   if (!tmdbId) return { ok: false, status: 404, error: `Could not resolve TMDB series ID from '${cleaned}'` };
 
-  const details = await fetchTmdbJson(
-    `https://api.themoviedb.org/3/tv/${tmdbId}?api_key=${apiKey}&language=en-US&append_to_response=external_ids`,
-    60, 4500, 1
-  );
+  const details = await fetchTmdbJson(`https://api.themoviedb.org/3/tv/${tmdbId}?api_key=${apiKey}&language=en-US&append_to_response=external_ids`, 60, 4500, 1);
   if (!details?.id) return { ok: false, status: 404, error: `TMDB series ${tmdbId} not found` };
 
   const imdbId = details?.external_ids?.imdb_id || null;
@@ -41,12 +28,10 @@ export async function buildPosterDiagnosticReport({
   const nextEp = details.next_episode_to_air;
   const activeSeason = Math.max(1, Number(nextEp?.season_number || lastEp?.season_number || 1));
 
-  const [activeSeasonData, posterStateDoc, prebuiltDoc] = await Promise.all([
-    fetchTmdbJson(
-      `https://api.themoviedb.org/3/tv/${details.id}/season/${activeSeason}?api_key=${apiKey}&language=en-US`,
-      60, 4500, 1
-    ),
+  const [activeSeasonData, posterStateDoc, posterHistoryDoc, prebuiltDoc] = await Promise.all([
+    fetchTmdbJson(`https://api.themoviedb.org/3/tv/${details.id}/season/${activeSeason}?api_key=${apiKey}&language=en-US`, 60, 4500, 1),
     readPosterState(),
+    readPosterHistory(),
     readPrebuilt()
   ]);
 
@@ -68,22 +53,16 @@ export async function buildPosterDiagnosticReport({
   const rawBatch = effectiveAirStr ? getBatchInfoFromSeason(activeSeasonData, effectiveAirStr) : null;
   const batchCheck = rawBatch ? validateEpisodeBatchRange(rawBatch, effectiveLastEpNum, { allowExceedAnchor: false }) : null;
   const todayBatch = getBatchInfoFromSeason(activeSeasonData, todayStr);
-  const todayBatchCheck = todayBatch ? validateEpisodeBatchRange(todayBatch, null) : null;
+  const { todayAnchorEp, minFloorEp } = resolveTodayAnchorAndFloor(details, activeSeasonData, activeSeason, todayStr);
+  const todayBatchCheck = todayBatch ? validateEpisodeBatchRange(todayBatch, todayAnchorEp, { allowExceedAnchor: true, minFloorEp }) : null;
 
   const liveStatus = await determineLiveStatus(details, seasonSnapshot);
   const centralEntry = posterStateDoc?.entries?.[String(details.id)] || null;
-  const unifiedStatus = applyUnifiedPosterStateToLive(liveStatus, centralEntry, details);
+  const unifiedStatus = applyUnifiedPosterStateToLive(liveStatus, centralEntry, details, { todayStr });
+  const historyEvents = Array.isArray(posterHistoryDoc?.entries?.[String(details.id)]) ? posterHistoryDoc.entries[String(details.id)] : [];
 
   const posterUrl = details.poster_path && unifiedStatus?.label
-    ? buildBannerUrl(
-        workerOrigin,
-        env,
-        `https://image.tmdb.org/t/p/w500${details.poster_path}`,
-        unifiedStatus.label,
-        unifiedStatus.pillColor || unifiedStatus.textColor,
-        unifiedStatus.secondaryLabel,
-        unifiedStatus.stateHash
-      )
+    ? buildBannerUrl(workerOrigin, env, `https://image.tmdb.org/t/p/w500${details.poster_path}`, unifiedStatus.label, unifiedStatus.pillColor || unifiedStatus.textColor, unifiedStatus.secondaryLabel, unifiedStatus.stateHash)
     : null;
 
   const prebuiltMatches = [];
@@ -92,15 +71,7 @@ export async function buildPosterDiagnosticReport({
     for (const [catId, rows] of Object.entries(prebuiltDoc.catalogs)) {
       if (!Array.isArray(rows)) continue;
       const hit = rows.find((r) => r && contentIds.has(r.id));
-      if (hit) {
-        prebuiltMatches.push({
-          catalog: catId,
-          label: hit.label || null,
-          color: hit.color || null,
-          stateHash: hit.stateHash || null,
-          matchesUnified: hit.label === unifiedStatus?.label
-        });
-      }
+      if (hit) prebuiltMatches.push({ catalog: catId, label: hit.label || null, color: hit.color || null, stateHash: hit.stateHash || null, matchesUnified: hit.label === unifiedStatus?.label });
     }
   }
 
@@ -108,58 +79,36 @@ export async function buildPosterDiagnosticReport({
     ok: true,
     status: 200,
     report: {
-      version: ADDON_VERSION,
-      checkedAt: new Date().toISOString(),
-      todayRiyadh: todayStr,
+      version: ADDON_VERSION, checkedAt: new Date().toISOString(), todayRiyadh: todayStr,
       series: {
-        tmdbId: details.id,
-        imdbId,
-        name: details.name,
-        status: details.status,
-        activeSeason,
-        lastVerifiedOfficialEp: effectiveLastEpNum,
-        effectiveAirDate: effectiveAirStr || null,
+        tmdbId: details.id, imdbId, name: details.name, status: details.status, activeSeason,
+        lastVerifiedOfficialEp: effectiveLastEpNum, effectiveAirDate: effectiveAirStr || null,
+        todayAnchorEp, priorAiredFloorEp: minFloorEp,
         lastEpisodeToAir: lastEp ? { season: lastEp.season_number, episode: lastEp.episode_number, airDate: lastEp.air_date } : null,
         nextEpisodeToAir: nextEp ? { season: nextEp.season_number, episode: nextEp.episode_number, airDate: nextEp.air_date } : null
       },
       batchValidation: {
-        airedDateBatch: batchCheck
-          ? {
-              rawSameDayEps: batchCheck.rawEps,
-              valid: batchCheck.valid,
-              reason: batchCheck.reason,
-              safeRange: batchCheck.isRange ? `${batchCheck.minEp}-${batchCheck.maxEp}` : String(batchCheck.maxEp)
-            }
-          : null,
-        todayDateBatch: todayBatchCheck && todayBatchCheck.rawEps.length > 0
-          ? { rawSameDayEps: todayBatchCheck.rawEps, valid: todayBatchCheck.valid, reason: todayBatchCheck.reason }
-          : null
+        airedDateBatch: batchCheck ? { rawSameDayEps: batchCheck.rawEps, valid: batchCheck.valid, reason: batchCheck.reason, safeRange: batchCheck.isRange ? `${batchCheck.minEp}-${batchCheck.maxEp}` : String(batchCheck.maxEp) } : null,
+        todayDateBatch: todayBatchCheck && todayBatchCheck.rawEps.length > 0 ? { rawSameDayEps: todayBatchCheck.rawEps, valid: todayBatchCheck.valid, reason: todayBatchCheck.reason, todayAnchorEp, priorAiredFloorEp: minFloorEp } : null
       },
-      centralState: centralEntry
-        ? {
-            season: centralEntry.season,
-            lastVerifiedEp: centralEntry.lastVerifiedEp,
-            previousLabel: centralEntry.prevLabel || null,
-            currentLabel: centralEntry.label,
-            rejectedCandidateLabel: centralEntry.rejectedCandidateLabel || null,
-            decision: centralEntry.decision || null,
-            stateHash: centralEntry.stateHash || null,
-            updatedAt: centralEntry.updatedAt || null
-          }
-        : null,
+      centralState: centralEntry ? {
+        season: centralEntry.season, lastVerifiedEp: centralEntry.lastVerifiedEp, airDate: centralEntry.airDate || null,
+        previousLabel: centralEntry.prevLabel || null, currentLabel: centralEntry.label,
+        rejectedCandidateLabel: centralEntry.rejectedCandidateLabel || null, decision: centralEntry.decision || null,
+        stateHash: centralEntry.stateHash || null, updatedAt: centralEntry.updatedAt || null
+      } : null,
+      history: historyEvents,
       resolution: {
-        liveLabel: liveStatus?.label || null,
-        liveBatchDecision: liveStatus?.batchDecision || null,
-        finalLabel: unifiedStatus?.label || null,
-        finalColor: unifiedStatus?.pillColor || unifiedStatus?.textColor || null,
-        finalStateHash: unifiedStatus?.stateHash || null,
-        decision: unifiedStatus?.unifiedDecision || null,
-        rejectedLiveLabel: unifiedStatus?.rejectedLiveLabel || null,
-        posterUrl
+        liveLabel: liveStatus?.label || null, liveBatchDecision: liveStatus?.batchDecision || null,
+        finalLabel: unifiedStatus?.label || null, finalColor: unifiedStatus?.pillColor || unifiedStatus?.textColor || null,
+        finalStateHash: unifiedStatus?.stateHash || null, decision: unifiedStatus?.unifiedDecision || null,
+        rejectedLiveLabel: unifiedStatus?.rejectedLiveLabel || null, posterUrl
       },
       prebuiltCatalogs: prebuiltMatches,
       timing: {
-        posterStateBundleUpdatedAt: posterStateDoc?.updatedAt || null,
+        posterStateChangedAt: posterStateDoc?.changedAt || null,
+        posterStateVerifiedAt: posterStateDoc?.verifiedAt || posterStateDoc?.updatedAt || null,
+        posterStateGeneratedAt: posterStateDoc?.generatedAt || null,
         prebuiltBundleGeneratedAt: prebuiltDoc?.generatedAt || null,
         nextExpectedScanAt: computeNextHalfHourIso()
       }

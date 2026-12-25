@@ -25,7 +25,7 @@ function makeMockKv(initial = {}) {
 
 const mockCtx = { waitUntil() {} };
 
-test("GET /manifest.json returns valid v9.4.14 manifest with Early Releases catalogs", async () => {
+test("GET /manifest.json returns valid v9.4.15 manifest with Early Releases catalogs", async () => {
   const req = new Request("https://nuvio-s.example/manifest.json", {
     headers: { "User-Agent": "iPad" }
   });

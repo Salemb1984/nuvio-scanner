@@ -1,4 +1,4 @@
-import { POSTER_STATE_KV_KEY, POSTER_STATE_SCHEMA_VERSION, POSTER_STATE_TTL_SEC, buildValidatedSeriesBadge, reconcileSeriesPosterState, prunePosterStateEntries } from "./src/shared/poster-state.mjs";
+import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, POSTER_STATE_SCHEMA_VERSION, POSTER_STATE_TTL_SEC, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, reconcileSeriesPosterState, appendPosterHistoryEvent, shouldPersistPosterStateDoc, prunePosterStateEntries } from "./src/shared/poster-state.mjs";
 import { shouldSkipBackupScheduledRun } from "./src/shared/cron-guard.mjs";
 import { pathToFileURL } from "node:url";
 import {
@@ -1895,8 +1895,8 @@ async function computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonC
     (lastEp && lastEp.air_date === todayStr) ||
     (todayBatch && todayBatch.sameDayEps.length > 0)
   ) {
-    const epObj = (nextEp && nextEp.air_date === todayStr) ? nextEp : lastEp;
-    return buildValidatedSeriesBadge({ prefix: "اليوم", batchInfo: todayBatch, anchorEpNum: Number(epObj?.episode_number || 0) || null, allowExceedAnchor: true, color: "0284c7", isDynamic: true, fullSeasonLabel: "الموسم كامل", season: activeSeason, airDate: todayStr });
+    const { todayAnchorEp, minFloorEp } = resolveTodayAnchorAndFloor(details, seasonData, activeSeason, todayStr);
+    return buildValidatedSeriesBadge({ prefix: "اليوم", batchInfo: todayBatch, anchorEpNum: todayAnchorEp, minFloorEp, allowExceedAnchor: true, conflictFallbackLabel: "اليوم", color: "0284c7", isDynamic: true, fullSeasonLabel: "الموسم كامل", season: activeSeason, airDate: todayStr });
   }
 
   const trueOfficialAiredEp = getTrueOfficialAiredEpisodeFromSeason(details, activeSeason, todayStr, seasonData);
@@ -2022,8 +2022,17 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   const next14Days = releaseDay(now.getTime() + 14 * 86400000);
   const detailsCache = new Map();
   const seasonCache = new Map();
-  const prevPosterStateDoc = await kvGetJson(POSTER_STATE_KV_KEY).catch(() => null);
-  _lastPosterStateSync = { entries: prunePosterStateEntries(prevPosterStateDoc?.entries || {}, now.getTime()), changed: !prevPosterStateDoc };
+  const [prevPosterStateDoc, prevPosterHistoryDoc] = await Promise.all([
+    kvGetJson(POSTER_STATE_KV_KEY).catch(() => null),
+    kvGetJson(POSTER_HISTORY_KV_KEY).catch(() => null)
+  ]);
+  _lastPosterStateSync = {
+    prevDoc: prevPosterStateDoc,
+    entries: prunePosterStateEntries(prevPosterStateDoc?.entries || {}, now.getTime()),
+    historyEntries: (prevPosterHistoryDoc?.entries && typeof prevPosterHistoryDoc.entries === "object") ? { ...prevPosterHistoryDoc.entries } : {},
+    changed: !prevPosterStateDoc,
+    historyChanged: false
+  };
 
   const getDetails = async (mediaType, tmdbId) => {
     const key = `${mediaType}:${tmdbId}`;
@@ -2064,18 +2073,29 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
       : await computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonCache, now, todayStr);
 
     if (requireEarlyOnly && badgeInfo.color !== "f43f5e") return null;
-    if (!isMovie && details?.id && badgeInfo?.label && _lastPosterStateSync) {
-      const rec = reconcileSeriesPosterState(_lastPosterStateSync.entries[String(details.id)] || null, {
+    if (!isMovie && details?.id && _lastPosterStateSync) {
+      const sourceState = badgeInfo?.label ? "ok" : "expired";
+      const candidatePayload = badgeInfo?.label ? {
         tmdbId: details.id, season: badgeInfo.season || Number(details.last_episode_to_air?.season_number || 1),
         lastVerifiedEp: badgeInfo.lastVerifiedEp ?? null, rangeStart: badgeInfo.rangeStart ?? null, rangeEnd: badgeInfo.rangeEnd ?? null,
-        airDate: badgeInfo.airDate || details.last_episode_to_air?.air_date || null, label: badgeInfo.label, color: badgeInfo.color,
-        secondaryLabel: badgeInfo.secondaryLabel || null, isDynamic: Boolean(badgeInfo.isDynamic)
-      }, { nowMs: now.getTime() });
+        airDate: badgeInfo.airDate || details.last_episode_to_air?.air_date || null, isFullSeason: Boolean(badgeInfo.isFullSeason),
+        label: badgeInfo.label, color: badgeInfo.color, secondaryLabel: badgeInfo.secondaryLabel || null, isDynamic: Boolean(badgeInfo.isDynamic)
+      } : null;
+      const rec = reconcileSeriesPosterState(_lastPosterStateSync.entries[String(details.id)] || null, candidatePayload, { nowMs: now.getTime(), todayStr, sourceState });
       if (rec) {
         if (rec.changed) _lastPosterStateSync.changed = true;
-        _lastPosterStateSync.entries[String(details.id)] = rec.entry;
-        badgeInfo.label = rec.entry.label; badgeInfo.color = rec.entry.color;
-        badgeInfo.secondaryLabel = rec.entry.secondaryLabel || undefined; badgeInfo.stateHash = rec.entry.stateHash;
+        if (rec.historyEvent && appendPosterHistoryEvent(_lastPosterStateSync.historyEntries, details.id, rec.historyEvent)) {
+          _lastPosterStateSync.historyChanged = true;
+        }
+        if (rec.entry) {
+          _lastPosterStateSync.entries[String(details.id)] = rec.entry;
+          if (badgeInfo) {
+            badgeInfo.label = rec.entry.label; badgeInfo.color = rec.entry.color;
+            badgeInfo.secondaryLabel = rec.entry.secondaryLabel || undefined; badgeInfo.stateHash = rec.entry.stateHash;
+          }
+        } else {
+          delete _lastPosterStateSync.entries[String(details.id)];
+        }
       }
     }
 
@@ -2368,9 +2388,32 @@ async function main() {
       stats.prebuiltWritten = true;
       console.log(`[PREBUILT] Saved ${stats.prebuiltCatalogs} catalogs (${stats.prebuiltItems} items) to EARLY_KV`);
     }
-    if (_lastPosterStateSync?.changed && Object.keys(_lastPosterStateSync.entries).length > 0) {
-      const posterStateDoc = { schema: POSTER_STATE_SCHEMA_VERSION, updatedAt: now.toISOString(), count: Object.keys(_lastPosterStateSync.entries).length, entries: _lastPosterStateSync.entries };
-      if (await kvPutJson(POSTER_STATE_KV_KEY, posterStateDoc, POSTER_STATE_TTL_SEC)) console.log(`[POSTER-STATE] Synced ${posterStateDoc.count} unified series states to EARLY_KV`);
+    if (_lastPosterStateSync && Object.keys(_lastPosterStateSync.entries).length > 0) {
+      const persistCheck = shouldPersistPosterStateDoc(_lastPosterStateSync.prevDoc, _lastPosterStateSync.changed, now.getTime());
+      if (persistCheck.persist) {
+        const nowIso = now.toISOString();
+        const posterStateDoc = {
+          schema: POSTER_STATE_SCHEMA_VERSION,
+          changedAt: _lastPosterStateSync.changed ? nowIso : (_lastPosterStateSync.prevDoc?.changedAt || nowIso),
+          verifiedAt: nowIso,
+          generatedAt: nowIso,
+          updatedAt: nowIso,
+          count: Object.keys(_lastPosterStateSync.entries).length,
+          entries: _lastPosterStateSync.entries
+        };
+        if (await kvPutJson(POSTER_STATE_KV_KEY, posterStateDoc, POSTER_STATE_TTL_SEC)) {
+          console.log(`[POSTER-STATE] Synced ${posterStateDoc.count} unified series states (${persistCheck.reason})`);
+        }
+      }
+      if (_lastPosterStateSync.historyChanged) {
+        const prunedHistory = {};
+        for (const k of Object.keys(_lastPosterStateSync.entries)) {
+          if (Array.isArray(_lastPosterStateSync.historyEntries[k]) && _lastPosterStateSync.historyEntries[k].length > 0) {
+            prunedHistory[k] = _lastPosterStateSync.historyEntries[k];
+          }
+        }
+        await kvPutJson(POSTER_HISTORY_KV_KEY, { schema: POSTER_STATE_SCHEMA_VERSION, updatedAt: now.toISOString(), entries: prunedHistory }, POSTER_STATE_TTL_SEC);
+      }
     }
   } catch (err) {
     console.warn("[PREBUILT WARN]", err?.name || "UNKNOWN");
