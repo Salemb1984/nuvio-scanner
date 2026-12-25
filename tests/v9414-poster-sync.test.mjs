@@ -16,7 +16,7 @@ import {
 } from "../src/shared/poster-state.mjs";
 import { buildCinematicTopBanner } from "../src/poster-engine.mjs";
 
-test("v9.4.19: strict episode batch validation rejects 5-6 regression and unconfirmed 15-18 range", () => {
+test("v9.4.20: strict episode batch validation rejects 5-6 regression and unconfirmed 15-18 range", () => {
   assert.equal(validateEpisodeBatchRange({ sameDayEps: [15, 16] }, 16).valid, true);
   assert.equal(validateEpisodeBatchRange({ sameDayEps: [14, 15, 16] }, 16).valid, true);
   assert.equal(validateEpisodeBatchRange({ sameDayEps: [16] }, 16).valid, true);
@@ -48,7 +48,7 @@ test("v9.4.19: strict episode batch validation rejects 5-6 regression and unconf
   assert.deepEqual(dedup.sameDayEps, [15, 16]);
 });
 
-test("v9.4.19: central KV state prevents episode regression, preserves on outage, and allows season/forward updates", () => {
+test("v9.4.20: central KV state prevents episode regression, preserves on outage, and allows season/forward updates", () => {
   const t0 = Date.parse("2026-12-24T20:00:00.000Z");
   const t1 = Date.parse("2026-12-25T06:00:00.000Z");
   const t2 = Date.parse("2026-12-25T07:00:00.000Z");
@@ -88,7 +88,7 @@ test("v9.4.19: central KV state prevents episode regression, preserves on outage
   assert.equal(s4.entry.season, 2);
 });
 
-test("v9.4.19: live catalog unification, poster URL fingerprint v=hash, bundle validation, and wiring", () => {
+test("v9.4.20: live catalog unification, poster URL fingerprint v=hash, bundle validation, and wiring", () => {
   const nowMs = Date.parse("2026-12-25T09:00:00.000Z");
   const central = {
     tmdbId: 999, season: 1, lastVerifiedEp: 16, rangeStart: 15, rangeEnd: 16,
@@ -115,7 +115,7 @@ test("v9.4.19: live catalog unification, poster URL fingerprint v=hash, bundle v
 
   assert.equal(validatePosterStateBundle({ schema: POSTER_STATE_SCHEMA_VERSION, updatedAt: new Date(nowMs).toISOString(), entries: { "999": central } }, nowMs), true);
   assert.equal(validatePosterStateBundle({ schema: 99, updatedAt: new Date(nowMs).toISOString(), entries: {} }, nowMs), false);
-  const pruned = prunePosterStateEntries({ fresh: central, old: { ...central, updatedAt: "2026-06-01T00:00:00.000Z" } }, nowMs);
+  const pruned = prunePosterStateEntries({ fresh: central, old: { ...central, updatedAt: "2025-01-01T00:00:00.000Z" } }, nowMs);
   assert.ok(pruned.fresh && !pruned.old);
 
   const workerSrc = fs.readFileSync("worker.js", "utf8");

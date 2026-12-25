@@ -10,7 +10,7 @@ import {
   applyUnifiedPosterStateToLive, prunePosterStateEntries
 } from "../src/shared/poster-state.mjs";
 
-test("v9.4.19 integration: 2-cycle mass-drop guard persists, blocks on errors, and resets on recovery", () => {
+test("v9.4.20 integration: 2-cycle mass-drop guard persists, blocks on errors, and resets on recovery", () => {
   const c1 = evaluateMassDropTransition(null, { entryCount: 20, prevEntryCount: 100, catalogsBuilt: 5, checkedCount: 100, errorCount: 0, nowIso: "2026-12-25T08:00:00.000Z" });
   assert.equal(c1.allowed, false);
   assert.equal(c1.shouldPersistGuard, true);
@@ -28,7 +28,7 @@ test("v9.4.19 integration: 2-cycle mass-drop guard persists, blocks on errors, a
   assert.equal(c3.shouldPersistGuard, false);
 });
 
-test("v9.4.19 integration: episodeProgress survives natural expiry & 45d hiatus and blocks Day 20 regression", () => {
+test("v9.4.20 integration: episodeProgress survives natural expiry & 45d hiatus and blocks Day 20 regression", () => {
   const d1 = Date.parse("2026-12-01T12:00:00.000Z"), d8 = Date.parse("2026-12-09T12:00:00.000Z");
   const d20 = Date.parse("2026-12-21T12:00:00.000Z"), d45 = Date.parse("2027-01-15T12:00:00.000Z");
 
@@ -47,7 +47,7 @@ test("v9.4.19 integration: episodeProgress survives natural expiry & 45d hiatus 
   assert.equal(s45.entry.label, "اليوم ح17-18");
 });
 
-test("v9.4.19 integration: season hash sync with identical label/color and 2-cycle rangeSplitConfirmed", () => {
+test("v9.4.20 integration: season hash sync with identical label/color and 2-cycle rangeSplitConfirmed", () => {
   const nowMs = Date.parse("2026-12-25T10:00:00.000Z");
   const s1 = reconcileSeriesPosterState(null, { tmdbId: 707, season: 1, lastVerifiedEp: 16, rangeStart: 16, rangeEnd: 16, airDate: "2026-12-24", label: "جديد ح16", color: "ea580c", isDynamic: true }, { nowMs: nowMs - 86400000, todayStr: "2026-12-24", sourceState: "ok" }).entry;
   const s2Scan = reconcileSeriesPosterState(s1, { tmdbId: 707, season: 2, lastVerifiedEp: 16, rangeStart: 16, rangeEnd: 16, airDate: "2026-12-24", label: "جديد ح16", color: "ea580c", isDynamic: true }, { nowMs, todayStr: "2026-12-25", sourceState: "ok" }).entry;
@@ -67,7 +67,7 @@ test("v9.4.19 integration: season hash sync with identical label/color and 2-cyc
   assert.equal(cyc2.entry.label, "جديد ح16");
 });
 
-test("v9.4.19 integration: A/B atomic snapshot slots with generationId and auto-rollback to previous slot", async () => {
+test("v9.4.20 integration: A/B atomic snapshot slots with generationId and auto-rollback to previous slot", async () => {
   const genA = buildGenerationId(new Date("2026-12-25T17:00:00.000Z"));
   const genB = buildGenerationId(new Date("2026-12-25T17:30:00.000Z"));
   assert.equal(selectNextSnapshotSlot({ activeSlot: "a" }), "b");

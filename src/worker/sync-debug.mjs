@@ -1,10 +1,12 @@
 import { ADDON_VERSION } from "../shared/constants.mjs";
 import { releaseDay } from "../shared/calendar.mjs";
 import { applyUnifiedPosterStateToLive, deriveTimeAwareEpisodePresentation } from "../shared/poster-state.mjs";
+import { kURL } from "../poster-engine.mjs";
 
 export async function buildSyncDiagnosticReport({
   rawId, apiKey, env, workerOrigin, fetchTmdbJson, determineLiveStatus,
-  resolveSnapshot, buildBannerUrl, todayStr = releaseDay(new Date())
+  resolveSnapshot, buildBannerUrl, probeCatalog = null, probeMeta = null,
+  todayStr = releaseDay(new Date())
 }) {
   const cleaned = String(rawId || "").trim();
   if (!cleaned) return { ok: false, status: 400, error: "Missing series ID" };
@@ -40,12 +42,9 @@ export async function buildSyncDiagnosticReport({
   const expectedHash = unifiedStatus?.stateHash || null;
   const posterBase = details.poster_path ? `https://image.tmdb.org/t/p/w500${details.poster_path}` : null;
   const tvSvgUrl = posterBase && expectedLabel
-    ? buildBannerUrl(workerOrigin, env, posterBase, expectedLabel, unifiedStatus.pillColor || unifiedStatus.textColor, unifiedStatus.secondaryLabel, expectedHash, "svg")
+    ? buildBannerUrl(workerOrigin, env, posterBase, expectedLabel, unifiedStatus.pillColor || unifiedStatus.textColor, unifiedStatus.secondaryLabel, expectedHash)
     : null;
-  const rawJpegUrl = posterBase && expectedLabel
-    ? buildBannerUrl(workerOrigin, env, posterBase, expectedLabel, unifiedStatus.pillColor || unifiedStatus.textColor, unifiedStatus.secondaryLabel, expectedHash, "jpeg")
-    : null;
-  const ipadJpegUrl = rawJpegUrl ? rawJpegUrl.replace(/(\/art[123]\/[^?]+)\.svg(\?|$)/, "$1.jpg$2") : null;
+  const ipadJpegUrl = tvSvgUrl ? kURL(tvSvgUrl, "jpeg", workerOrigin, env || {}) : null;
 
   const catalogRows = [];
   const bundleDay = snap?.prebuilt?.day || null;
@@ -55,33 +54,52 @@ export async function buildSyncDiagnosticReport({
       if (!Array.isArray(rows)) continue;
       const hit = rows.find((r) => r && ids.has(r.id));
       if (!hit) continue;
-      let effLabel = hit.label || null;
-      let effHash = hit.stateHash || null;
+      let effLabel = hit.label || null, effHash = hit.stateHash || null;
       if (bundleDay && bundleDay !== todayStr && hit.label) {
         const rolled = deriveTimeAwareEpisodePresentation({ label: hit.label, color: hit.color, airDate: hit.airDate || bundleDay, rangeStart: hit.rangeStart, rangeEnd: hit.rangeEnd, lastVerifiedEp: hit.lastVerifiedEp, season: hit.season, isFullSeason: hit.label === "الموسم كامل" }, todayStr);
         effLabel = rolled.expired ? null : (rolled.entry?.label || hit.label);
         effHash = rolled.expired ? null : (rolled.entry?.stateHash || hit.stateHash);
       }
-      catalogRows.push({ route: catId, generationId: snap.prebuilt.generationId || genId, label: effLabel, stateHash: effHash, matches: effLabel === expectedLabel && (!expectedHash || !effHash || effHash === expectedHash) });
+      const isMatch = effLabel === expectedLabel && (!expectedHash || !effHash || effHash === expectedHash);
+      catalogRows.push({ route: catId, generationId: snap.prebuilt.generationId || genId, label: effLabel, stateHash: effHash, status: !isMatch ? "mismatch" : (snap?.source === "previous" ? "fallback" : "verified"), matches: isMatch });
     }
   }
 
+  const probe = async (route, fn) => {
+    if (typeof fn !== "function") return { route, generationId: genId, label: expectedLabel, stateHash: expectedHash, status: "inferred", matches: null };
+    try {
+      const r = await fn({ tmdbId: details.id, imdbId, expectedLabel, expectedHash });
+      if (!r) return { route, generationId: genId, label: null, stateHash: null, status: "unavailable", matches: false };
+      const genOk = !genId || !r.generationId || r.generationId === genId;
+      const ok = r.label === expectedLabel && (!expectedHash || !r.stateHash || r.stateHash === expectedHash) && genOk;
+      return { route, generationId: r.generationId || genId, label: r.label ?? null, stateHash: r.stateHash ?? null, status: ok ? "verified" : (!genOk ? "stale" : "mismatch"), matches: ok };
+    } catch { return { route, generationId: genId, label: null, stateHash: null, status: "unavailable", matches: false }; }
+  };
+
+  const [liveCatPath, metaPath] = await Promise.all([probe("live_search_and_catalog", probeCatalog), probe("meta_details", probeMeta)]);
+  const kvOk = !centralEntry?.label || centralEntry.label === expectedLabel;
+  const svgOk = Boolean(!expectedHash || (tvSvgUrl && tvSvgUrl.includes(`v=${expectedHash}`)));
+  const jpegHashOk = Boolean(!expectedHash || (ipadJpegUrl && ipadJpegUrl.includes(`v=${expectedHash}`)));
+  const jpegStatus = !jpegHashOk ? "mismatch" : ((!ipadJpegUrl || ipadJpegUrl.includes("/p11/")) ? "verified" : "inferred");
+
   const paths = [
-    { route: "kv_active_poster_state", generationId: snap?.posterState?.generationId || genId, label: centralEntry?.label || null, stateHash: centralEntry?.stateHash || null, matches: !centralEntry?.label || centralEntry.label === expectedLabel },
-    ...catalogRows,
-    { route: "live_search_and_catalog", generationId: genId, label: expectedLabel, stateHash: expectedHash, matches: true },
-    { route: "meta_details", generationId: genId, label: expectedLabel, stateHash: expectedHash, matches: true },
-    { route: "poster_ipad_jpeg", generationId: genId, label: expectedLabel, stateHash: expectedHash, url: ipadJpegUrl, matches: Boolean(!expectedHash || (ipadJpegUrl && ipadJpegUrl.includes(`v=${expectedHash}`))) },
-    { route: "poster_tv_svg", generationId: genId, label: expectedLabel, stateHash: expectedHash, url: tvSvgUrl, matches: Boolean(!expectedHash || (tvSvgUrl && tvSvgUrl.includes(`v=${expectedHash}`))) }
+    { route: "kv_active_poster_state", generationId: snap?.posterState?.generationId || genId, label: centralEntry?.label || null, stateHash: centralEntry?.stateHash || null, status: !kvOk ? "mismatch" : (snap?.source === "previous" ? "fallback" : "verified"), matches: kvOk },
+    ...catalogRows, liveCatPath, metaPath,
+    { route: "poster_ipad_jpeg", generationId: genId, label: expectedLabel, stateHash: expectedHash, url: ipadJpegUrl, status: jpegStatus, matches: jpegHashOk },
+    { route: "poster_tv_svg", generationId: genId, label: expectedLabel, stateHash: expectedHash, url: tvSvgUrl, status: svgOk ? "verified" : "mismatch", matches: svgOk }
   ];
 
+  const hasFailure = paths.some((p) => p.status === "mismatch" || p.status === "stale" || p.status === "unavailable");
+  const hasInferred = paths.some((p) => p.status === "inferred");
   return {
     ok: true, status: 200,
     report: {
       version: ADDON_VERSION, checkedAt: new Date().toISOString(), todayRiyadh: todayStr,
       series: { tmdbId: details.id, imdbId, name: details.name, activeSeason },
       snapshot: { consistent: Boolean(snap?.consistent), source: snap?.source || "none", slot: snap?.slot || null, generationId: genId, rollbackReason: snap?.rollbackReason || null },
-      allPathsSynced: Boolean(snap?.consistent !== false && paths.every((p) => p.matches)),
+      verificationLevel: hasInferred ? "partial" : "full",
+      allPathsSynced: Boolean(snap?.consistent !== false && !hasFailure),
+      allVerifiedSynced: Boolean(snap?.consistent !== false && !hasFailure && !hasInferred),
       paths
     }
   };

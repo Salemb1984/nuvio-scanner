@@ -3,22 +3,24 @@ import { validatePrebuiltBundle } from "./kv-schema.mjs";
 import { releaseDay } from "./calendar.mjs";
 import {
   POSTER_STATE_KV_KEY, SNAPSHOT_POINTER_KV_KEY, POSTER_STATE_SCHEMA_VERSION,
-  getSnapshotSlotKeys, validateSnapshotPointer, validatePosterStateBundle
+  getSnapshotSlotKeys, selectNextSnapshotSlot, validateSnapshotPointer, validatePosterStateBundle
 } from "./poster-state.mjs";
 
 export const EPISODE_PROGRESS_KV_KEY = `${LOCK_NAMESPACE}:episode_progress:v1`;
 export const EPISODE_PROGRESS_TTL_SEC = 365 * 86400;
 export const PUBLISH_HEALTH_KV_KEY = `${LOCK_NAMESPACE}:publish_health:v1`;
+export const DEFAULT_SERVING_STALE_MS = 90 * 60 * 1000;
 
 export async function resolveConsistentSnapshotFromKv(
   kvGetJson,
-  { nowMs = Date.now(), todayStr = releaseDay(new Date(nowMs)) } = {}
+  { nowMs = Date.now(), todayStr = releaseDay(new Date(nowMs)), preloadedPointer = undefined } = {}
 ) {
   if (typeof kvGetJson !== "function") {
     return { consistent: false, source: "none", slot: null, generationId: null, prebuilt: null, posterState: null, pointer: null, rollbackReason: "no_kv" };
   }
   let pointerRaw = null;
-  try { pointerRaw = await kvGetJson(SNAPSHOT_POINTER_KV_KEY); } catch {}
+  if (preloadedPointer !== undefined) pointerRaw = preloadedPointer;
+  else { try { pointerRaw = await kvGetJson(SNAPSHOT_POINTER_KV_KEY); } catch {} }
   const hasPointer = Boolean(pointerRaw && typeof pointerRaw === "object");
   const pointer = validateSnapshotPointer(pointerRaw, nowMs) ? pointerRaw : null;
 
@@ -67,6 +69,32 @@ export async function resolveConsistentSnapshotFromKv(
   if (lp && !hasPointer) return { consistent: true, source: "legacy_prebuilt_only", slot: "legacy", generationId: legacyPrebuilt.generationId || "legacy", prebuilt: legacyPrebuilt, posterState: null, pointer: null, rollbackReason: null };
   if (ls && !hasPointer) return { consistent: true, source: "legacy_poster_only", slot: "legacy", generationId: legacyPosterState.generationId || "legacy", prebuilt: null, posterState: legacyPosterState, pointer: null, rollbackReason: null };
   return { consistent: false, source: "none", slot: null, generationId: null, prebuilt: null, posterState: null, pointer: null, rollbackReason: hasPointer ? "expired_pointer_no_valid_fallback" : "no_snapshot_available" };
+}
+
+export function selectRecoverySafeNextSlot(consistentSnap) {
+  const recoveredSlot = (consistentSnap?.slot === "a" || consistentSnap?.slot === "b") ? consistentSnap.slot : null;
+  const recoveredGenId = consistentSnap?.consistent ? (consistentSnap.generationId || null) : null;
+  if (recoveredSlot) {
+    return { nextSlot: selectNextSnapshotSlot({ activeSlot: recoveredSlot }), protectedSlot: recoveredSlot, protectedGenerationId: recoveredGenId };
+  }
+  const ptr = consistentSnap?.pointer || null;
+  return {
+    nextSlot: selectNextSnapshotSlot(ptr),
+    protectedSlot: (ptr?.activeSlot === "a" || ptr?.activeSlot === "b") ? ptr.activeSlot : null,
+    protectedGenerationId: ptr?.generationId || null
+  };
+}
+
+export function classifyServingHealth(consistentSnap, { publishedThisRun = false, nowMs = Date.now(), staleAgeMs = DEFAULT_SERVING_STALE_MS } = {}) {
+  if (publishedThisRun) return { servingHealthy: true, servingState: "healthy", ageMs: 0 };
+  if (!consistentSnap || !consistentSnap.consistent || !consistentSnap.prebuilt) {
+    return { servingHealthy: false, servingState: "unavailable", ageMs: null };
+  }
+  const ts = consistentSnap.prebuilt.generatedAt ? Date.parse(consistentSnap.prebuilt.generatedAt) : NaN;
+  const ageMs = Number.isFinite(ts) ? Math.max(0, nowMs - ts) : null;
+  if (ageMs !== null && ageMs > staleAgeMs) return { servingHealthy: false, servingState: "stale", ageMs };
+  if (consistentSnap.source === "previous") return { servingHealthy: true, servingState: "degraded", ageMs };
+  return { servingHealthy: true, servingState: "healthy", ageMs };
 }
 
 export function extractLongTermEpisodeProgress(entries = {}) {
@@ -140,6 +168,7 @@ export function updatePublishHealthDoc(prevDoc, outcome = {}) {
     lastPublishedSlot: published ? (outcome.slot || null) : (prev.lastPublishedSlot || null),
     consecutivePublishFailures: published ? 0 : (prevConsec + 1),
     partialWriteFailures: Number(prev.partialWriteFailures || 0) + (outcome.partialFailure ? 1 : 0),
+    pointerWriteFailures: Number(prev.pointerWriteFailures || 0) + (outcome.pointerFailure ? 1 : 0),
     lastFailureReason: published ? null : (outcome.reason || "publish_failed"),
     lastSuccessfulRecoveryAt: (published && prevConsec > 0) ? nowIso : (prev.lastSuccessfulRecoveryAt || null)
   };

@@ -24,7 +24,7 @@ function makeSlotPair(slot, genId, day, nowIso, label = "جديد ح15-16", hash
   ];
 }
 
-test("v9.4.19 #1-4 & #6: atomic A/B consistency blocks mixed slots on partial writes, missing component, pointer fail, and gen mismatch", async () => {
+test("v9.4.20 #1-4 & #6: atomic A/B consistency blocks mixed slots on partial writes, missing component, pointer fail, and gen mismatch", async () => {
   const nowIso = new Date().toISOString(), day = todayR();
   const genA = buildGenerationId(new Date(), "runA"), genB = buildGenerationId(new Date(), "runB");
   assert.notEqual(genA, genB);
@@ -48,7 +48,7 @@ test("v9.4.19 #1-4 & #6: atomic A/B consistency blocks mixed slots on partial wr
   assert.equal(r4.source, "previous"); assert.equal(r4.slot, "a"); assert.ok(r4.rollbackReason.includes("generation_mismatch"));
 });
 
-test("v9.4.19 #5 & #7-8: generation-bound Edge cache bypasses stale A, 4-catalog same-run split blocked, and outage recovery works", async () => {
+test("v9.4.20 #5 & #7-8: generation-bound Edge cache bypasses stale A, 4-catalog same-run split blocked, and outage recovery works", async () => {
   resetSnapshotStoreCache();
   const nowIso = new Date().toISOString(), day = todayR();
   const genA = buildGenerationId(new Date(), "edgeA"), genB = buildGenerationId(new Date(), "edgeB");
@@ -81,7 +81,7 @@ test("v9.4.19 #5 & #7-8: generation-bound Edge cache bypasses stale A, 4-catalog
   assert.equal(h1.partialWriteFailures, 1); assert.equal(h2.consecutivePublishFailures, 0); assert.equal(h2.lastSuccessfulRecoveryAt, nowIso);
 });
 
-test("v9.4.19 #9-12: Riyadh midnight rollover, 45d hiatus long-term progress, S1->S2 hash, JPEG/SVG parity, /debug/sync & X-Nuvio headers", async () => {
+test("v9.4.20 #9-12: Riyadh midnight rollover, 45d hiatus long-term progress, S1->S2 hash, JPEG/SVG parity, /debug/sync & X-Nuvio headers", async () => {
   assert.equal(validatePrebuiltBundle({ schema: 1, day: "2026-12-25", generatedAt: "2026-12-25T20:55:00.000Z", catalogs: {} }, "2026-12-26", Date.parse("2026-12-25T21:05:00.000Z")), true);
   assert.equal(deriveTimeAwareEpisodePresentation({ label: "اليوم ح15-16", color: "0284c7", airDate: "2026-12-25", rangeStart: 15, rangeEnd: 16, lastVerifiedEp: 16 }, "2026-12-26").entry.label, "جديد ح15-16");
 

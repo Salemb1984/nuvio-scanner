@@ -1,5 +1,5 @@
 import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, POSTER_STATE_SCHEMA_VERSION, POSTER_STATE_TTL_SEC, getSnapshotSlotKeys, selectNextSnapshotSlot, buildGenerationId, validateSnapshotPointer, detectConfirmedRangeSplit, evaluateMassDropTransition, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, reconcileSeriesPosterState, appendPosterHistoryEvent, prunePosterHistoryEntries, canPersistPosterStateEntries, shouldPersistPosterStateDoc, prunePosterStateEntries } from "./src/shared/poster-state.mjs";
-import { EPISODE_PROGRESS_KV_KEY, EPISODE_PROGRESS_TTL_SEC, PUBLISH_HEALTH_KV_KEY, resolveConsistentSnapshotFromKv, extractLongTermEpisodeProgress, hasEpisodeProgressChanged, mergeEpisodeProgressIntoPosterEntries, updatePublishHealthDoc } from "./src/shared/snapshot-sync.mjs";
+import { EPISODE_PROGRESS_KV_KEY, EPISODE_PROGRESS_TTL_SEC, PUBLISH_HEALTH_KV_KEY, resolveConsistentSnapshotFromKv, selectRecoverySafeNextSlot, classifyServingHealth, extractLongTermEpisodeProgress, hasEpisodeProgressChanged, mergeEpisodeProgressIntoPosterEntries, updatePublishHealthDoc } from "./src/shared/snapshot-sync.mjs";
 import { shouldSkipBackupScheduledRun } from "./src/shared/cron-guard.mjs";
 import { pathToFileURL } from "node:url";
 import {
@@ -2431,19 +2431,24 @@ async function main() {
         console.warn("[SNAPSHOT] Publish aborted (" + guardRes.reason + ")");
       } else if (catalogNames.length > 0) {
         const generationId = _lastPosterStateSync.generationId || buildGenerationId(now);
-        const nextSlot = selectNextSnapshotSlot(_lastPosterStateSync.prevPointerDoc);
+        const slotPlan = selectRecoverySafeNextSlot(_lastPosterStateSync.consistentSnap);
+        const nextSlot = slotPlan.nextSlot;
         const slotKeys = getSnapshotSlotKeys(nextSlot);
         prebuiltBundle.generationId = generationId; prebuiltBundle.slot = nextSlot;
         const posterStateDoc = { schema: POSTER_STATE_SCHEMA_VERSION, generationId, slot: nextSlot, changedAt: _lastPosterStateSync.changed ? nowIso : (_lastPosterStateSync.prevDoc?.changedAt || nowIso), verifiedAt: nowIso, generatedAt: nowIso, updatedAt: nowIso, count: entryCount, stats: { regressionsBlocked: _lastPosterStateSync.regressionsBlocked, rangeShrinksBlocked: _lastPosterStateSync.rangeShrinksBlocked }, entries: _lastPosterStateSync.entries };
         const [prebuiltOk, posterOk] = await Promise.all([kvPutJson(slotKeys.prebuiltKey, prebuiltBundle, PREBUILT_TTL_SEC), kvPutJson(slotKeys.posterStateKey, posterStateDoc, POSTER_STATE_TTL_SEC)]);
         if (prebuiltOk && posterOk) {
-          const pointerDoc = { schema: POSTER_STATE_SCHEMA_VERSION, activeSlot: nextSlot, previousSlot: _lastPosterStateSync.prevPointerDoc?.activeSlot || null, generationId, previousGenerationId: _lastPosterStateSync.prevPointerDoc?.generationId || null, stats: { catalogs: stats.prebuiltCatalogs, items: stats.prebuiltItems, posterStates: entryCount, regressionsBlocked: _lastPosterStateSync.regressionsBlocked, rangeShrinksBlocked: _lastPosterStateSync.rangeShrinksBlocked }, updatedAt: nowIso };
+          const pointerDoc = { schema: POSTER_STATE_SCHEMA_VERSION, activeSlot: nextSlot, previousSlot: slotPlan.protectedSlot, generationId, previousGenerationId: slotPlan.protectedGenerationId, stats: { catalogs: stats.prebuiltCatalogs, items: stats.prebuiltItems, posterStates: entryCount, regressionsBlocked: _lastPosterStateSync.regressionsBlocked, rangeShrinksBlocked: _lastPosterStateSync.rangeShrinksBlocked }, updatedAt: nowIso };
           if (await kvPutJson(SNAPSHOT_POINTER_KV_KEY, pointerDoc, POSTER_STATE_TTL_SEC)) {
             stats.prebuiltWritten = true; stats.generationId = generationId; stats.activeSlot = nextSlot; stats.posterRegressionsBlocked = _lastPosterStateSync.regressionsBlocked;
             const nextProgress = extractLongTermEpisodeProgress(_lastPosterStateSync.entries);
             if (hasEpisodeProgressChanged(_lastPosterStateSync.prevProgressDoc?.entries || {}, nextProgress)) await kvPutJson(EPISODE_PROGRESS_KV_KEY, { schema: POSTER_STATE_SCHEMA_VERSION, updatedAt: nowIso, generationId, entries: nextProgress }, EPISODE_PROGRESS_TTL_SEC);
             await kvPutJson(PUBLISH_HEALTH_KV_KEY, updatePublishHealthDoc(_lastPosterStateSync.prevPublishHealthDoc, { published: true, generationId, slot: nextSlot, nowIso }), POSTER_STATE_TTL_SEC);
             console.log("[SNAPSHOT] Published " + generationId + " to slot " + nextSlot.toUpperCase() + " (" + stats.prebuiltCatalogs + " catalogs, " + entryCount + " states)");
+          } else {
+            stats.pointerWriteFailures = (stats.pointerWriteFailures || 0) + 1;
+            await kvPutJson(PUBLISH_HEALTH_KV_KEY, updatePublishHealthDoc(_lastPosterStateSync.prevPublishHealthDoc, { published: false, pointerFailure: true, reason: "pointer_write_failed", nowIso }), POSTER_STATE_TTL_SEC);
+            console.warn("[SNAPSHOT] Pointer write failed for slot " + nextSlot.toUpperCase());
           }
         } else { stats.partialWriteFailures = (stats.partialWriteFailures || 0) + 1; await kvPutJson(PUBLISH_HEALTH_KV_KEY, updatePublishHealthDoc(_lastPosterStateSync.prevPublishHealthDoc, { published: false, partialFailure: true, reason: "partial_slot_write", nowIso }), POSTER_STATE_TTL_SEC); console.warn("[SNAPSHOT] Partial write on slot " + nextSlot.toUpperCase()); }
       }
@@ -2469,11 +2474,13 @@ async function main() {
   stats.durationSec = Math.round((Date.now() - startMs) / 1000);
 
   const scannerHealthy = !stats.processingErrors && !stats.moviesDeferred && !stats.seriesDeferred && !stats.aioErrors && !stats.discoveryFailures && !stats.scheduleReadErrors && !stats.scheduleWriteErrors;
-  const publishHealthy = Boolean(stats.prebuiltWritten) && !(stats.partialWriteFailures > 0);
-  const servingHealthy = Boolean(stats.prebuiltWritten || _lastPosterStateSync?.prevPointerDoc);
+  const publishHealthy = Boolean(stats.prebuiltWritten) && !(stats.partialWriteFailures > 0) && !(stats.pointerWriteFailures > 0);
+  const servingEval = classifyServingHealth(_lastPosterStateSync?.consistentSnap, { publishedThisRun: Boolean(stats.prebuiltWritten), nowMs: Date.now() });
+  const servingHealthy = servingEval.servingHealthy;
+  const servingState = servingEval.servingState;
   const healthy = scannerHealthy && publishHealthy;
 
-  if (!(await kvPutJson(LOCK_NAMESPACE + ":scanner:heartbeat", { ...stats, healthy, scannerHealthy, publishHealthy, servingHealthy })) || stats.processingErrors) {
+  if (!(await kvPutJson(LOCK_NAMESPACE + ":scanner:heartbeat", { ...stats, healthy, scannerHealthy, publishHealthy, servingHealthy, servingState })) || stats.processingErrors) {
     process.exitCode = 1;
   }
 

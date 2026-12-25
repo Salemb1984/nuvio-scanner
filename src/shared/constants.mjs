@@ -3,9 +3,9 @@
  * Used by both Cloudflare Worker (worker.js) and External Scanner (scanner.mjs).
  */
 
-export const ADDON_VERSION = "9.4.19";
-export const RENDER_VERSION = "9.4.19";
-export const SCANNER_VERSION = "9.4.19";
+export const ADDON_VERSION = "9.4.20";
+export const RENDER_VERSION = "9.4.20";
+export const SCANNER_VERSION = "9.4.20";
 export const STATIC_ADDON_ID = "com.nuvio.ultimate.tmdb.pro";
 
 export const LOCK_NAMESPACE = "v-lock-kv-v1";

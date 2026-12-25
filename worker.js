@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.4.19 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.20 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -6,8 +6,8 @@ import { handleScheduledCron, CRON_STATE_KV_KEY, buildCronStatusReport } from ".
 import { buildMergedSeriesCacheKey, computeMergedEpisodesCacheTtl, readMergedVideosEdgeCache, writeMergedVideosEdgeCache } from "./src/worker/series-cache.mjs";
 import { buildSeriesDiagnosticReport } from "./src/worker/series-debug.mjs";
 import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, getSnapshotSlotKeys, validateSnapshotPointer, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, deriveTimeAwareEpisodePresentation, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
-import { readActiveSnapshotPointer, readPosterStateFromSnapshot, readPrebuiltFromActiveSnapshot, resolveConsistentSnapshot } from "./src/worker/snapshot-store.mjs";
-import { PUBLISH_HEALTH_KV_KEY } from "./src/shared/snapshot-sync.mjs";
+import { createRequestScopedEnv, readActiveSnapshotPointer, readPosterStateFromSnapshot, readPrebuiltFromActiveSnapshot, resolveConsistentSnapshot } from "./src/worker/snapshot-store.mjs";
+import { PUBLISH_HEALTH_KV_KEY, classifyServingHealth } from "./src/shared/snapshot-sync.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
 import {
@@ -764,6 +764,7 @@ function clientResponse(response, isDynamic, hit) {
 
 const nuvioOriginal = {
   async fetch(request, env, ctx) {
+    env = createRequestScopedEnv(env);
     const url = new URL(request.url);
     const cfg = getRuntimeConfig(env, url.origin);
     const workerOrigin = cfg.workerOrigin;
@@ -961,7 +962,9 @@ const nuvioOriginal = {
         warnings.push("تحذير: لم تصل أي نبضة من الفاحص الخارجي إلى KV بعد.");
       }
 
-    const prebuiltDoc = validateSnapshotPointer(snapshotPointerDoc) ? ((await readKvMeta(getSnapshotSlotKeys(snapshotPointerDoc.activeSlot).prebuiltKey)) || legacyPrebuiltDoc) : legacyPrebuiltDoc;
+    const statusSnap = await resolveConsistentSnapshot(env, null, ctx);
+    const statusServing = classifyServingHealth(statusSnap);
+    const prebuiltDoc = statusSnap?.prebuilt || (validateSnapshotPointer(snapshotPointerDoc) ? ((await readKvMeta(getSnapshotSlotKeys(snapshotPointerDoc.activeSlot).prebuiltKey)) || legacyPrebuiltDoc) : legacyPrebuiltDoc);
     const prebuiltAgeMin = prebuiltDoc?.generatedAt && Number.isFinite(Date.parse(prebuiltDoc.generatedAt))
         ? Math.round((Date.now() - Date.parse(prebuiltDoc.generatedAt)) / 60000)
         : null;
@@ -1007,7 +1010,7 @@ const nuvioOriginal = {
         snapshot: { activeSlot: snapshotPointerDoc?.activeSlot || null, previousSlot: snapshotPointerDoc?.previousSlot || null, generationId: snapshotPointerDoc?.generationId || prebuiltDoc?.generationId || null, previousGenerationId: snapshotPointerDoc?.previousGenerationId || null, updatedAt: snapshotPointerDoc?.updatedAt || null, massDropGuard: massDropGuardDoc || null },
       prebuiltCatalogs: prebuiltSummary,
         awardsKv: awardsSummary,
-        persistentMetrics: { lastSuccessfulPublishAt: publishHealthDoc?.lastSuccessfulPublishAt || snapshotPointerDoc?.updatedAt || null, activeGenerationAgeSec: snapshotPointerDoc?.updatedAt && Number.isFinite(Date.parse(snapshotPointerDoc.updatedAt)) ? Math.max(0, Math.round((Date.now() - Date.parse(snapshotPointerDoc.updatedAt)) / 1000)) : null, servedGenerationId: snapshotPointerDoc?.generationId || prebuiltDoc?.generationId || null, partialWriteFailures: Number(publishHealthDoc?.partialWriteFailures || 0), consecutivePublishFailures: Number(publishHealthDoc?.consecutivePublishFailures || 0), lastRollbackReason: publishHealthDoc?.lastFailureReason || telemetry.lastRollbackReason || null, snapshotConsistency: Boolean(snapshotPointerDoc && prebuiltDoc && (!prebuiltDoc.generationId || prebuiltDoc.generationId === snapshotPointerDoc.generationId)), lastSuccessfulRecoveryAt: publishHealthDoc?.lastSuccessfulRecoveryAt || null, scannerHealthy: typeof scannerHeartbeat?.scannerHealthy === "boolean" ? scannerHeartbeat.scannerHealthy : Boolean(scannerHeartbeat?.healthy), publishHealthy: typeof scannerHeartbeat?.publishHealthy === "boolean" ? scannerHeartbeat.publishHealthy : Boolean(scannerHeartbeat?.prebuiltWritten), servingHealthy: Boolean(prebuiltDoc && validatePrebuiltBundle(prebuiltDoc, releaseDay())) },
+        persistentMetrics: { lastSuccessfulPublishAt: publishHealthDoc?.lastSuccessfulPublishAt || snapshotPointerDoc?.updatedAt || null, activeGenerationAgeSec: snapshotPointerDoc?.updatedAt && Number.isFinite(Date.parse(snapshotPointerDoc.updatedAt)) ? Math.max(0, Math.round((Date.now() - Date.parse(snapshotPointerDoc.updatedAt)) / 1000)) : null, servedGenerationId: snapshotPointerDoc?.generationId || prebuiltDoc?.generationId || null, partialWriteFailures: Number(publishHealthDoc?.partialWriteFailures || 0), pointerWriteFailures: Number(publishHealthDoc?.pointerWriteFailures || 0), consecutivePublishFailures: Number(publishHealthDoc?.consecutivePublishFailures || 0), lastRollbackReason: publishHealthDoc?.lastFailureReason || telemetry.lastRollbackReason || null, snapshotConsistency: Boolean(snapshotPointerDoc && prebuiltDoc && (!prebuiltDoc.generationId || prebuiltDoc.generationId === snapshotPointerDoc.generationId)), lastSuccessfulRecoveryAt: publishHealthDoc?.lastSuccessfulRecoveryAt || null, scannerHealthy: typeof scannerHeartbeat?.scannerHealthy === "boolean" ? scannerHeartbeat.scannerHealthy : Boolean(scannerHeartbeat?.healthy), publishHealthy: typeof scannerHeartbeat?.publishHealthy === "boolean" ? scannerHeartbeat.publishHealthy : Boolean(scannerHeartbeat?.prebuiltWritten), servingHealthy: statusServing.servingHealthy, servingState: statusServing.servingState, snapshotSource: statusSnap?.source || "none" },
       workerMemoryMetrics: getTelemetrySnapshot(),
       diagnostics: getTelemetrySnapshot(),
         externalScanner: {
@@ -1077,10 +1080,14 @@ const nuvioOriginal = {
       }
 
       const cache = typeof caches !== "undefined" ? caches.default : null;
-      const cleanMetaCacheKey = new Request(
-        `${workerOrigin}/__meta-endpoint-v3/${ADDON_VERSION}/${mediaType}/${encodeURIComponent(baseContentId)}`,
-        { method: "GET" }
-      );
+      const metaTodayStr = releaseDay(new Date());
+    const metaSnap = await resolveConsistentSnapshot(env, cache, ctx, { onRollback: (r) => { telemetry.snapshotFallbackCount += 1; telemetry.lastRollbackReason = r; }, onGenerationMismatch: () => { telemetry.generationMismatchCount += 1; } });
+    const metaGenTag = metaSnap?.generationId || "live";
+    headers["X-Nuvio-Generation"] = String(metaGenTag);
+    headers["X-Nuvio-Slot"] = String(metaSnap?.slot || "live").toUpperCase();
+    headers["X-Nuvio-Snapshot-Source"] = String(metaSnap?.source || "none");
+    headers["X-Nuvio-Consistency"] = metaSnap?.consistent ? "verified" : "degraded";
+    const cleanMetaCacheKey = new Request(workerOrigin + "/__meta-endpoint-v3/" + ADDON_VERSION + "/" + encodeURIComponent(metaGenTag) + "/" + encodeURIComponent(metaTodayStr) + "/" + mediaType + "/" + encodeURIComponent(baseContentId), { method: "GET" });
       const cachedMetaResp = await safeCacheMatch(cache, cleanMetaCacheKey);
       if (cachedMetaResp) {
         const isDyn = cachedMetaResp.headers.get("X-Nuvio-Dynamic") === "1";
@@ -1348,9 +1355,14 @@ const nuvioOriginal = {
       if (page > 500) return new Response(JSON.stringify({ metas: [] }), { headers });
 
       const cache = typeof caches !== "undefined" ? caches.default : null;
-      const canonicalCacheUrl = new URL(
-        `${workerOrigin}/__catalog-cache-v2/${ADDON_VERSION}/${encodeURIComponent(mediaType)}/${encodeURIComponent(catalogId)}`
-      );
+    const catalogTodayStr = releaseDay(new Date());
+    const catalogSnap = await resolveConsistentSnapshot(env, cache, ctx, { onRollback: (r) => { telemetry.snapshotFallbackCount += 1; telemetry.lastRollbackReason = r; }, onGenerationMismatch: () => { telemetry.generationMismatchCount += 1; } });
+    const catalogGenTag = catalogSnap?.generationId || "live";
+    headers["X-Nuvio-Generation"] = String(catalogGenTag);
+    headers["X-Nuvio-Slot"] = String(catalogSnap?.slot || "live").toUpperCase();
+    headers["X-Nuvio-Snapshot-Source"] = String(catalogSnap?.source || "none");
+    headers["X-Nuvio-Consistency"] = catalogSnap?.consistent ? "verified" : "degraded";
+    const canonicalCacheUrl = new URL(workerOrigin + "/__catalog-cache-v3/" + ADDON_VERSION + "/" + encodeURIComponent(catalogGenTag) + "/" + encodeURIComponent(catalogTodayStr) + "/" + encodeURIComponent(mediaType) + "/" + encodeURIComponent(catalogId));
       canonicalCacheUrl.searchParams.set("skip", String(skip));
       if (extraFilter) canonicalCacheUrl.searchParams.set("genre", extraFilter);
       if (searchQuery) canonicalCacheUrl.searchParams.set("search", searchQuery.trim());
@@ -1367,12 +1379,15 @@ const nuvioOriginal = {
 
       // 1. Instant Pre-Built Catalog fast-path from EARLY_KV (zero TMDB subrequests)
       if (isDefaultFirstPage) {
-        const prebuiltBundle = await getPrebuiltCatalogsBundle(env, cache, workerOrigin, ctx);
+        const prebuiltBundle = catalogSnap?.prebuilt || null;
         const prebuiltKey = `${mediaType}:${catalogId}`;
         const prebuiltRows = prebuiltBundle?.catalogs?.[prebuiltKey];
         if (Array.isArray(prebuiltRows) && (prebuiltRows.length > 0 || isEarlyCatalog)) {
           recordTelemetry("catalogPrebuiltHits");
-          const metas = prebuiltRows.map((row) => renderPrebuiltMeta(row, workerOrigin, env));
+          let metas = prebuiltRows.map((row) => renderPrebuiltMeta(row, workerOrigin, env, prebuiltBundle?.day || null, catalogTodayStr));
+        if (catalogId === "tv-today" && prebuiltBundle?.day && prebuiltBundle.day !== catalogTodayStr) {
+          metas = metas.filter((m) => { const d = String(m?.description || ""); return d.startsWith("اليوم") || d.startsWith("الموسم كامل"); });
+        }
           const isDynamicCatalog = isEarlyCatalog || catalogId === "tv-today" || prebuiltRows.some((r) => r.isDynamic);
           const jsonCacheMaxAge = (isEarlyCatalog || catalogId === "tv-today") ? 0 : (isDynamicCatalog ? 300 : 1800);
           const edgeMaxAge = (isEarlyCatalog || catalogId === "tv-today") ? 120 : 300;
@@ -1387,9 +1402,10 @@ const nuvioOriginal = {
             "Cache-Control": `public, max-age=${edgeMaxAge}`,
             "X-Nuvio-Dynamic": isDynamicCatalog ? "1" : "0",
             "X-Nuvio-Source": "prebuilt-kv",
-        "X-Nuvio-Generation": String(prebuiltBundle?.generationId || "legacy"),
-        "X-Nuvio-Slot": String(prebuiltBundle?.slot || "legacy").toUpperCase(),
-        "X-Nuvio-Snapshot-Source": String(prebuiltBundle?.slot ? "active" : "legacy")
+        "X-Nuvio-Generation": String(catalogSnap?.generationId || prebuiltBundle?.generationId || "legacy"),
+        "X-Nuvio-Slot": String(catalogSnap?.slot || prebuiltBundle?.slot || "legacy").toUpperCase(),
+        "X-Nuvio-Snapshot-Source": String(catalogSnap?.source || "legacy"),
+        "X-Nuvio-Consistency": catalogSnap?.consistent ? "verified" : "degraded"
           };
           const response = new Response(responseJsonBody, { headers: cacheHeaders });
           storeGood(ctx, cache, cacheKey, responseJsonBody, cacheHeaders, edgeMaxAge);
