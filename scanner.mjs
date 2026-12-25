@@ -2106,7 +2106,8 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
         airDate: badgeInfo.airDate || details.last_episode_to_air?.air_date || null, isFullSeason: Boolean(badgeInfo.isFullSeason),
         label: badgeInfo.label, color: badgeInfo.color, secondaryLabel: badgeInfo.secondaryLabel || null, isDynamic: Boolean(badgeInfo.isDynamic)
       } : null;
-      const rec = reconcileSeriesPosterState(_lastPosterStateSync.entries[String(details.id)] || null, candidatePayload, { nowMs: now.getTime(), todayStr, sourceState });
+      const dataCompleteness = badgeFetchMeta.seasonFetchFailed ? "partial_no_season" : "complete";
+      const rec = reconcileSeriesPosterState(_lastPosterStateSync.entries[String(details.id)] || null, candidatePayload, { nowMs: now.getTime(), todayStr, sourceState, dataCompleteness, seriesStatus: details.status || null });
       if (rec) {
         if (rec.changed) _lastPosterStateSync.changed = true;
         if (rec.historyEvent && appendPosterHistoryEvent(_lastPosterStateSync.historyEntries, details.id, rec.historyEvent)) {
@@ -2415,7 +2416,8 @@ async function main() {
     }
     if (_lastPosterStateSync) {
       const entryCount = Object.keys(_lastPosterStateSync.entries).length;
-      const emptyGuard = canPersistPosterStateEntries({ entryCount, catalogsBuilt: stats.prebuiltCatalogs, checkedCount: _lastPosterStateSync.checkedCount, errorCount: _lastPosterStateSync.sourceErrors });
+      const prevEntryCount = Object.keys(_lastPosterStateSync.prevDoc?.entries || {}).length;
+      const emptyGuard = canPersistPosterStateEntries({ entryCount, prevEntryCount, catalogsBuilt: stats.prebuiltCatalogs, checkedCount: _lastPosterStateSync.checkedCount, errorCount: _lastPosterStateSync.sourceErrors });
       const persistCheck = shouldPersistPosterStateDoc(_lastPosterStateSync.prevDoc, _lastPosterStateSync.changed, now.getTime());
       if (emptyGuard.allowed && persistCheck.persist) {
         const nowIso = now.toISOString();

@@ -1,9 +1,9 @@
-// Nuvio Ultimate Cinematic Pro 9.4.16 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.17 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
 import { handleScheduledCron, CRON_STATE_KV_KEY, buildCronStatusReport } from "./src/worker/cron-dispatcher.mjs";
-import { computeMergedEpisodesCacheTtl, readMergedVideosEdgeCache, writeMergedVideosEdgeCache } from "./src/worker/series-cache.mjs";
+import { buildMergedSeriesCacheKey, computeMergedEpisodesCacheTtl, readMergedVideosEdgeCache, writeMergedVideosEdgeCache } from "./src/worker/series-cache.mjs";
 import { buildSeriesDiagnosticReport } from "./src/worker/series-debug.mjs";
 import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
@@ -549,7 +549,7 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
   const cacheTtl = isEnded ? 86400 : 900;
   const todayStr = releaseDay(new Date());
   const edgeCache = typeof caches !== "undefined" ? caches.default : null;
-  const edgeCacheKey = details?.id ? `${details.id}:${imdbId || baseContentId}:${todayStr}` : null;
+  const edgeCacheKey = buildMergedSeriesCacheKey(details, imdbId || baseContentId, todayStr);
   const cachedMerged = await readMergedVideosEdgeCache(edgeCache, edgeCacheKey);
   if (cachedMerged?.videos?.length) {
     if (cachedMerged.usedCinemeta) seasonSnapshot?.set(CINEMETA_SNAPSHOT_KEY, cachedMerged.videos);
@@ -987,6 +987,7 @@ const nuvioOriginal = {
           minutesSinceLastPulse,
           lastRun: scannerHeartbeat || "لا توجد بيانات نبضة مسجلة بعد"
         },
+        cronStatus: buildCronStatusReport(cronStateDoc, scannerHeartbeat, env),
         sources: sourceHealth
       };
 
@@ -1030,8 +1031,7 @@ const nuvioOriginal = {
       const cleanId = safeDecode(rawIdSeg).trim();
 
       if (!["movie", "series"].includes(mediaType) || ! /^(?:tt\d{1,12}|tmdb:\d{1,12})(?::\d{1,5}:\d{1,5})?$/.test(cleanId)) {
-        return new Response(JSON.stringify({
-        cronStatus: buildCronStatusReport(cronStateDoc, scannerHeartbeat, env), meta: null }), { headers });
+        return new Response(JSON.stringify({ meta: null }), { headers });
       }
 
       const health = {failed:false};

@@ -42,7 +42,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run synced AIOStreams diagnostic (v9.4.16)
+      - name: Run synced AIOStreams diagnostic (v9.4.17)
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           AIOSTREAMS_URL: ${{ secrets.AIOSTREAMS_URL }}

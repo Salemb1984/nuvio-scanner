@@ -110,6 +110,44 @@ export function detectSeasonDistributionConflict(currentVideos, details = null, 
     if (v.season > curMaxSeason) curMaxSeason = v.season;
   }
 
+  const candReg = Array.isArray(candidateVideos) ? candidateVideos.filter(isRegularEpisode) : [];
+  const candCounts = new Map();
+  let candMaxSeason = 0;
+  for (const v of candReg) {
+    candCounts.set(v.season, (candCounts.get(v.season) || 0) + 1);
+    if (v.season > candMaxSeason) candMaxSeason = v.season;
+  }
+
+  if (candReg.length > 0 && curCounts.size >= 2 && candCounts.size >= 2) {
+    let overflowSeason = null;
+    let underflowSeason = null;
+    for (const [sn, cCount] of curCounts.entries()) {
+      if (candCounts.has(sn) && cCount > candCounts.get(sn)) overflowSeason = sn;
+    }
+    for (const [sn, caCount] of candCounts.entries()) {
+      if ((curCounts.get(sn) || 0) < caCount) underflowSeason = sn;
+    }
+    if (overflowSeason !== null && underflowSeason !== null) {
+      return { conflict: true, reason: `season_count_shift_candidate:S${overflowSeason}` };
+    }
+  }
+
+  let twoSourceConsensus = false;
+  if (candReg.length > 0 && curMaxSeason >= 2 && candMaxSeason >= curMaxSeason) {
+    let allEarlierSeasonsCompatible = true;
+    for (let sn = 1; sn < curMaxSeason; sn++) {
+      const cA = curCounts.get(sn) || 0;
+      const cB = candCounts.get(sn) || 0;
+      if (cA === 0 || cB === 0 || Math.abs(cA - cB) > 1) {
+        allEarlierSeasonsCompatible = false;
+        break;
+      }
+    }
+    if (allEarlierSeasonsCompatible && candCounts.has(curMaxSeason)) {
+      twoSourceConsensus = true;
+    }
+  }
+
   if (details && Array.isArray(details.seasons)) {
     const tmdbCounts = new Map();
     let tmdbMaxSeason = 0;
@@ -122,7 +160,10 @@ export function detectSeasonDistributionConflict(currentVideos, details = null, 
       }
     }
     if (tmdbCounts.size > 0) {
-      if (curMaxSeason > tmdbMaxSeason) return { conflict: true, reason: "more_seasons_than_tmdb" };
+      if (curMaxSeason > tmdbMaxSeason) {
+        if (twoSourceConsensus) return { conflict: false, reason: null, consensus: "cinemeta_tvmaze" };
+        return { conflict: true, reason: "more_seasons_than_tmdb" };
+      }
       let overflowSeason = null;
       let underflowSeason = null;
       for (const [sn, cCount] of curCounts.entries()) {
@@ -132,29 +173,12 @@ export function detectSeasonDistributionConflict(currentVideos, details = null, 
         if ((curCounts.get(sn) || 0) < tCount) underflowSeason = sn;
       }
       if (overflowSeason !== null && underflowSeason !== null) {
+        if (twoSourceConsensus) return { conflict: false, reason: null, consensus: "cinemeta_tvmaze" };
         return { conflict: true, reason: `season_count_shift_tmdb:S${overflowSeason}` };
       }
     }
   }
 
-  const candReg = Array.isArray(candidateVideos) ? candidateVideos.filter(isRegularEpisode) : [];
-  if (candReg.length > 0 && curCounts.size >= 2) {
-    const candCounts = new Map();
-    for (const v of candReg) candCounts.set(v.season, (candCounts.get(v.season) || 0) + 1);
-    if (candCounts.size >= 2) {
-      let overflowSeason = null;
-      let underflowSeason = null;
-      for (const [sn, cCount] of curCounts.entries()) {
-        if (candCounts.has(sn) && cCount > candCounts.get(sn)) overflowSeason = sn;
-      }
-      for (const [sn, caCount] of candCounts.entries()) {
-        if ((curCounts.get(sn) || 0) < caCount) underflowSeason = sn;
-      }
-      if (overflowSeason !== null && underflowSeason !== null) {
-        return { conflict: true, reason: `season_count_shift_candidate:S${overflowSeason}` };
-      }
-    }
-  }
   return { conflict: false, reason: null };
 }
 

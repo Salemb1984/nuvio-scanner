@@ -1,11 +1,27 @@
 import { extractIsoDate, daysBetweenIsoDates } from "../shared/cinemeta-client.mjs";
 
+export const SERIES_CACHE_SCHEMA_VERSION = "v9417";
+
 export const SERIES_CACHE_TTLS = {
   AIRING_TODAY: 600,
   ONGOING: 1800,
   HIATUS: 21600,
   ENDED: 604800
 };
+
+export function buildMergedSeriesCacheKey(details, baseId, todayStr) {
+  if (!details?.id) return null;
+  const safeBase = baseId || `tmdb:${details.id}`;
+  const isEnded = details.status === "Ended" || details.status === "Canceled";
+  if (isEnded) {
+    const lastAir = extractIsoDate(details.last_episode_to_air?.air_date || details.last_air_date);
+    const ageDays = lastAir && todayStr ? daysBetweenIsoDates(todayStr, lastAir) : null;
+    if (!lastAir || ageDays === null || ageDays > 14) {
+      return `${SERIES_CACHE_SCHEMA_VERSION}:ended:${details.id}:${safeBase}`;
+    }
+  }
+  return `${SERIES_CACHE_SCHEMA_VERSION}:live:${details.id}:${safeBase}:${todayStr || ""}`;
+}
 
 export function computeMergedEpisodesCacheTtl(videos, details, todayStr) {
   const isEnded = details?.status === "Ended" || details?.status === "Canceled";
@@ -44,7 +60,7 @@ export function computeMergedEpisodesCacheTtl(videos, details, todayStr) {
 }
 
 function buildEdgeCacheUrl(cacheKey) {
-  return `https://nuvio-edge-cache.internal/v9413/series-videos/${encodeURIComponent(cacheKey)}`;
+  return `https://nuvio-edge-cache.internal/${SERIES_CACHE_SCHEMA_VERSION}/series-videos/${encodeURIComponent(cacheKey)}`;
 }
 
 export async function readMergedVideosEdgeCache(cache, cacheKey) {
