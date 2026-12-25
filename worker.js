@@ -1,11 +1,12 @@
-// Nuvio Ultimate Cinematic Pro 9.4.17 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.18 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
 import { handleScheduledCron, CRON_STATE_KV_KEY, buildCronStatusReport } from "./src/worker/cron-dispatcher.mjs";
 import { buildMergedSeriesCacheKey, computeMergedEpisodesCacheTtl, readMergedVideosEdgeCache, writeMergedVideosEdgeCache } from "./src/worker/series-cache.mjs";
 import { buildSeriesDiagnosticReport } from "./src/worker/series-debug.mjs";
-import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
+import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, getSnapshotSlotKeys, validateSnapshotPointer, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
+import { readActiveSnapshotPointer, readPosterStateFromSnapshot, readPrebuiltFromActiveSnapshot } from "./src/worker/snapshot-store.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
 import {
   ADDON_VERSION,
@@ -81,6 +82,8 @@ const telemetry = {
   catalogDegraded: 0,
   awardsKvHits: 0,
   awardsFallback: 0,
+  posterRegressionsBlocked: 0,
+  snapshotFallbackCount: 0,
   recentEvents: []
 };
 function maybeResetTelemetry() {
@@ -109,6 +112,7 @@ function getTelemetrySnapshot() {
   return {
     windowStartedAt: new Date(telemetryStartedAt).toISOString(),
     ...telemetry,
+    prebuiltCacheHitRatePct: (telemetry.catalogPrebuiltHits + telemetry.catalogLiveHits) > 0 ? Number(((telemetry.catalogPrebuiltHits / (telemetry.catalogPrebuiltHits + telemetry.catalogLiveHits)) * 100).toFixed(1)) : 0,
     recentEvents: [...telemetry.recentEvents]
   };
 }
@@ -795,7 +799,8 @@ const nuvioOriginal = {
         determineLiveStatus: (d, snap) => computeRawSeriesStatus(d, env.TMDB_API_KEY, env, snap, null),
         readPosterState: () => readPosterStateBundle(env, typeof caches !== "undefined" ? caches.default : null, ctx),
         readPosterHistory: () => env?.EARLY_KV ? env.EARLY_KV.get(POSTER_HISTORY_KV_KEY, { type: "json" }).catch(() => null) : Promise.resolve(null),
-        readPrebuilt: () => env?.EARLY_KV ? env.EARLY_KV.get(PREBUILT_KV_KEY, { type: "json" }).catch(() => null) : Promise.resolve(null),
+        readPrebuilt: () => readPrebuiltFromActiveSnapshot(env, typeof caches !== "undefined" ? caches.default : null, ctx),
+        readSnapshotPointer: () => readActiveSnapshotPointer(env, typeof caches !== "undefined" ? caches.default : null, ctx),
         buildBannerUrl: buildCinematicTopBanner
       });
       return new Response(JSON.stringify(diag.ok ? diag.report : { error: diag.error }, null, 2), { status: diag.status, headers });
@@ -888,11 +893,13 @@ const nuvioOriginal = {
         return null;
       };
 
-      const [scannerHeartbeat, prebuiltDoc, awardsDoc, cronStateDoc, sourceHealth] = await Promise.all([
-        readScannerHeartbeat(),
-        readKvMeta(PREBUILT_KV_KEY),
-        readKvMeta(AWARDS_KV_KEY),
-        readKvMeta(CRON_STATE_KV_KEY),
+      const [scannerHeartbeat, snapshotPointerDoc, massDropGuardDoc, legacyPrebuiltDoc, awardsDoc, cronStateDoc, sourceHealth] = await Promise.all([
+      readScannerHeartbeat(),
+      readKvMeta(SNAPSHOT_POINTER_KV_KEY),
+      readKvMeta(MASS_DROP_GUARD_KV_KEY),
+      readKvMeta(PREBUILT_KV_KEY),
+      readKvMeta(AWARDS_KV_KEY),
+      readKvMeta(CRON_STATE_KV_KEY),
         Promise.all(
           earlySources.map(async (src) => {
             const t0 = Date.now();
@@ -937,7 +944,8 @@ const nuvioOriginal = {
         warnings.push("تحذير: لم تصل أي نبضة من الفاحص الخارجي إلى KV بعد.");
       }
 
-      const prebuiltAgeMin = prebuiltDoc?.generatedAt && Number.isFinite(Date.parse(prebuiltDoc.generatedAt))
+    const prebuiltDoc = validateSnapshotPointer(snapshotPointerDoc) ? ((await readKvMeta(getSnapshotSlotKeys(snapshotPointerDoc.activeSlot).prebuiltKey)) || legacyPrebuiltDoc) : legacyPrebuiltDoc;
+    const prebuiltAgeMin = prebuiltDoc?.generatedAt && Number.isFinite(Date.parse(prebuiltDoc.generatedAt))
         ? Math.round((Date.now() - Date.parse(prebuiltDoc.generatedAt)) / 60000)
         : null;
       const prebuiltSummary = prebuiltDoc?.catalogs
@@ -979,7 +987,8 @@ const nuvioOriginal = {
           aioStreamsConfigured: Boolean(env?.AIOSTREAMS_URL),
           statusProtectionEnabled: true
         },
-        prebuiltCatalogs: prebuiltSummary,
+        snapshot: { activeSlot: snapshotPointerDoc?.activeSlot || null, previousSlot: snapshotPointerDoc?.previousSlot || null, generationId: snapshotPointerDoc?.generationId || prebuiltDoc?.generationId || null, previousGenerationId: snapshotPointerDoc?.previousGenerationId || null, updatedAt: snapshotPointerDoc?.updatedAt || null, massDropGuard: massDropGuardDoc || null },
+      prebuiltCatalogs: prebuiltSummary,
         awardsKv: awardsSummary,
         diagnostics: getTelemetrySnapshot(),
         externalScanner: {
@@ -1837,8 +1846,8 @@ async function getPrebuiltCatalogsBundle(env, cache, workerOrigin, ctx) {
     } catch { warnOnce("prebuilt-cache-json"); }
   }
   try {
-    const doc = await env.EARLY_KV.get(PREBUILT_KV_KEY, { type: "json" });
-    if (!validatePrebuiltBundle(doc, releaseDay())) {
+    const doc = await readPrebuiltFromActiveSnapshot(env, cache, ctx, () => { telemetry.snapshotFallbackCount += 1; });
+    if (!doc) {
       return null;
     }
     const resp = new Response(JSON.stringify(doc), {
@@ -1853,48 +1862,8 @@ async function getPrebuiltCatalogsBundle(env, cache, workerOrigin, ctx) {
   }
 }
 
-let _posterStateMem = { kvRef: null, doc: null, expiresAt: 0 };
-let _posterStateInflight = null;
-
-async function readPosterStateBundle(env, cache, ctx = null) {
-  if (!env?.EARLY_KV) return null;
-  const nowMs = Date.now();
-  if (_posterStateMem.kvRef === env.EARLY_KV && _posterStateMem.doc && nowMs < _posterStateMem.expiresAt && validatePosterStateBundle(_posterStateMem.doc, nowMs)) {
-    return _posterStateMem.doc;
-  }
-  if (_posterStateInflight && _posterStateInflight.kvRef === env.EARLY_KV) {
-    return _posterStateInflight.promise;
-  }
-  const edgeReq = new Request("https://nuvio-edge-cache.internal/v9415/poster-state");
-  const promise = (async () => {
-    if (cache) {
-      try {
-        const hit = await cache.match(edgeReq);
-        if (hit?.ok) {
-          const doc = await hit.json();
-          if (validatePosterStateBundle(doc)) {
-            _posterStateMem = { kvRef: env.EARLY_KV, doc, expiresAt: Date.now() + 60000 };
-            return doc;
-          }
-        }
-      } catch {}
-    }
-    try {
-      const doc = await env.EARLY_KV.get(POSTER_STATE_KV_KEY, { type: "json" });
-      if (!validatePosterStateBundle(doc)) return null;
-      _posterStateMem = { kvRef: env.EARLY_KV, doc, expiresAt: Date.now() + 60000 };
-      if (cache) {
-        const resp = new Response(JSON.stringify(doc), { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=120" } });
-        const putP = cache.put(edgeReq, resp).catch(() => {});
-        if (ctx?.waitUntil) ctx.waitUntil(putP); else await putP;
-      }
-      return doc;
-    } catch { return null; }
-  })();
-  _posterStateInflight = { kvRef: env.EARLY_KV, promise };
-  try { return await promise; } finally {
-    if (_posterStateInflight?.promise === promise) _posterStateInflight = null;
-  }
+function readPosterStateBundle(env, cache, ctx = null) {
+  return readPosterStateFromSnapshot(env, cache, ctx, () => { telemetry.snapshotFallbackCount += 1; });
 }
 
 function renderPrebuiltMeta(row, workerOrigin, env) {
@@ -2200,7 +2169,10 @@ async function determineSeriesStatus(...args) {
   const liveStatus = await computeRawSeriesStatus(...args);
   if (!details?.id || !env?.EARLY_KV) return liveStatus;
   const posterStateDoc = await readPosterStateBundle(env, typeof caches !== "undefined" ? caches.default : null, null);
-  return applyUnifiedPosterStateToLive(liveStatus, posterStateDoc?.entries?.[String(details.id)] || null, details, { todayStr: releaseDay(new Date()), sourceFailed: Boolean(args[4]?.failed) });
+  const seasonData = args[3]?.get?.(liveStatus?.season) || null;
+  const resolved = applyUnifiedPosterStateToLive(liveStatus, posterStateDoc?.entries?.[String(details.id)] || null, details, { todayStr: releaseDay(new Date()), sourceFailed: Boolean(args[4]?.failed), dataCompleteness: args[4]?.failed ? "partial_no_season" : "complete", seasonData });
+  if (resolved?.unifiedDecision?.startsWith("preserved_")) telemetry.posterRegressionsBlocked += 1;
+  return resolved;
 }
 
 async function computeRawSeriesStatus(details, apiKey, env, seasonSnapshot, health = null) {

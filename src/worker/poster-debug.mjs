@@ -1,11 +1,17 @@
 import { ADDON_VERSION } from "../shared/constants.mjs";
 import { releaseDay, getBatchInfoFromSeason, getTrueOfficialAiredEpisodeFromSeason } from "../shared/calendar.mjs";
 import { computeNextHalfHourIso } from "../shared/cron-guard.mjs";
-import { getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, validateEpisodeBatchRange, applyUnifiedPosterStateToLive } from "../shared/poster-state.mjs";
+import {
+  getExpectedSeasonEpisodeCount,
+  resolveTodayAnchorAndFloor,
+  validateEpisodeBatchRange,
+  applyUnifiedPosterStateToLive
+} from "../shared/poster-state.mjs";
 
 export async function buildPosterDiagnosticReport({
   rawId, apiKey, env, workerOrigin, fetchTmdbJson, determineLiveStatus,
-  readPosterState, readPosterHistory = async () => null, readPrebuilt, buildBannerUrl,
+  readPosterState, readPosterHistory = async () => null, readPrebuilt,
+  readSnapshotPointer = async () => null, buildBannerUrl,
   todayStr = releaseDay(new Date())
 }) {
   const cleaned = String(rawId || "").trim();
@@ -29,8 +35,9 @@ export async function buildPosterDiagnosticReport({
   const activeSeason = Math.max(1, Number(nextEp?.season_number || lastEp?.season_number || 1));
   const expectedSeasonEpCount = getExpectedSeasonEpisodeCount(details, activeSeason);
 
-  const [activeSeasonData, posterStateDoc, posterHistoryDoc, prebuiltDoc] = await Promise.all([
+  const [activeSeasonData, pointerDoc, posterStateDoc, posterHistoryDoc, prebuiltDoc] = await Promise.all([
     fetchTmdbJson(`https://api.themoviedb.org/3/tv/${details.id}/season/${activeSeason}?api_key=${apiKey}&language=en-US`, 60, 4500, 1),
+    readSnapshotPointer(),
     readPosterState(),
     readPosterHistory(),
     readPrebuilt()
@@ -59,7 +66,9 @@ export async function buildPosterDiagnosticReport({
 
   const liveStatus = await determineLiveStatus(details, seasonSnapshot);
   const centralEntry = posterStateDoc?.entries?.[String(details.id)] || null;
-  const unifiedStatus = applyUnifiedPosterStateToLive(liveStatus, centralEntry, details, { todayStr });
+  const unifiedStatus = applyUnifiedPosterStateToLive(liveStatus, centralEntry, details, {
+    todayStr, seasonData: activeSeasonData, dataCompleteness: activeSeasonData ? "complete" : "partial_no_season"
+  });
   const historyEvents = Array.isArray(posterHistoryDoc?.entries?.[String(details.id)]) ? posterHistoryDoc.entries[String(details.id)] : [];
 
   const posterUrl = details.poster_path && unifiedStatus?.label
@@ -72,15 +81,37 @@ export async function buildPosterDiagnosticReport({
     for (const [catId, rows] of Object.entries(prebuiltDoc.catalogs)) {
       if (!Array.isArray(rows)) continue;
       const hit = rows.find((r) => r && contentIds.has(r.id));
-      if (hit) prebuiltMatches.push({ catalog: catId, label: hit.label || null, color: hit.color || null, stateHash: hit.stateHash || null, matchesUnified: hit.label === unifiedStatus?.label });
+      if (hit) {
+        prebuiltMatches.push({
+          catalog: catId, label: hit.label || null, color: hit.color || null, stateHash: hit.stateHash || null,
+          matchesUnified: hit.label === unifiedStatus?.label,
+          hashMatchesUnified: Boolean(hit.stateHash && unifiedStatus?.stateHash && hit.stateHash === unifiedStatus.stateHash)
+        });
+      }
     }
   }
+
+  const pointerGen = pointerDoc?.generationId || null;
+  const prebuiltGen = prebuiltDoc?.generationId || null;
+  const posterGen = posterStateDoc?.generationId || null;
+  const generationsConsistent = Boolean(
+    (!pointerGen || (prebuiltGen === pointerGen && posterGen === pointerGen)) &&
+    (!prebuiltGen || !posterGen || prebuiltGen === posterGen)
+  );
 
   return {
     ok: true,
     status: 200,
     report: {
       version: ADDON_VERSION, checkedAt: new Date().toISOString(), todayRiyadh: todayStr,
+      snapshotSync: {
+        activeSlot: pointerDoc?.activeSlot || null,
+        previousSlot: pointerDoc?.previousSlot || null,
+        pointerGenerationId: pointerGen,
+        prebuiltGenerationId: prebuiltGen,
+        posterStateGenerationId: posterGen,
+        consistent: generationsConsistent
+      },
       series: {
         tmdbId: details.id, imdbId, name: details.name, status: details.status, activeSeason, expectedSeasonEpCount,
         lastVerifiedOfficialEp: effectiveLastEpNum, effectiveAirDate: effectiveAirStr || null,
@@ -93,6 +124,8 @@ export async function buildPosterDiagnosticReport({
         todayDateBatch: todayBatchCheck && todayBatchCheck.rawEps.length > 0 ? { rawSameDayEps: todayBatchCheck.rawEps, valid: todayBatchCheck.valid, reason: todayBatchCheck.reason, isFullSeasonSingleDrop: Boolean(todayBatch?.isFullSeasonSingleDrop), todayAnchorEp, rejectedAnchorEp, priorAiredFloorEp: minFloorEp } : null
       },
       centralState: centralEntry ? {
+        episodeProgress: centralEntry.episodeProgress || { season: centralEntry.season, highestVerifiedEp: centralEntry.highestVerifiedEp ?? centralEntry.lastVerifiedEp ?? null },
+        posterPresentation: centralEntry.posterPresentation || (centralEntry.label ? { label: centralEntry.label, color: centralEntry.color } : null),
         season: centralEntry.season, lastVerifiedEp: centralEntry.lastVerifiedEp,
         highestVerifiedEp: centralEntry.highestVerifiedEp ?? centralEntry.lastVerifiedEp ?? null,
         displayEpisode: centralEntry.displayEpisode ?? null, verificationStatus: centralEntry.verificationStatus || null,

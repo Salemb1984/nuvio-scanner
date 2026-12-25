@@ -10,7 +10,7 @@ import {
 import { buildMergedSeriesCacheKey, SERIES_CACHE_SCHEMA_VERSION } from "../src/worker/series-cache.mjs";
 import { detectSeasonDistributionConflict } from "../src/shared/episode-resolver.mjs";
 
-test("v9.4.17: expired badge on Day 9 rejects 5-6 regression in BOTH Scanner and Live Worker and transitions safely to مستمر", () => {
+test("v9.4.18: expired badge on Day 9 rejects 5-6 regression in BOTH Scanner and Live Worker and transitions safely to مستمر", () => {
   const day1Entry = {
     tmdbId: 404, season: 1, lastVerifiedEp: 16, highestVerifiedEp: 16,
     highestVerifiedSeason: 1, highestVerifiedRangeStart: 15, highestVerifiedRangeEnd: 16,
@@ -48,7 +48,7 @@ test("v9.4.17: expired badge on Day 9 rejects 5-6 regression in BOTH Scanner and
   assert.equal(day10Res.entry.highestVerifiedEp, 18);
 });
 
-test("v9.4.17: unified engine blocks season regression in Live Worker identically to Scanner and prevents range shrinkage (15-16 -> 16)", () => {
+test("v9.4.18: unified engine blocks season regression in Live Worker identically to Scanner and prevents range shrinkage (15-16 -> 16)", () => {
   const nowMs = Date.parse("2026-12-25T10:00:00.000Z");
   const s2Central = {
     tmdbId: 505, season: 2, lastVerifiedEp: 16, highestVerifiedEp: 16, highestVerifiedSeason: 2,
@@ -80,7 +80,7 @@ test("v9.4.17: unified engine blocks season regression in Live Worker identicall
   assert.equal(splitOk.entry.label, "جديد ح16");
 });
 
-test("v9.4.17: near-empty mass-drop guard, ended series cache key stability, and Cinemeta+TVMaze two-source consensus", () => {
+test("v9.4.18: near-empty mass-drop guard, ended series cache key stability, and Cinemeta+TVMaze two-source consensus", () => {
   assert.equal(canPersistPosterStateEntries({ entryCount: 12, prevEntryCount: 500, catalogsBuilt: 5, checkedCount: 100, errorCount: 30 }).allowed, false);
   assert.equal(canPersistPosterStateEntries({ entryCount: 12, prevEntryCount: 500, catalogsBuilt: 5, checkedCount: 100, errorCount: 0, consecutiveMassDrops: 0 }).allowed, false);
   assert.equal(canPersistPosterStateEntries({ entryCount: 12, prevEntryCount: 500, catalogsBuilt: 5, checkedCount: 100, errorCount: 0, consecutiveMassDrops: 1 }).allowed, true);
@@ -111,7 +111,7 @@ test("v9.4.17: near-empty mass-drop guard, ended series cache key stability, and
   assert.equal(consensus.consensus, "cinemeta_tvmaze");
 });
 
-test("v9.4.17: /meta/series/invalid.json returns HTTP 200 {meta:null} (no 503) and /status includes cronStatus", async () => {
+test("v9.4.18: /meta/series/invalid.json returns HTTP 200 {meta:null} (no 503) and /status includes cronStatus", async () => {
   const origFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
   try {

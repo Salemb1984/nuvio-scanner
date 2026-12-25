@@ -1,19 +1,52 @@
-import { LOCK_NAMESPACE } from "./constants.mjs";
-import { daysBetweenIsoDates } from "./cinemeta-client.mjs";
+import { LOCK_NAMESPACE, PREBUILT_KV_KEY } from "./constants.mjs";
+import { daysBetweenIsoDates, extractIsoDate } from "./cinemeta-client.mjs";
 
 export const POSTER_STATE_KV_KEY = `${LOCK_NAMESPACE}:poster_state:v1`;
 export const POSTER_HISTORY_KV_KEY = `${LOCK_NAMESPACE}:poster_history:v1`;
+export const SNAPSHOT_POINTER_KV_KEY = `${LOCK_NAMESPACE}:active_snapshot:v1`;
+export const MASS_DROP_GUARD_KV_KEY = `${LOCK_NAMESPACE}:mass_drop_guard:v1`;
 export const POSTER_STATE_SCHEMA_VERSION = 1;
 export const POSTER_STATE_TTL_SEC = 14 * 86400;
 export const POSTER_STATE_MAX_AGE_MS = 72 * 3600 * 1000;
 export const POSTER_STATE_REFRESH_INTERVAL_MS = 12 * 3600 * 1000;
-export const DEFAULT_PRESERVE_REGRESSION_MS = 14 * 86400 * 1000;
+export const DEFAULT_PRESERVE_REGRESSION_MS = 120 * 86400 * 1000;
+export const DEFAULT_PROGRESS_RETENTION_MS = 120 * 86400 * 1000;
 export const DEFAULT_PRESERVE_ERROR_MS = 48 * 3600 * 1000;
-export const POSTER_STATE_PRUNE_MS = 30 * 86400 * 1000;
+export const POSTER_STATE_PRUNE_MS = 120 * 86400 * 1000;
 export const POSTER_HISTORY_RETENTION_MS = 7 * 86400 * 1000;
 export const MAX_HISTORY_EVENTS_PER_SERIES = 8;
 
 const ERROR_SOURCE_STATES = new Set(["error", "source_error", "timeout", "incomplete"]);
+
+export function getSnapshotSlotKeys(slot) {
+  const s = slot === "b" ? "b" : "a";
+  return {
+    slot: s,
+    prebuiltKey: `${PREBUILT_KV_KEY}:slot_${s}`,
+    posterStateKey: `${POSTER_STATE_KV_KEY}:slot_${s}`
+  };
+}
+
+export function selectNextSnapshotSlot(pointerDoc) {
+  return pointerDoc?.activeSlot === "a" ? "b" : "a";
+}
+
+export function buildGenerationId(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  const riyadh = new Date(d.getTime() + 3 * 3600 * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${riyadh.getUTCFullYear()}${pad(riyadh.getUTCMonth() + 1)}${pad(riyadh.getUTCDate())}-${pad(riyadh.getUTCHours())}${pad(riyadh.getUTCMinutes())}`;
+}
+
+export function validateSnapshotPointer(doc, nowMs = Date.now()) {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return false;
+  if (doc.schema !== POSTER_STATE_SCHEMA_VERSION) return false;
+  if (doc.activeSlot !== "a" && doc.activeSlot !== "b") return false;
+  if (typeof doc.generationId !== "string" || !doc.generationId.trim()) return false;
+  const ts = doc.updatedAt ? Date.parse(doc.updatedAt) : NaN;
+  if (!Number.isFinite(ts) || (nowMs - ts) > POSTER_STATE_MAX_AGE_MS || (ts - nowMs) > 300000) return false;
+  return true;
+}
 
 function fnv1aHex(input) {
   let h = 0x811c9dc5;
@@ -196,6 +229,59 @@ export function buildValidatedSeriesBadge({
   };
 }
 
+export function detectConfirmedRangeSplit(
+  prevEntry,
+  seasonData,
+  candidateRangeStart,
+  candidateRangeEnd,
+  candidateAirDate,
+  { dataCompleteness = "complete", secondSourceSeasonData = null } = {}
+) {
+  if (dataCompleteness !== "complete" || !prevEntry || !Array.isArray(seasonData?.episodes)) {
+    return { splitDetected: false, confirmed: false, splitKey: null, reason: "incomplete_season" };
+  }
+  const prevStart = prevEntry.episodeProgress?.rangeStart ?? prevEntry.highestVerifiedRangeStart ?? prevEntry.rangeStart ?? null;
+  const prevEnd = prevEntry.episodeProgress?.rangeEnd ?? prevEntry.highestVerifiedRangeEnd ?? prevEntry.rangeEnd ?? null;
+  const candStart = Number(candidateRangeStart || 0);
+  const candEnd = Number(candidateRangeEnd || 0);
+  const candDate = extractIsoDate(candidateAirDate);
+
+  if (!prevStart || !prevEnd || prevStart >= prevEnd || !candStart || !candEnd || candEnd !== prevEnd || candStart <= prevStart || !candDate) {
+    return { splitDetected: false, confirmed: false, splitKey: null, reason: "no_shrinkage" };
+  }
+
+  const hasExplicitDifferentDates = (sData) => {
+    if (!Array.isArray(sData?.episodes)) return false;
+    const epMap = new Map();
+    for (const e of sData.episodes) {
+      const n = Number(e?.episode_number || 0);
+      const d = extractIsoDate(e?.air_date);
+      if (n > 0 && d) epMap.set(n, d);
+    }
+    if (epMap.get(candEnd) !== candDate) return false;
+    for (let ep = prevStart; ep < candStart; ep++) {
+      const d = epMap.get(ep);
+      if (!d || d === candDate) return false;
+    }
+    return true;
+  };
+
+  if (!hasExplicitDifferentDates(seasonData)) {
+    return { splitDetected: false, confirmed: false, splitKey: null, reason: "missing_positive_split_evidence" };
+  }
+
+  const splitKey = `${prevEntry.episodeProgress?.season ?? prevEntry.season ?? 1}:${candStart}-${candEnd}:${candDate}`;
+  const twoSourceConfirmed = secondSourceSeasonData ? hasExplicitDifferentDates(secondSourceSeasonData) : false;
+  const twoCycleConfirmed = prevEntry.pendingRangeSplitKey === splitKey;
+
+  return {
+    splitDetected: true,
+    confirmed: twoSourceConfirmed || twoCycleConfirmed,
+    splitKey,
+    reason: twoSourceConfirmed ? "two_source_confirmed" : (twoCycleConfirmed ? "two_cycle_confirmed" : "pending_second_cycle_confirm")
+  };
+}
+
 export function extractEpisodeMetaFromLabel(label) {
   if (typeof label !== "string" || !label.trim()) {
     return { kind: "none", rangeStart: null, rangeEnd: null, lastVerifiedEp: null };
@@ -229,7 +315,7 @@ export function deriveTimeAwareEpisodePresentation(entry, todayStr, { newBadgeWi
   if (!entry || typeof entry !== "object" || !entry.label) {
     return { expired: true, timeShifted: false, entry: null };
   }
-  const airDate = entry.airDate || entry.highestVerifiedAirDate || null;
+  const airDate = entry.airDate || entry.episodeProgress?.airDate || entry.highestVerifiedAirDate || null;
   if (!todayStr || !airDate) return { expired: false, timeShifted: false, entry };
 
   const meta = extractEpisodeMetaFromLabel(entry.label);
@@ -243,8 +329,8 @@ export function deriveTimeAwareEpisodePresentation(entry, todayStr, { newBadgeWi
   const windowDays = Number.isInteger(newBadgeWindowDays) ? newBadgeWindowDays : (entry.isFullSeason ? 4 : 7);
   if (diffDays > windowDays) return { expired: true, timeShifted: true, entry: null };
 
-  const start = entry.rangeStart ?? entry.highestVerifiedRangeStart ?? entry.highestVerifiedEp ?? entry.lastVerifiedEp ?? meta.rangeStart;
-  const end = entry.rangeEnd ?? entry.highestVerifiedRangeEnd ?? entry.highestVerifiedEp ?? entry.lastVerifiedEp ?? meta.rangeEnd;
+  const start = entry.rangeStart ?? entry.episodeProgress?.rangeStart ?? entry.highestVerifiedRangeStart ?? entry.highestVerifiedEp ?? entry.lastVerifiedEp ?? meta.rangeStart;
+  const end = entry.rangeEnd ?? entry.episodeProgress?.rangeEnd ?? entry.highestVerifiedRangeEnd ?? entry.highestVerifiedEp ?? entry.lastVerifiedEp ?? meta.rangeEnd;
   const epText = start && end ? (end > start ? `ح${start}-${end}` : `ح${end}`) : "";
 
   let nextLabel = entry.label;
@@ -270,21 +356,26 @@ export function deriveTimeAwareEpisodePresentation(entry, todayStr, { newBadgeWi
 
   const updated = { ...entry, label: nextLabel, color: nextColor, stateHash: null };
   updated.stateHash = computePosterFingerprint(updated);
+  if (updated.posterPresentation) {
+    updated.posterPresentation = { ...updated.posterPresentation, label: nextLabel, color: nextColor };
+  }
   return { expired: false, timeShifted: true, entry: updated };
 }
 
 function getEntryFreshnessTs(entry) {
   if (!entry || typeof entry !== "object") return NaN;
-  const raw = entry.verifiedAt || entry.lastSuccessfulFetchAt || entry.changedAt || entry.updatedAt;
+  const raw = entry.episodeProgress?.verifiedAt || entry.verifiedAt || entry.lastSuccessfulFetchAt || entry.changedAt || entry.updatedAt;
   return raw ? Date.parse(raw) : NaN;
 }
 
 function getHighestVerifiedEp(entry) {
   if (!entry || typeof entry !== "object") return null;
+  const p = Number(entry.episodeProgress?.highestVerifiedEp || 0);
   const h = Number(entry.highestVerifiedEp || 0);
   const l = Number(entry.lastVerifiedEp || 0);
   const parsed = extractEpisodeMetaFromLabel(entry.label).lastVerifiedEp || 0;
   const best = Math.max(
+    Number.isInteger(p) && p > 0 ? p : 0,
     Number.isInteger(h) && h > 0 ? h : 0,
     Number.isInteger(l) && l > 0 ? l : 0,
     Number.isInteger(parsed) && parsed > 0 ? parsed : 0
@@ -292,20 +383,84 @@ function getHighestVerifiedEp(entry) {
   return best > 0 ? best : null;
 }
 
-function buildExpiredFallbackStatus(prev, seriesStatus, nowIso, decision, rejectedLabel) {
+function hasUsablePrevState(entry) {
+  if (!entry || typeof entry !== "object") return false;
+  return Boolean(entry.label || entry.episodeProgress?.highestVerifiedEp || entry.highestVerifiedEp);
+}
+
+function attachStructuredSections(entry) {
+  const season = Number(entry.highestVerifiedSeason || entry.season || 0) || null;
+  const highestEp = getHighestVerifiedEp(entry);
+  const progress = {
+    season,
+    highestVerifiedEp: highestEp,
+    rangeStart: entry.highestVerifiedRangeStart ?? entry.rangeStart ?? highestEp,
+    rangeEnd: entry.highestVerifiedRangeEnd ?? entry.rangeEnd ?? highestEp,
+    airDate: entry.highestVerifiedAirDate || entry.airDate || null,
+    verifiedAt: entry.verifiedAt || entry.updatedAt || null,
+    status: entry.verificationStatus || "verified"
+  };
+  const presentation = entry.label
+    ? {
+        label: entry.label,
+        color: entry.color || "059669",
+        secondaryLabel: entry.secondaryLabel || null,
+        isDynamic: Boolean(entry.isDynamic),
+        isFullSeason: Boolean(entry.isFullSeason),
+        airDate: entry.airDate || null
+      }
+    : null;
+  return { ...entry, episodeProgress: progress, posterPresentation: presentation };
+}
+
+function buildExpiredProgressOnlyRecord(prev, nowIso) {
   const prevHighestEp = getHighestVerifiedEp(prev);
-  const prevHighestSeason = Number(prev.highestVerifiedSeason || prev.season || 0) || null;
-  const label = seriesStatus === "Ended" ? "منتهي" : (seriesStatus === "Canceled" ? "ملغي" : "مستمر");
-  const color = seriesStatus === "Canceled" ? "dc2626" : "059669";
-  const fallback = {
+  const prevHighestSeason = Number(prev.episodeProgress?.season || prev.highestVerifiedSeason || prev.season || 0) || null;
+  if (!prevHighestEp) return null;
+  return attachStructuredSections({
     ...prev,
     season: prevHighestSeason,
     lastVerifiedEp: prevHighestEp,
     highestVerifiedEp: prevHighestEp,
     highestVerifiedSeason: prevHighestSeason,
-    highestVerifiedRangeStart: prev.highestVerifiedRangeStart ?? prev.rangeStart ?? prevHighestEp,
-    highestVerifiedRangeEnd: prev.highestVerifiedRangeEnd ?? prev.rangeEnd ?? prevHighestEp,
-    highestVerifiedAirDate: prev.highestVerifiedAirDate || prev.airDate || null,
+    highestVerifiedRangeStart: prev.episodeProgress?.rangeStart ?? prev.highestVerifiedRangeStart ?? prev.rangeStart ?? prevHighestEp,
+    highestVerifiedRangeEnd: prev.episodeProgress?.rangeEnd ?? prev.highestVerifiedRangeEnd ?? prev.rangeEnd ?? prevHighestEp,
+    highestVerifiedAirDate: prev.episodeProgress?.airDate || prev.highestVerifiedAirDate || prev.airDate || null,
+    displayEpisode: null,
+    rangeStart: null,
+    rangeEnd: null,
+    isFullSeason: false,
+    label: null,
+    color: null,
+    secondaryLabel: null,
+    isDynamic: false,
+    prevLabel: prev.label || prev.prevLabel || null,
+    decision: "expired_naturally",
+    rejectedCandidateLabel: null,
+    pendingRangeSplitKey: null,
+    verificationStatus: "verified",
+    changedAt: nowIso,
+    verifiedAt: prev.verifiedAt || nowIso,
+    lastSuccessfulFetchAt: nowIso,
+    updatedAt: nowIso,
+    stateHash: null
+  });
+}
+
+function buildExpiredFallbackStatus(prev, seriesStatus, nowIso, decision, rejectedLabel) {
+  const prevHighestEp = getHighestVerifiedEp(prev);
+  const prevHighestSeason = Number(prev.episodeProgress?.season || prev.highestVerifiedSeason || prev.season || 0) || null;
+  const label = seriesStatus === "Ended" ? "منتهي" : (seriesStatus === "Canceled" ? "ملغي" : "مستمر");
+  const color = seriesStatus === "Canceled" ? "dc2626" : "059669";
+  const fallback = attachStructuredSections({
+    ...prev,
+    season: prevHighestSeason,
+    lastVerifiedEp: prevHighestEp,
+    highestVerifiedEp: prevHighestEp,
+    highestVerifiedSeason: prevHighestSeason,
+    highestVerifiedRangeStart: prev.episodeProgress?.rangeStart ?? prev.highestVerifiedRangeStart ?? prev.rangeStart ?? prevHighestEp,
+    highestVerifiedRangeEnd: prev.episodeProgress?.rangeEnd ?? prev.highestVerifiedRangeEnd ?? prev.rangeEnd ?? prevHighestEp,
+    highestVerifiedAirDate: prev.episodeProgress?.airDate || prev.highestVerifiedAirDate || prev.airDate || null,
     displayEpisode: null,
     rangeStart: null,
     rangeEnd: null,
@@ -315,14 +470,14 @@ function buildExpiredFallbackStatus(prev, seriesStatus, nowIso, decision, reject
     secondaryLabel: null,
     isDynamic: false,
     verificationStatus: "conflict",
-    prevLabel: prev.label !== label ? prev.label : (prev.prevLabel || null),
+    prevLabel: prev.label !== label ? (prev.label || prev.prevLabel || null) : (prev.prevLabel || null),
     decision,
     rejectedCandidateLabel: rejectedLabel || null,
     lastSuccessfulFetchAt: nowIso,
     updatedAt: prev.label !== label ? nowIso : (prev.updatedAt || nowIso),
     changedAt: prev.label !== label ? nowIso : (prev.changedAt || prev.updatedAt || nowIso),
     stateHash: null
-  };
+  });
   fallback.stateHash = computePosterFingerprint(fallback);
   return fallback;
 }
@@ -342,7 +497,7 @@ function normalizeEntry(raw, nowIso) {
     displayEp || 0
   ) || null;
   const color = String(raw.color || raw.pillColor || "059669").replace("#", "").toLowerCase();
-  const entry = {
+  const entry = attachStructuredSections({
     tmdbId: Number(raw.tmdbId) || raw.tmdbId || null,
     season,
     lastVerifiedEp: displayEp,
@@ -364,7 +519,7 @@ function normalizeEntry(raw, nowIso) {
     verifiedAt: raw.verifiedAt || nowIso,
     lastSuccessfulFetchAt: raw.lastSuccessfulFetchAt || nowIso,
     updatedAt: raw.updatedAt || nowIso
-  };
+  });
   entry.stateHash = computePosterFingerprint(entry);
   return entry;
 }
@@ -378,13 +533,14 @@ export function evaluateUnifiedPosterDecision(
     sourceState = "auto",
     dataCompleteness = "complete",
     rangeSplitConfirmed = false,
+    pendingRangeSplitKey = null,
     seriesStatus = null,
-    maxPreserveAgeMs = DEFAULT_PRESERVE_REGRESSION_MS,
+    maxPreserveAgeMs = DEFAULT_PROGRESS_RETENTION_MS,
     maxErrorPreserveMs = DEFAULT_PRESERVE_ERROR_MS
   } = {}
 ) {
   const nowIso = new Date(nowMs).toISOString();
-  const prev = prevEntry && typeof prevEntry === "object" && prevEntry.label ? prevEntry : null;
+  const prev = hasUsablePrevState(prevEntry) ? prevEntry : null;
   const prevFreshTs = getEntryFreshnessTs(prev);
   const prevFreshAgeMs = Number.isFinite(prevFreshTs) ? Math.max(0, nowMs - prevFreshTs) : Infinity;
 
@@ -393,12 +549,13 @@ export function evaluateUnifiedPosterDecision(
   const cand = normalizeEntry(candidateRaw, nowIso);
 
   if (!cand || isErrorState) {
-    if (isErrorState && prev && prevFreshAgeMs <= maxErrorPreserveMs) {
+    if (isErrorState && prev && prev.label && prevFreshAgeMs <= maxErrorPreserveMs) {
       const derived = deriveTimeAwareEpisodePresentation(prev, todayStr);
       if (derived.expired || !derived.entry) {
-        return { changed: true, decision: "expired_naturally", entry: null, historyEvent: { at: nowIso, incoming: null, final: null, decision: "expired_naturally" } };
+        const progressOnly = buildExpiredProgressOnlyRecord(prev, nowIso);
+        return { changed: true, decision: "expired_naturally", entry: progressOnly, historyEvent: { at: nowIso, incoming: null, final: null, decision: "expired_naturally" } };
       }
-      const nextEntry = { ...derived.entry, decision: "preserved_on_source_error", verificationStatus: "source_error" };
+      const nextEntry = attachStructuredSections({ ...derived.entry, decision: "preserved_on_source_error", verificationStatus: "source_error" });
       const changed = derived.timeShifted || prev.decision !== "preserved_on_source_error";
       return {
         changed, decision: "preserved_on_source_error", entry: nextEntry,
@@ -406,17 +563,22 @@ export function evaluateUnifiedPosterDecision(
       };
     }
     if (prev && (sourceState === "ok" || sourceState === "expired")) {
-      return { changed: true, decision: "expired_naturally", entry: null, historyEvent: { at: nowIso, incoming: null, final: null, decision: "expired_naturally" } };
+      const progressOnly = buildExpiredProgressOnlyRecord(prev, nowIso);
+      const changed = Boolean(prev.label) || prev.decision !== "expired_naturally";
+      return {
+        changed, decision: "expired_naturally", entry: progressOnly,
+        historyEvent: changed ? { at: nowIso, incoming: null, final: null, decision: "expired_naturally" } : null
+      };
     }
     return null;
   }
 
   if (!prev) {
-    const entry = {
+    const entry = attachStructuredSections({
       ...cand,
       verificationStatus: sourceState === "conflict" ? "conflict" : (dataCompleteness === "partial_no_season" ? "partial" : "verified"),
-      prevLabel: null, decision: "initial_accepted", rejectedCandidateLabel: null
-    };
+      prevLabel: null, decision: "initial_accepted", rejectedCandidateLabel: null, pendingRangeSplitKey: null
+    });
     return {
       changed: true, decision: "initial_accepted", entry,
       historyEvent: { at: nowIso, incoming: cand.label, final: entry.label, decision: "initial_accepted" }
@@ -424,10 +586,10 @@ export function evaluateUnifiedPosterDecision(
   }
 
   const prevHighestEp = getHighestVerifiedEp(prev);
-  const prevHighestSeason = Number(prev.highestVerifiedSeason || prev.season || 0) || null;
-  const prevRangeStart = prev.highestVerifiedRangeStart ?? prev.rangeStart ?? prevHighestEp;
-  const prevRangeEnd = prev.highestVerifiedRangeEnd ?? prev.rangeEnd ?? prevHighestEp;
-  const prevAirDate = prev.highestVerifiedAirDate || prev.airDate || null;
+  const prevHighestSeason = Number(prev.episodeProgress?.season || prev.highestVerifiedSeason || prev.season || 0) || null;
+  const prevRangeStart = prev.episodeProgress?.rangeStart ?? prev.highestVerifiedRangeStart ?? prev.rangeStart ?? prevHighestEp;
+  const prevRangeEnd = prev.episodeProgress?.rangeEnd ?? prev.highestVerifiedRangeEnd ?? prev.rangeEnd ?? prevHighestEp;
+  const prevAirDate = prev.episodeProgress?.airDate || prev.highestVerifiedAirDate || prev.airDate || null;
 
   const candMeta = extractEpisodeMetaFromLabel(cand.label);
   const prevMeta = extractEpisodeMetaFromLabel(prev.label);
@@ -444,16 +606,17 @@ export function evaluateUnifiedPosterDecision(
 
     if (seasonRegressed || epRegressed) {
       const decision = seasonRegressed ? "preserved_season_regression" : "preserved_against_regression";
+      const hasActivePrevLabel = Boolean(prev.label);
       const restoreBase = (prev.displayEpisode || prevMeta.lastVerifiedEp)
         ? prev
         : { ...prev, rangeStart: prevRangeStart, rangeEnd: prevRangeEnd, lastVerifiedEp: prevHighestEp, airDate: prevAirDate };
 
-      const derived = (isEpisodeBadge(prevMeta.kind) || prev.isFullSeason)
+      const derived = hasActivePrevLabel && (isEpisodeBadge(prevMeta.kind) || prev.isFullSeason)
         ? deriveTimeAwareEpisodePresentation(restoreBase, todayStr)
-        : { expired: false, timeShifted: false, entry: prev };
+        : (hasActivePrevLabel ? { expired: false, timeShifted: false, entry: prev } : { expired: true, timeShifted: false, entry: null });
 
       if (!derived.expired && derived.entry) {
-        const preserved = {
+        const preserved = attachStructuredSections({
           ...derived.entry,
           highestVerifiedEp: prevHighestEp,
           highestVerifiedSeason: prevHighestSeason,
@@ -466,7 +629,7 @@ export function evaluateUnifiedPosterDecision(
           verificationStatus: "conflict",
           rejectedCandidateLabel: cand.label,
           lastSuccessfulFetchAt: nowIso
-        };
+        });
         const changed = derived.timeShifted || prev.rejectedCandidateLabel !== cand.label || prev.decision !== decision;
         return {
           changed, decision, entry: preserved,
@@ -506,7 +669,7 @@ export function evaluateUnifiedPosterDecision(
       };
       const derived = deriveTimeAwareEpisodePresentation(rangeBase, todayStr);
       if (!derived.expired && derived.entry) {
-        const preservedRange = {
+        const preservedRange = attachStructuredSections({
           ...derived.entry,
           highestVerifiedEp: prevHighestEp,
           highestVerifiedSeason: prevHighestSeason,
@@ -517,11 +680,16 @@ export function evaluateUnifiedPosterDecision(
           decision: "preserved_range_against_shrinkage",
           verificationStatus: dataCompleteness === "partial_no_season" ? "partial" : "verified",
           rejectedCandidateLabel: cand.label,
+          pendingRangeSplitKey: pendingRangeSplitKey || prev.pendingRangeSplitKey || null,
           lastSuccessfulFetchAt: nowIso,
           stateHash: null
-        };
+        });
         preservedRange.stateHash = computePosterFingerprint(preservedRange);
-        const changed = prev.label !== preservedRange.label || prev.rejectedCandidateLabel !== cand.label || prev.decision !== preservedRange.decision;
+        const changed =
+          prev.label !== preservedRange.label ||
+          prev.rejectedCandidateLabel !== cand.label ||
+          prev.decision !== preservedRange.decision ||
+          (pendingRangeSplitKey && prev.pendingRangeSplitKey !== pendingRangeSplitKey);
         return {
           changed,
           decision: "preserved_range_against_shrinkage",
@@ -539,16 +707,28 @@ export function evaluateUnifiedPosterDecision(
   const nextHighestRangeEnd = keepMonotonicMemory ? prevRangeEnd : (cand.rangeEnd ?? cand.highestVerifiedEp ?? null);
   const nextHighestAirDate = keepMonotonicMemory ? prevAirDate : (cand.airDate || null);
 
-  const labelChanged = prev.label !== cand.label || prev.color !== cand.color || (prev.secondaryLabel || null) !== cand.secondaryLabel;
+  const stateFieldsChanged =
+    prev.label !== cand.label ||
+    prev.color !== cand.color ||
+    (prev.secondaryLabel || null) !== cand.secondaryLabel ||
+    prev.season !== cand.season ||
+    prev.rangeStart !== cand.rangeStart ||
+    prev.rangeEnd !== cand.rangeEnd ||
+    prev.airDate !== cand.airDate;
+
   const decision = isOfficialCorrection
     ? "official_correction"
     : (seasonReset
         ? "season_reset"
         : (sourceState === "conflict"
             ? "conflict_masked_preserved_floor"
-            : (isTerminalTransition && prev.label !== cand.label ? "status_transition" : (labelChanged ? "updated" : "unchanged"))));
+            : (isTerminalTransition && prev.label !== cand.label
+                ? "status_transition"
+                : (rangeSplitConfirmed && prevRangeStart !== cand.rangeStart
+                    ? "range_split_confirmed"
+                    : (stateFieldsChanged ? "updated" : "unchanged")))));
 
-  const finalEntry = {
+  const finalEntry = attachStructuredSections({
     ...cand,
     lastVerifiedEp: nextHighestEp,
     highestVerifiedEp: nextHighestEp,
@@ -558,20 +738,22 @@ export function evaluateUnifiedPosterDecision(
     highestVerifiedAirDate: nextHighestAirDate,
     displayEpisode: cand.displayEpisode,
     verificationStatus: sourceState === "conflict" ? "conflict" : (dataCompleteness === "partial_no_season" ? "partial" : "verified"),
-    prevLabel: labelChanged ? prev.label : (prev.prevLabel || null),
-    decision, rejectedCandidateLabel: null,
-    changedAt: labelChanged ? nowIso : (prev.changedAt || prev.updatedAt || nowIso),
+    prevLabel: stateFieldsChanged ? (prev.label || prev.prevLabel || null) : (prev.prevLabel || null),
+    decision,
+    rejectedCandidateLabel: null,
+    pendingRangeSplitKey: null,
+    changedAt: stateFieldsChanged ? nowIso : (prev.changedAt || prev.updatedAt || nowIso),
     verifiedAt: (sourceState === "conflict" || dataCompleteness === "partial_no_season") ? (prev.verifiedAt || nowIso) : nowIso,
     lastSuccessfulFetchAt: nowIso,
-    updatedAt: labelChanged ? nowIso : (prev.updatedAt || nowIso),
+    updatedAt: stateFieldsChanged ? nowIso : (prev.updatedAt || nowIso),
     stateHash: null
-  };
+  });
   finalEntry.stateHash = computePosterFingerprint(finalEntry);
 
-  const changed = labelChanged || prev.stateHash !== finalEntry.stateHash || prev.decision !== decision;
+  const changed = stateFieldsChanged || prev.stateHash !== finalEntry.stateHash || prev.decision !== decision;
   return {
     changed, decision, entry: finalEntry,
-    historyEvent: (decision !== "unchanged" && (labelChanged || decision === "conflict_masked_preserved_floor" || decision === "official_correction"))
+    historyEvent: (decision !== "unchanged" && (stateFieldsChanged || decision === "conflict_masked_preserved_floor" || decision === "official_correction" || decision === "range_split_confirmed"))
       ? { at: nowIso, incoming: cand.label, final: finalEntry.label, decision }
       : null
   };
@@ -608,16 +790,24 @@ export function applyUnifiedPosterStateToLive(
   liveStatus,
   centralEntry,
   details = null,
-  { nowMs = Date.now(), todayStr = null, sourceFailed = false, dataCompleteness = "complete", rangeSplitConfirmed = false } = {}
+  {
+    nowMs = Date.now(),
+    todayStr = null,
+    sourceFailed = false,
+    dataCompleteness = "complete",
+    rangeSplitConfirmed = false,
+    seasonData = null,
+    secondSourceSeasonData = null
+  } = {}
 ) {
-  const central = centralEntry && typeof centralEntry === "object" && centralEntry.label ? centralEntry : null;
+  const central = hasUsablePrevState(centralEntry) ? centralEntry : null;
 
   if (!liveStatus || !liveStatus.label) {
-    if (!central || !sourceFailed) return liveStatus;
+    if (!central || !central.label || !sourceFailed) return liveStatus;
     const rec = evaluateUnifiedPosterDecision(central, null, {
       nowMs, todayStr, sourceState: "source_error", seriesStatus: details?.status || null
     });
-    if (!rec?.entry || rec.entry.color === "f43f5e") return liveStatus;
+    if (!rec?.entry || !rec.entry.label || rec.entry.color === "f43f5e") return liveStatus;
     const e = rec.entry;
     return {
       label: e.label, pillColor: e.color, textColor: e.color,
@@ -632,25 +822,34 @@ export function applyUnifiedPosterStateToLive(
   const liveMeta = extractEpisodeMetaFromLabel(liveStatus.label);
   const liveEp = liveStatus.lastVerifiedEp ?? liveMeta.lastVerifiedEp;
   const liveSeason = liveStatus.season ?? (Number(details?.last_episode_to_air?.season_number || 0) || null);
+  const liveRangeStart = liveStatus.rangeStart ?? liveMeta.rangeStart;
+  const liveRangeEnd = liveStatus.rangeEnd ?? liveMeta.rangeEnd;
+  const liveAirDate = liveStatus.airDate || details?.last_episode_to_air?.air_date || null;
 
   if (!central) {
     const computedHash = computePosterFingerprint({
       tmdbId: details?.id || null, season: liveSeason, lastVerifiedEp: liveEp,
-      rangeStart: liveStatus.rangeStart ?? liveMeta.rangeStart,
-      rangeEnd: liveStatus.rangeEnd ?? liveMeta.rangeEnd,
-      airDate: liveStatus.airDate || details?.last_episode_to_air?.air_date || null,
+      rangeStart: liveRangeStart, rangeEnd: liveRangeEnd, airDate: liveAirDate,
       label: liveStatus.label, color: liveColor, secondaryLabel: liveStatus.secondaryLabel || null
     });
     return { ...liveStatus, stateHash: computedHash, unifiedDecision: "live_only" };
+  }
+
+  let effectiveRangeSplitConfirmed = Boolean(rangeSplitConfirmed);
+  if (!effectiveRangeSplitConfirmed && seasonData) {
+    const splitCheck = detectConfirmedRangeSplit(central, seasonData, liveRangeStart, liveRangeEnd, liveAirDate, {
+      dataCompleteness, secondSourceSeasonData
+    });
+    effectiveRangeSplitConfirmed = splitCheck.confirmed;
   }
 
   const candidate = {
     tmdbId: details?.id || central.tmdbId || null,
     season: liveSeason,
     lastVerifiedEp: liveEp,
-    rangeStart: liveStatus.rangeStart ?? liveMeta.rangeStart,
-    rangeEnd: liveStatus.rangeEnd ?? liveMeta.rangeEnd,
-    airDate: liveStatus.airDate || details?.last_episode_to_air?.air_date || null,
+    rangeStart: liveRangeStart,
+    rangeEnd: liveRangeEnd,
+    airDate: liveAirDate,
     isFullSeason: Boolean(liveStatus.isFullSeason || liveStatus.label === "الموسم كامل"),
     label: liveStatus.label,
     color: liveColor,
@@ -661,7 +860,8 @@ export function applyUnifiedPosterStateToLive(
   const rec = evaluateUnifiedPosterDecision(central, candidate, {
     nowMs, todayStr,
     sourceState: liveStatus.batchDecision?.startsWith("conflict_") ? "conflict" : "ok",
-    dataCompleteness, rangeSplitConfirmed,
+    dataCompleteness,
+    rangeSplitConfirmed: effectiveRangeSplitConfirmed,
     seriesStatus: details?.status || null
   });
 
@@ -694,11 +894,22 @@ export function applyUnifiedPosterStateToLive(
     };
   }
 
-  if (liveStatus.label === central.label && liveColor === central.color) {
-    return { ...liveStatus, stateHash: central.stateHash, unifiedDecision: "synced_with_central" };
-  }
+  const fullStateSynced =
+    Boolean(central.stateHash) &&
+    e.stateHash === central.stateHash &&
+    central.label === liveStatus.label &&
+    central.color === liveColor &&
+    (central.season ?? null) === (liveSeason ?? null) &&
+    (central.rangeStart ?? null) === (liveRangeStart ?? null) &&
+    (central.rangeEnd ?? null) === (liveRangeEnd ?? null) &&
+    (central.airDate || null) === (liveAirDate || null) &&
+    (central.secondaryLabel || null) === (liveStatus.secondaryLabel || null);
 
-  return { ...liveStatus, stateHash: e.stateHash, unifiedDecision: "live_newer_than_central" };
+  return {
+    ...liveStatus,
+    stateHash: fullStateSynced ? central.stateHash : e.stateHash,
+    unifiedDecision: fullStateSynced ? "synced_with_central" : (rec.decision === "season_reset" ? "live_season_reset" : "live_newer_than_central")
+  };
 }
 
 export function canPersistPosterStateEntries({
@@ -712,25 +923,79 @@ export function canPersistPosterStateEntries({
   const errorRatio = checkedCount > 0 ? errorCount / checkedCount : (errorCount > 0 ? 1 : 0);
 
   if (entryCount === 0) {
-    if (catalogsBuilt <= 0) return { allowed: false, reason: "skip_empty_no_catalogs_built" };
-    if (errorCount > 0 && errorRatio >= 0.25) return { allowed: false, reason: "skip_empty_mass_outage_guard" };
+    if (catalogsBuilt <= 0) return { allowed: false, reason: "skip_empty_no_catalogs_built", isMassDrop: false, errorRatio };
+    if (errorCount > 0 && errorRatio >= 0.25) return { allowed: false, reason: "skip_empty_mass_outage_guard", isMassDrop: true, errorRatio };
     if (prevEntryCount >= 10 && consecutiveMassDrops < 1) {
-      return { allowed: false, reason: "require_second_cycle_empty_confirm" };
+      return { allowed: false, reason: "require_second_cycle_empty_confirm", isMassDrop: true, errorRatio };
     }
-    return { allowed: true, reason: "legitimate_empty_state" };
+    return { allowed: true, reason: "legitimate_empty_state", isMassDrop: false, errorRatio };
   }
 
   if (prevEntryCount >= 20) {
     const dropRatio = (prevEntryCount - entryCount) / prevEntryCount;
     if (dropRatio >= 0.5 && errorRatio >= 0.2) {
-      return { allowed: false, reason: "skip_mass_drop_with_errors" };
+      return { allowed: false, reason: "skip_mass_drop_with_errors", isMassDrop: true, errorRatio };
     }
     if (dropRatio >= 0.75 && consecutiveMassDrops < 1) {
-      return { allowed: false, reason: "require_second_cycle_mass_drop_confirm" };
+      return { allowed: false, reason: "require_second_cycle_mass_drop_confirm", isMassDrop: true, errorRatio };
     }
   }
 
-  return { allowed: true, reason: "non_empty" };
+  return { allowed: true, reason: "non_empty", isMassDrop: false, errorRatio };
+}
+
+export function evaluateMassDropTransition(
+  prevGuardDoc,
+  { entryCount = 0, prevEntryCount = 0, catalogsBuilt = 0, checkedCount = 0, errorCount = 0, nowIso = new Date().toISOString() } = {}
+) {
+  const prevDrops = Number(prevGuardDoc?.consecutiveMassDrops || 0);
+  const compatibleWithPrev =
+    prevDrops > 0 &&
+    Number(prevGuardDoc?.previousCount || 0) === prevEntryCount &&
+    Math.abs(Number(prevGuardDoc?.candidateCount || 0) - entryCount) <= Math.max(5, Math.ceil(prevEntryCount * 0.1));
+
+  const effectiveConsecutive = compatibleWithPrev ? prevDrops : 0;
+  const check = canPersistPosterStateEntries({
+    entryCount, prevEntryCount, catalogsBuilt, checkedCount, errorCount,
+    consecutiveMassDrops: effectiveConsecutive
+  });
+
+  if (!check.allowed) {
+    const shouldIncrement =
+      check.reason === "require_second_cycle_mass_drop_confirm" ||
+      check.reason === "require_second_cycle_empty_confirm";
+    return {
+      allowed: false,
+      reason: check.reason,
+      shouldPersistGuard: shouldIncrement,
+      nextGuardDoc: shouldIncrement
+        ? {
+            schema: POSTER_STATE_SCHEMA_VERSION,
+            previousCount: prevEntryCount,
+            candidateCount: entryCount,
+            consecutiveMassDrops: effectiveConsecutive + 1,
+            firstDetectedAt: compatibleWithPrev && prevGuardDoc?.firstDetectedAt ? prevGuardDoc.firstDetectedAt : nowIso,
+            lastDetectedAt: nowIso,
+            errorRatio: Number(check.errorRatio.toFixed(4))
+          }
+        : prevGuardDoc || null
+    };
+  }
+
+  return {
+    allowed: true,
+    reason: effectiveConsecutive > 0 ? `${check.reason}_confirmed_cycle_${effectiveConsecutive + 1}` : check.reason,
+    shouldPersistGuard: prevDrops > 0,
+    nextGuardDoc: {
+      schema: POSTER_STATE_SCHEMA_VERSION,
+      previousCount: entryCount,
+      candidateCount: entryCount,
+      consecutiveMassDrops: 0,
+      firstDetectedAt: null,
+      clearedAt: nowIso,
+      errorRatio: Number(check.errorRatio.toFixed(4))
+    }
+  };
 }
 
 export function shouldPersistPosterStateDoc(prevDoc, changed, nowMs = Date.now(), refreshIntervalMs = POSTER_STATE_REFRESH_INTERVAL_MS) {
@@ -758,7 +1023,7 @@ export function validatePosterStateBundle(doc, nowMs = Date.now()) {
 export function prunePosterStateEntries(entries = {}, nowMs = Date.now(), maxAgeMs = POSTER_STATE_PRUNE_MS) {
   const out = {};
   for (const [k, v] of Object.entries(entries || {})) {
-    if (!v || typeof v !== "object" || !v.label) continue;
+    if (!hasUsablePrevState(v)) continue;
     const ts = getEntryFreshnessTs(v);
     if (Number.isFinite(ts) && (nowMs - ts) > maxAgeMs) continue;
     out[k] = v;

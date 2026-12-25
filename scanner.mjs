@@ -1,4 +1,4 @@
-import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, POSTER_STATE_SCHEMA_VERSION, POSTER_STATE_TTL_SEC, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, reconcileSeriesPosterState, appendPosterHistoryEvent, prunePosterHistoryEntries, canPersistPosterStateEntries, shouldPersistPosterStateDoc, prunePosterStateEntries } from "./src/shared/poster-state.mjs";
+import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, POSTER_STATE_SCHEMA_VERSION, POSTER_STATE_TTL_SEC, getSnapshotSlotKeys, selectNextSnapshotSlot, buildGenerationId, validateSnapshotPointer, detectConfirmedRangeSplit, evaluateMassDropTransition, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, reconcileSeriesPosterState, appendPosterHistoryEvent, prunePosterHistoryEntries, canPersistPosterStateEntries, shouldPersistPosterStateDoc, prunePosterStateEntries } from "./src/shared/poster-state.mjs";
 import { shouldSkipBackupScheduledRun } from "./src/shared/cron-guard.mjs";
 import { pathToFileURL } from "node:url";
 import {
@@ -2024,18 +2024,18 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   const next14Days = releaseDay(now.getTime() + 14 * 86400000);
   const detailsCache = new Map();
   const seasonCache = new Map();
-  const [prevPosterStateDoc, prevPosterHistoryDoc] = await Promise.all([
-    kvGetJson(POSTER_STATE_KV_KEY).catch(() => null),
-    kvGetJson(POSTER_HISTORY_KV_KEY).catch(() => null)
+  const [prevPointerRaw, prevMassDropGuardDoc, legacyPosterStateDoc, prevPosterHistoryDoc] = await Promise.all([
+    kvGetJson(SNAPSHOT_POINTER_KV_KEY).catch(() => null), kvGetJson(MASS_DROP_GUARD_KV_KEY).catch(() => null),
+    kvGetJson(POSTER_STATE_KV_KEY).catch(() => null), kvGetJson(POSTER_HISTORY_KV_KEY).catch(() => null)
   ]);
+  const prevPointerDoc = validateSnapshotPointer(prevPointerRaw, now.getTime()) ? prevPointerRaw : null;
+  const activeSlotPosterStateDoc = prevPointerDoc ? await kvGetJson(getSnapshotSlotKeys(prevPointerDoc.activeSlot).posterStateKey).catch(() => null) : null;
+  const prevPosterStateDoc = activeSlotPosterStateDoc || legacyPosterStateDoc;
   _lastPosterStateSync = {
-    prevDoc: prevPosterStateDoc,
+    generationId: buildGenerationId(now), prevPointerDoc, prevMassDropGuardDoc, prevDoc: prevPosterStateDoc,
     entries: prunePosterStateEntries(prevPosterStateDoc?.entries || {}, now.getTime()),
     historyEntries: (prevPosterHistoryDoc?.entries && typeof prevPosterHistoryDoc.entries === "object") ? { ...prevPosterHistoryDoc.entries } : {},
-    changed: !prevPosterStateDoc,
-    historyChanged: false,
-    checkedCount: 0,
-    sourceErrors: 0
+    changed: !prevPosterStateDoc, historyChanged: false, checkedCount: 0, sourceErrors: 0, regressionsBlocked: 0, rangeShrinksBlocked: 0
   };
 
   const getDetails = async (mediaType, tmdbId) => {
@@ -2107,7 +2107,13 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
         label: badgeInfo.label, color: badgeInfo.color, secondaryLabel: badgeInfo.secondaryLabel || null, isDynamic: Boolean(badgeInfo.isDynamic)
       } : null;
       const dataCompleteness = badgeFetchMeta.seasonFetchFailed ? "partial_no_season" : "complete";
-      const rec = reconcileSeriesPosterState(_lastPosterStateSync.entries[String(details.id)] || null, candidatePayload, { nowMs: now.getTime(), todayStr, sourceState, dataCompleteness, seriesStatus: details.status || null });
+      const prevSeriesEntry = _lastPosterStateSync.entries[String(details.id)] || null;
+      const candSeason = candidatePayload?.season || Number(details.last_episode_to_air?.season_number || 1);
+      const cachedSeasonForSplit = seasonCache.get(String(details.id) + ":" + String(candSeason)) || null;
+      const splitCheck = detectConfirmedRangeSplit(prevSeriesEntry, cachedSeasonForSplit, candidatePayload?.rangeStart, candidatePayload?.rangeEnd, candidatePayload?.airDate, { dataCompleteness });
+      const rec = reconcileSeriesPosterState(prevSeriesEntry, candidatePayload, { nowMs: now.getTime(), todayStr, sourceState, dataCompleteness, rangeSplitConfirmed: splitCheck.confirmed, pendingRangeSplitKey: splitCheck.splitDetected ? splitCheck.splitKey : null, seriesStatus: details.status || null });
+      if (rec?.decision === "preserved_against_regression" || rec?.decision === "preserved_season_regression") _lastPosterStateSync.regressionsBlocked += 1;
+      if (rec?.decision === "preserved_range_against_shrinkage") _lastPosterStateSync.rangeShrinksBlocked += 1;
       if (rec) {
         if (rec.changed) _lastPosterStateSync.changed = true;
         if (rec.historyEvent && appendPosterHistoryEvent(_lastPosterStateSync.historyEntries, details.id, rec.historyEvent)) {
@@ -2257,6 +2263,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
     schema: 1,
     version: SCANNER_VERSION,
     day: todayStr,
+    generationId: _lastPosterStateSync?.generationId || buildGenerationId(now),
     generatedAt: now.toISOString(),
     catalogs
   };
@@ -2410,30 +2417,33 @@ async function main() {
     const catalogNames = Object.keys(prebuiltBundle.catalogs || {});
     stats.prebuiltCatalogs = catalogNames.length;
     stats.prebuiltItems = catalogNames.reduce((acc, k) => acc + (prebuiltBundle.catalogs[k]?.length || 0), 0);
-    if (catalogNames.length > 0 && await kvPutJson(PREBUILT_KV_KEY, prebuiltBundle, PREBUILT_TTL_SEC)) {
-      stats.prebuiltWritten = true;
-      console.log(`[PREBUILT] Saved ${stats.prebuiltCatalogs} catalogs (${stats.prebuiltItems} items) to EARLY_KV`);
-    }
     if (_lastPosterStateSync) {
+      const nowIso = now.toISOString();
       const entryCount = Object.keys(_lastPosterStateSync.entries).length;
       const prevEntryCount = Object.keys(_lastPosterStateSync.prevDoc?.entries || {}).length;
-      const emptyGuard = canPersistPosterStateEntries({ entryCount, prevEntryCount, catalogsBuilt: stats.prebuiltCatalogs, checkedCount: _lastPosterStateSync.checkedCount, errorCount: _lastPosterStateSync.sourceErrors });
-      const persistCheck = shouldPersistPosterStateDoc(_lastPosterStateSync.prevDoc, _lastPosterStateSync.changed, now.getTime());
-      if (emptyGuard.allowed && persistCheck.persist) {
-        const nowIso = now.toISOString();
-        const posterStateDoc = {
-          schema: POSTER_STATE_SCHEMA_VERSION,
-          changedAt: _lastPosterStateSync.changed ? nowIso : (_lastPosterStateSync.prevDoc?.changedAt || nowIso),
-          verifiedAt: nowIso, generatedAt: nowIso, updatedAt: nowIso, count: entryCount,
-          entries: _lastPosterStateSync.entries
-        };
-        if (await kvPutJson(POSTER_STATE_KV_KEY, posterStateDoc, POSTER_STATE_TTL_SEC)) {
-          console.log(`[POSTER-STATE] Synced ${posterStateDoc.count} unified series states (${persistCheck.reason}/${emptyGuard.reason})`);
-        }
+      const guardRes = evaluateMassDropTransition(_lastPosterStateSync.prevMassDropGuardDoc, { entryCount, prevEntryCount, catalogsBuilt: stats.prebuiltCatalogs, checkedCount: _lastPosterStateSync.checkedCount, errorCount: _lastPosterStateSync.sourceErrors, nowIso });
+      if (guardRes.shouldPersistGuard && guardRes.nextGuardDoc) await kvPutJson(MASS_DROP_GUARD_KV_KEY, guardRes.nextGuardDoc, POSTER_STATE_TTL_SEC);
+      if (!guardRes.allowed) {
+        stats.massDropRejections = (stats.massDropRejections || 0) + 1;
+        console.warn("[SNAPSHOT] Publish aborted (" + guardRes.reason + ")");
+      } else if (catalogNames.length > 0) {
+        const generationId = _lastPosterStateSync.generationId || buildGenerationId(now);
+        const nextSlot = selectNextSnapshotSlot(_lastPosterStateSync.prevPointerDoc);
+        const slotKeys = getSnapshotSlotKeys(nextSlot);
+        prebuiltBundle.generationId = generationId; prebuiltBundle.slot = nextSlot;
+        const posterStateDoc = { schema: POSTER_STATE_SCHEMA_VERSION, generationId, slot: nextSlot, changedAt: _lastPosterStateSync.changed ? nowIso : (_lastPosterStateSync.prevDoc?.changedAt || nowIso), verifiedAt: nowIso, generatedAt: nowIso, updatedAt: nowIso, count: entryCount, stats: { regressionsBlocked: _lastPosterStateSync.regressionsBlocked, rangeShrinksBlocked: _lastPosterStateSync.rangeShrinksBlocked }, entries: _lastPosterStateSync.entries };
+        const [prebuiltOk, posterOk] = await Promise.all([kvPutJson(slotKeys.prebuiltKey, prebuiltBundle, PREBUILT_TTL_SEC), kvPutJson(slotKeys.posterStateKey, posterStateDoc, POSTER_STATE_TTL_SEC)]);
+        if (prebuiltOk && posterOk) {
+          const pointerDoc = { schema: POSTER_STATE_SCHEMA_VERSION, activeSlot: nextSlot, previousSlot: _lastPosterStateSync.prevPointerDoc?.activeSlot || null, generationId, previousGenerationId: _lastPosterStateSync.prevPointerDoc?.generationId || null, stats: { catalogs: stats.prebuiltCatalogs, items: stats.prebuiltItems, posterStates: entryCount, regressionsBlocked: _lastPosterStateSync.regressionsBlocked, rangeShrinksBlocked: _lastPosterStateSync.rangeShrinksBlocked }, updatedAt: nowIso };
+          if (await kvPutJson(SNAPSHOT_POINTER_KV_KEY, pointerDoc, POSTER_STATE_TTL_SEC)) {
+            stats.prebuiltWritten = true; stats.generationId = generationId; stats.activeSlot = nextSlot; stats.posterRegressionsBlocked = _lastPosterStateSync.regressionsBlocked;
+            console.log("[SNAPSHOT] Published " + generationId + " to slot " + nextSlot.toUpperCase() + " (" + stats.prebuiltCatalogs + " catalogs, " + entryCount + " states)");
+          }
+        } else console.warn("[SNAPSHOT] Partial write on slot " + nextSlot.toUpperCase());
       }
       if (_lastPosterStateSync.historyChanged) {
         const prunedHistory = prunePosterHistoryEntries(_lastPosterStateSync.historyEntries, now.getTime());
-        await kvPutJson(POSTER_HISTORY_KV_KEY, { schema: POSTER_STATE_SCHEMA_VERSION, updatedAt: now.toISOString(), entries: prunedHistory }, POSTER_STATE_TTL_SEC);
+        await kvPutJson(POSTER_HISTORY_KV_KEY, { schema: POSTER_STATE_SCHEMA_VERSION, updatedAt: nowIso, entries: prunedHistory }, POSTER_STATE_TTL_SEC);
       }
     }
   } catch (err) {
