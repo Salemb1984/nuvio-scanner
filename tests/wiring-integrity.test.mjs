@@ -32,14 +32,14 @@ test("production wiring: worker.js uses Unified Episode Resolver and preserves S
   assert.ok(typeof STATIC_ADDON_ID === "string" && STATIC_ADDON_ID.length > 0);
 });
 
-test("project housekeeping: versions synced to 9.4.15, npm run check covers shared modules, and TVMaze attribution is present", () => {
-  assert.equal(ADDON_VERSION, "9.4.15");
-  assert.equal(RENDER_VERSION, "9.4.15");
-  assert.equal(SCANNER_VERSION, "9.4.15");
+test("project housekeeping: versions synced to 9.4.16, npm run check covers shared modules, and TVMaze attribution is present", () => {
+  assert.equal(ADDON_VERSION, "9.4.16");
+  assert.equal(RENDER_VERSION, "9.4.16");
+  assert.equal(SCANNER_VERSION, "9.4.16");
   assert.ok(DATA_SOURCES_ATTRIBUTION.some((s) => s.name === "TVMaze" && s.url.includes("tvmaze.com")));
 
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-  assert.equal(pkg.version, "9.4.15");
+  assert.equal(pkg.version, "9.4.16");
   for (const mod of [
     "src/shared/cinemeta-client.mjs",
     "src/shared/cinemeta-series.mjs",
@@ -52,8 +52,8 @@ test("project housekeeping: versions synced to 9.4.15, npm run check covers shar
 
   const workerHead = fs.readFileSync("worker.js", "utf8").split("\n").slice(0, 5).join("\n");
   const readmeText = fs.readFileSync("README.md", "utf8");
-  assert.ok(workerHead.includes("9.4.15"), "worker.js header should reference 9.4.15");
-  assert.ok(readmeText.split("\n").slice(0, 5).join("\n").includes("9.4.15"), "README.md header should reference 9.4.15");
+  assert.ok(workerHead.includes("9.4.16"), "worker.js header should reference 9.4.16");
+  assert.ok(readmeText.split("\n").slice(0, 5).join("\n").includes("9.4.16"), "README.md header should reference 9.4.16");
   assert.ok(readmeText.includes("https://www.tvmaze.com"), "README.md must include TVMaze attribution URL");
   assert.ok(readmeText.includes("CC BY-SA"), "README.md must mention TVMaze CC BY-SA license");
 

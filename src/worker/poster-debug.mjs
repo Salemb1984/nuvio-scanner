@@ -1,7 +1,7 @@
 import { ADDON_VERSION } from "../shared/constants.mjs";
 import { releaseDay, getBatchInfoFromSeason, getTrueOfficialAiredEpisodeFromSeason } from "../shared/calendar.mjs";
 import { computeNextHalfHourIso } from "../shared/cron-guard.mjs";
-import { resolveTodayAnchorAndFloor, validateEpisodeBatchRange, applyUnifiedPosterStateToLive } from "../shared/poster-state.mjs";
+import { getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, validateEpisodeBatchRange, applyUnifiedPosterStateToLive } from "../shared/poster-state.mjs";
 
 export async function buildPosterDiagnosticReport({
   rawId, apiKey, env, workerOrigin, fetchTmdbJson, determineLiveStatus,
@@ -27,6 +27,7 @@ export async function buildPosterDiagnosticReport({
   const lastEp = details.last_episode_to_air;
   const nextEp = details.next_episode_to_air;
   const activeSeason = Math.max(1, Number(nextEp?.season_number || lastEp?.season_number || 1));
+  const expectedSeasonEpCount = getExpectedSeasonEpisodeCount(details, activeSeason);
 
   const [activeSeasonData, posterStateDoc, posterHistoryDoc, prebuiltDoc] = await Promise.all([
     fetchTmdbJson(`https://api.themoviedb.org/3/tv/${details.id}/season/${activeSeason}?api_key=${apiKey}&language=en-US`, 60, 4500, 1),
@@ -50,10 +51,10 @@ export async function buildPosterDiagnosticReport({
     if (epObj?.air_date) effectiveAirStr = epObj.air_date;
   }
 
-  const rawBatch = effectiveAirStr ? getBatchInfoFromSeason(activeSeasonData, effectiveAirStr) : null;
+  const rawBatch = effectiveAirStr ? getBatchInfoFromSeason(activeSeasonData, effectiveAirStr, expectedSeasonEpCount) : null;
   const batchCheck = rawBatch ? validateEpisodeBatchRange(rawBatch, effectiveLastEpNum, { allowExceedAnchor: false }) : null;
-  const todayBatch = getBatchInfoFromSeason(activeSeasonData, todayStr);
-  const { todayAnchorEp, minFloorEp } = resolveTodayAnchorAndFloor(details, activeSeasonData, activeSeason, todayStr);
+  const todayBatch = getBatchInfoFromSeason(activeSeasonData, todayStr, expectedSeasonEpCount);
+  const { todayAnchorEp, minFloorEp, rejectedAnchorEp } = resolveTodayAnchorAndFloor(details, activeSeasonData, activeSeason, todayStr);
   const todayBatchCheck = todayBatch ? validateEpisodeBatchRange(todayBatch, todayAnchorEp, { allowExceedAnchor: true, minFloorEp }) : null;
 
   const liveStatus = await determineLiveStatus(details, seasonSnapshot);
@@ -81,21 +82,24 @@ export async function buildPosterDiagnosticReport({
     report: {
       version: ADDON_VERSION, checkedAt: new Date().toISOString(), todayRiyadh: todayStr,
       series: {
-        tmdbId: details.id, imdbId, name: details.name, status: details.status, activeSeason,
+        tmdbId: details.id, imdbId, name: details.name, status: details.status, activeSeason, expectedSeasonEpCount,
         lastVerifiedOfficialEp: effectiveLastEpNum, effectiveAirDate: effectiveAirStr || null,
-        todayAnchorEp, priorAiredFloorEp: minFloorEp,
+        todayAnchorEp, rejectedAnchorEp, priorAiredFloorEp: minFloorEp,
         lastEpisodeToAir: lastEp ? { season: lastEp.season_number, episode: lastEp.episode_number, airDate: lastEp.air_date } : null,
         nextEpisodeToAir: nextEp ? { season: nextEp.season_number, episode: nextEp.episode_number, airDate: nextEp.air_date } : null
       },
       batchValidation: {
-        airedDateBatch: batchCheck ? { rawSameDayEps: batchCheck.rawEps, valid: batchCheck.valid, reason: batchCheck.reason, safeRange: batchCheck.isRange ? `${batchCheck.minEp}-${batchCheck.maxEp}` : String(batchCheck.maxEp) } : null,
-        todayDateBatch: todayBatchCheck && todayBatchCheck.rawEps.length > 0 ? { rawSameDayEps: todayBatchCheck.rawEps, valid: todayBatchCheck.valid, reason: todayBatchCheck.reason, todayAnchorEp, priorAiredFloorEp: minFloorEp } : null
+        airedDateBatch: batchCheck ? { rawSameDayEps: batchCheck.rawEps, valid: batchCheck.valid, reason: batchCheck.reason, isFullSeasonSingleDrop: Boolean(rawBatch?.isFullSeasonSingleDrop), reachesSeasonEnd: Boolean(rawBatch?.reachesSeasonEnd), safeRange: batchCheck.isRange ? `${batchCheck.minEp}-${batchCheck.maxEp}` : String(batchCheck.maxEp) } : null,
+        todayDateBatch: todayBatchCheck && todayBatchCheck.rawEps.length > 0 ? { rawSameDayEps: todayBatchCheck.rawEps, valid: todayBatchCheck.valid, reason: todayBatchCheck.reason, isFullSeasonSingleDrop: Boolean(todayBatch?.isFullSeasonSingleDrop), todayAnchorEp, rejectedAnchorEp, priorAiredFloorEp: minFloorEp } : null
       },
       centralState: centralEntry ? {
-        season: centralEntry.season, lastVerifiedEp: centralEntry.lastVerifiedEp, airDate: centralEntry.airDate || null,
-        previousLabel: centralEntry.prevLabel || null, currentLabel: centralEntry.label,
+        season: centralEntry.season, lastVerifiedEp: centralEntry.lastVerifiedEp,
+        highestVerifiedEp: centralEntry.highestVerifiedEp ?? centralEntry.lastVerifiedEp ?? null,
+        displayEpisode: centralEntry.displayEpisode ?? null, verificationStatus: centralEntry.verificationStatus || null,
+        airDate: centralEntry.airDate || null, previousLabel: centralEntry.prevLabel || null, currentLabel: centralEntry.label,
         rejectedCandidateLabel: centralEntry.rejectedCandidateLabel || null, decision: centralEntry.decision || null,
-        stateHash: centralEntry.stateHash || null, updatedAt: centralEntry.updatedAt || null
+        stateHash: centralEntry.stateHash || null, changedAt: centralEntry.changedAt || centralEntry.updatedAt || null,
+        verifiedAt: centralEntry.verifiedAt || null, lastSuccessfulFetchAt: centralEntry.lastSuccessfulFetchAt || null
       } : null,
       history: historyEvents,
       resolution: {

@@ -1,11 +1,11 @@
-// Nuvio Ultimate Cinematic Pro 9.4.15 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.16 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
 import { handleScheduledCron, CRON_STATE_KV_KEY, buildCronStatusReport } from "./src/worker/cron-dispatcher.mjs";
 import { computeMergedEpisodesCacheTtl, readMergedVideosEdgeCache, writeMergedVideosEdgeCache } from "./src/worker/series-cache.mjs";
 import { buildSeriesDiagnosticReport } from "./src/worker/series-debug.mjs";
-import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
+import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
 import {
   ADDON_VERSION,
@@ -2275,7 +2275,7 @@ async function computeRawSeriesStatus(details, apiKey, env, seasonSnapshot, heal
     return { label: formatArabicComingDate(firstAirStr), pillColor: "4f46e5", textColor: "4f46e5", isDynamicEarly: true };
   }
 
-  const todayBatch = getBatchInfoFromSeason(activeSeasonData, todayStr);
+  const todayBatch = getBatchInfoFromSeason(activeSeasonData, todayStr, getExpectedSeasonEpisodeCount(details, activeSeason));
   if (
     (nextEp && nextEp.air_date === todayStr) ||
     (lastEp && lastEp.air_date === todayStr) ||
@@ -2308,7 +2308,7 @@ async function computeRawSeriesStatus(details, apiKey, env, seasonSnapshot, heal
     const daysSinceLastAir = effectiveLastAir ? (now - effectiveLastAir) / (1000 * 60 * 60 * 24) : 999;
 
     if (daysSinceLastAir <= 14 && effectiveAirStr) {
-      const batchInfo = getBatchInfoFromSeason(activeSeasonData, effectiveAirStr);
+      const batchInfo = getBatchInfoFromSeason(activeSeasonData, effectiveAirStr, getExpectedSeasonEpisodeCount(details, epSeason));
       const isSeasonCompletedNow =
         details.status === "Ended" ||
         details.status === "Canceled" ||

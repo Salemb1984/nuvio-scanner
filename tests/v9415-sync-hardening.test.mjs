@@ -14,7 +14,7 @@ import {
   appendPosterHistoryEvent
 } from "../src/shared/poster-state.mjs";
 
-test("v9.4.15: today badge never uses yesterday episode as anchor and validates today episodes above prior floor", () => {
+test("v9.4.16: today badge never uses yesterday episode as anchor and validates today episodes above prior floor", () => {
   const details = {
     last_episode_to_air: { season_number: 1, episode_number: 16, air_date: "2026-12-24" },
     next_episode_to_air: null
@@ -46,7 +46,7 @@ test("v9.4.15: today badge never uses yesterday episode as anchor and validates 
   assert.equal(conflictToday.batchDecision, "conflict_generic_below_prior_aired_floor");
 });
 
-test("v9.4.15: preserved 'اليوم ح15-16' automatically rolls to 'جديد ح15-16' next day and expires after window", () => {
+test("v9.4.16: preserved 'اليوم ح15-16' automatically rolls to 'جديد ح15-16' next day and expires after window", () => {
   const dec24Entry = {
     tmdbId: 999, season: 1, lastVerifiedEp: 16, rangeStart: 15, rangeEnd: 16,
     airDate: "2026-12-24", isFullSeason: false, label: "اليوم ح15-16", color: "0284c7",
@@ -75,7 +75,7 @@ test("v9.4.15: preserved 'اليوم ح15-16' automatically rolls to 'جديد �
   assert.equal(expired.entry, null);
 });
 
-test("v9.4.15: 72h validity with 12h periodic refresh, outage vs natural expiry, compact history, and wiring", () => {
+test("v9.4.16: 72h validity with 12h periodic refresh, outage vs natural expiry, compact history, and wiring", () => {
   const t0 = Date.parse("2026-12-25T00:00:00.000Z");
   const prevDoc = {
     schema: POSTER_STATE_SCHEMA_VERSION,
@@ -105,7 +105,7 @@ test("v9.4.15: 72h validity with 12h periodic refresh, outage vs natural expiry,
 
   const hist = {};
   for (let i = 1; i <= 7; i++) {
-    appendPosterHistoryEvent(hist, 500, { at: `2026-12-25T0${i}:00:00Z`, incoming: `جديد ح${i}`, final: `جديد ح${i}`, decision: "updated" });
+    appendPosterHistoryEvent(hist, 500, { at: `2026-12-25T0${i}:00:00Z`, incoming: `جديد ح${i}`, final: `جديد ح${i}`, decision: "updated" }, 5);
   }
   assert.equal(hist["500"].length, 5);
   assert.equal(hist["500"][0].final, "جديد ح3");

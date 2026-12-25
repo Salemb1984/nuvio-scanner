@@ -10,7 +10,10 @@ export const POSTER_STATE_REFRESH_INTERVAL_MS = 12 * 3600 * 1000;
 export const DEFAULT_PRESERVE_REGRESSION_MS = 14 * 86400 * 1000;
 export const DEFAULT_PRESERVE_ERROR_MS = 48 * 3600 * 1000;
 export const POSTER_STATE_PRUNE_MS = 30 * 86400 * 1000;
-export const MAX_HISTORY_EVENTS_PER_SERIES = 5;
+export const POSTER_HISTORY_RETENTION_MS = 7 * 86400 * 1000;
+export const MAX_HISTORY_EVENTS_PER_SERIES = 8;
+
+const ERROR_SOURCE_STATES = new Set(["error", "source_error", "timeout", "incomplete"]);
 
 function fnv1aHex(input) {
   let h = 0x811c9dc5;
@@ -46,21 +49,24 @@ export function computePosterFingerprint(meta = {}) {
   return fnv1aHex(canonical).slice(0, 8);
 }
 
+export function getExpectedSeasonEpisodeCount(details, seasonNum) {
+  const sNum = Number(seasonNum);
+  if (!Number.isInteger(sNum) || sNum <= 0 || !Array.isArray(details?.seasons)) return null;
+  const match = details.seasons.find((s) => Number(s?.season_number) === sNum);
+  const count = Number(match?.episode_count || 0);
+  return Number.isInteger(count) && count > 0 ? count : null;
+}
+
 export function resolveTodayAnchorAndFloor(details, seasonData, activeSeason, todayStr) {
   const lastEp = details?.last_episode_to_air || null;
   const nextEp = details?.next_episode_to_air || null;
-
-  let todayAnchorEp = null;
-  if (nextEp && nextEp.air_date === todayStr && Number(nextEp.episode_number) > 0) {
-    todayAnchorEp = Number(nextEp.episode_number);
-  } else if (lastEp && lastEp.air_date === todayStr && Number(lastEp.episode_number) > 0) {
-    todayAnchorEp = Number(lastEp.episode_number);
-  }
+  const seasonNum = Number(activeSeason) || 1;
 
   let priorAiredFloor = 0;
   if (
     lastEp && lastEp.air_date && lastEp.air_date < todayStr &&
-    Number(lastEp.season_number) === Number(activeSeason) && Number(lastEp.episode_number) > 0
+    (!lastEp.season_number || Number(lastEp.season_number) === seasonNum) &&
+    Number(lastEp.episode_number) > 0
   ) {
     priorAiredFloor = Math.max(priorAiredFloor, Number(lastEp.episode_number));
   }
@@ -73,7 +79,25 @@ export function resolveTodayAnchorAndFloor(details, seasonData, activeSeason, to
     }
   }
 
-  return { todayAnchorEp, minFloorEp: priorAiredFloor > 0 ? priorAiredFloor : null };
+  let candidateAnchor = null;
+  if (
+    nextEp && nextEp.air_date === todayStr && Number(nextEp.episode_number) > 0 &&
+    (!nextEp.season_number || Number(nextEp.season_number) === seasonNum)
+  ) {
+    candidateAnchor = Number(nextEp.episode_number);
+  } else if (
+    lastEp && lastEp.air_date === todayStr && Number(lastEp.episode_number) > 0 &&
+    (!lastEp.season_number || Number(lastEp.season_number) === seasonNum)
+  ) {
+    candidateAnchor = Number(lastEp.episode_number);
+  }
+
+  const rejectedAnchorEp = candidateAnchor !== null && priorAiredFloor > 0 && candidateAnchor <= priorAiredFloor
+    ? candidateAnchor
+    : null;
+  const todayAnchorEp = rejectedAnchorEp !== null ? null : candidateAnchor;
+
+  return { todayAnchorEp, minFloorEp: priorAiredFloor > 0 ? priorAiredFloor : null, rejectedAnchorEp };
 }
 
 export function validateEpisodeBatchRange(
@@ -88,10 +112,12 @@ export function validateEpisodeBatchRange(
   const eps = [...new Set(rawList.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))]
     .sort((a, b) => a - b);
 
+  if (anchor !== null && floor !== null && anchor <= floor) {
+    return { valid: false, reason: "anchor_below_prior_aired_floor", rawEps: eps, minEp: null, maxEp: null, isRange: false };
+  }
   if (eps.length === 0) {
     return { valid: false, reason: "empty_batch", rawEps: [], minEp: anchor, maxEp: anchor, isRange: false };
   }
-
   for (let i = 1; i < eps.length; i++) {
     if (eps[i] !== eps[i - 1] + 1) {
       return { valid: false, reason: "non_sequential_range", rawEps: eps, minEp: anchor, maxEp: anchor, isRange: false };
@@ -101,6 +127,9 @@ export function validateEpisodeBatchRange(
   const minEp = eps[0];
   const maxEp = eps[eps.length - 1];
 
+  if (floor !== null && minEp <= floor) {
+    return { valid: false, reason: "below_prior_aired_floor", rawEps: eps, minEp: null, maxEp: null, isRange: false };
+  }
   if (anchor !== null) {
     if (!allowExceedAnchor && maxEp > anchor) {
       return { valid: false, reason: "exceeds_confirmed_anchor", rawEps: eps, minEp: anchor, maxEp: anchor, isRange: false };
@@ -108,8 +137,6 @@ export function validateEpisodeBatchRange(
     if (!eps.includes(anchor)) {
       return { valid: false, reason: "anchor_not_in_batch", rawEps: eps, minEp: anchor, maxEp: anchor, isRange: false };
     }
-  } else if (floor !== null && minEp <= floor) {
-    return { valid: false, reason: "below_prior_aired_floor", rawEps: eps, minEp: null, maxEp: null, isRange: false };
   }
 
   return { valid: true, reason: "ok", rawEps: eps, minEp, maxEp, isRange: eps.length >= 2 };
@@ -128,9 +155,14 @@ export function buildValidatedSeriesBadge({
   season = null,
   airDate = null
 } = {}) {
-  const check = validateEpisodeBatchRange(batchInfo, anchorEpNum, { allowExceedAnchor, minFloorEp });
-  const hasAnchor = Number.isInteger(Number(anchorEpNum)) && Number(anchorEpNum) > 0;
-  const fallbackEp = hasAnchor ? Number(anchorEpNum) : (check.valid ? check.maxEp : null);
+  const floor = Number.isInteger(Number(minFloorEp)) && Number(minFloorEp) > 0 ? Number(minFloorEp) : null;
+  const rawAnchor = Number.isInteger(Number(anchorEpNum)) && Number(anchorEpNum) > 0 ? Number(anchorEpNum) : null;
+  const anchorBelowFloor = rawAnchor !== null && floor !== null && rawAnchor <= floor;
+  const effectiveAnchor = anchorBelowFloor ? null : rawAnchor;
+
+  const check = validateEpisodeBatchRange(batchInfo, effectiveAnchor, { allowExceedAnchor, minFloorEp: floor });
+  const hasAnchor = effectiveAnchor !== null;
+  const fallbackEp = hasAnchor ? effectiveAnchor : (check.valid ? check.maxEp : null);
 
   if (batchInfo?.isFullSeasonSingleDrop && fullSeasonLabel && check.valid) {
     return {
@@ -139,20 +171,20 @@ export function buildValidatedSeriesBadge({
       lastVerifiedEp: check.maxEp, batchDecision: "full_season", batchCheck: check
     };
   }
-
   if (check.valid && check.isRange) {
     return {
       label: `${prefix} ح${check.minEp}-${check.maxEp}`, color, isDynamic, isFullSeason: false,
-      season, airDate, rangeStart: check.minEp, rangeEnd: check.maxEp,
-      lastVerifiedEp: check.maxEp, batchDecision: "accepted_range", batchCheck: check
+      season, airDate, rangeStart: check.minEp, rangeEnd: check.maxEp, lastVerifiedEp: check.maxEp,
+      batchDecision: anchorBelowFloor ? "accepted_range_ignored_corrupt_anchor" : "accepted_range",
+      batchCheck: check
     };
   }
-
   if (!check.valid && !hasAnchor && conflictFallbackLabel) {
     return {
       label: conflictFallbackLabel, color, isDynamic, isFullSeason: false,
       season, airDate, rangeStart: null, rangeEnd: null, lastVerifiedEp: null,
-      batchDecision: `conflict_generic_${check.reason}`, batchCheck: check
+      batchDecision: `conflict_generic_${anchorBelowFloor ? "anchor_below_prior_aired_floor" : check.reason}`,
+      batchCheck: check
     };
   }
 
@@ -196,20 +228,22 @@ export function deriveTimeAwareEpisodePresentation(entry, todayStr, { newBadgeWi
   if (!entry || typeof entry !== "object" || !entry.label) {
     return { expired: true, timeShifted: false, entry: null };
   }
-  if (!todayStr || !entry.airDate) return { expired: false, timeShifted: false, entry };
+  const airDate = entry.airDate || entry.highestVerifiedAirDate || null;
+  if (!todayStr || !airDate) return { expired: false, timeShifted: false, entry };
 
   const meta = extractEpisodeMetaFromLabel(entry.label);
   const isTimeSensitiveEp = meta.kind === "today" || meta.kind === "new" || Boolean(entry.isFullSeason);
   if (!isTimeSensitiveEp) return { expired: false, timeShifted: false, entry };
 
-  const diffDays = daysBetweenIsoDates(todayStr, entry.airDate);
+  const diffDays = daysBetweenIsoDates(todayStr, airDate);
   if (diffDays === null) return { expired: false, timeShifted: false, entry };
+  if (diffDays < 0) return { expired: true, timeShifted: true, entry: null, reason: "future_air_date" };
 
   const windowDays = Number.isInteger(newBadgeWindowDays) ? newBadgeWindowDays : (entry.isFullSeason ? 4 : 7);
   if (diffDays > windowDays) return { expired: true, timeShifted: true, entry: null };
 
-  const start = entry.rangeStart ?? entry.lastVerifiedEp ?? meta.rangeStart;
-  const end = entry.rangeEnd ?? entry.lastVerifiedEp ?? meta.rangeEnd;
+  const start = entry.rangeStart ?? entry.highestVerifiedEp ?? entry.lastVerifiedEp ?? meta.rangeStart;
+  const end = entry.rangeEnd ?? entry.highestVerifiedEp ?? entry.lastVerifiedEp ?? meta.rangeEnd;
   const epText = start && end ? (end > start ? `ح${start}-${end}` : `ح${end}`) : "";
 
   let nextLabel = entry.label;
@@ -238,26 +272,61 @@ export function deriveTimeAwareEpisodePresentation(entry, todayStr, { newBadgeWi
   return { expired: false, timeShifted: true, entry: updated };
 }
 
+function getEntryFreshnessTs(entry) {
+  if (!entry || typeof entry !== "object") return NaN;
+  const raw = entry.verifiedAt || entry.lastSuccessfulFetchAt || entry.changedAt || entry.updatedAt;
+  return raw ? Date.parse(raw) : NaN;
+}
+
+function getHighestVerifiedEp(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const h = Number(entry.highestVerifiedEp || 0);
+  const l = Number(entry.lastVerifiedEp || 0);
+  const parsed = extractEpisodeMetaFromLabel(entry.label).lastVerifiedEp || 0;
+  const best = Math.max(
+    Number.isInteger(h) && h > 0 ? h : 0,
+    Number.isInteger(l) && l > 0 ? l : 0,
+    Number.isInteger(parsed) && parsed > 0 ? parsed : 0
+  );
+  return best > 0 ? best : null;
+}
+
 function normalizeEntry(raw, nowIso) {
   if (!raw || typeof raw !== "object" || !raw.label) return null;
   const parsed = extractEpisodeMetaFromLabel(raw.label);
   const season = Number.isInteger(Number(raw.season)) && Number(raw.season) > 0 ? Number(raw.season) : null;
-  const lastVerifiedEp = Number.isInteger(Number(raw.lastVerifiedEp)) && Number(raw.lastVerifiedEp) > 0
+  const displayEp = Number.isInteger(Number(raw.lastVerifiedEp)) && Number(raw.lastVerifiedEp) > 0
     ? Number(raw.lastVerifiedEp) : parsed.lastVerifiedEp;
   const rangeStart = Number.isInteger(Number(raw.rangeStart)) && Number(raw.rangeStart) > 0
-    ? Number(raw.rangeStart) : (parsed.rangeStart ?? lastVerifiedEp);
+    ? Number(raw.rangeStart) : (parsed.rangeStart ?? displayEp);
   const rangeEnd = Number.isInteger(Number(raw.rangeEnd)) && Number(raw.rangeEnd) > 0
-    ? Number(raw.rangeEnd) : (parsed.rangeEnd ?? lastVerifiedEp);
+    ? Number(raw.rangeEnd) : (parsed.rangeEnd ?? displayEp);
+  const highestVerifiedEp = Math.max(
+    Number.isInteger(Number(raw.highestVerifiedEp)) && Number(raw.highestVerifiedEp) > 0 ? Number(raw.highestVerifiedEp) : 0,
+    displayEp || 0
+  ) || null;
   const color = String(raw.color || raw.pillColor || "059669").replace("#", "").toLowerCase();
   const entry = {
     tmdbId: Number(raw.tmdbId) || raw.tmdbId || null,
-    season, lastVerifiedEp, rangeStart, rangeEnd,
+    season,
+    lastVerifiedEp: displayEp,
+    highestVerifiedEp,
+    highestVerifiedSeason: season,
+    highestVerifiedRangeStart: rangeStart,
+    highestVerifiedRangeEnd: rangeEnd,
+    highestVerifiedAirDate: raw.airDate || null,
+    displayEpisode: displayEp,
+    rangeStart, rangeEnd,
     airDate: raw.airDate || null,
     isFullSeason: Boolean(raw.isFullSeason || raw.label === "الموسم كامل"),
     label: String(raw.label),
     color,
     secondaryLabel: raw.secondaryLabel || null,
     isDynamic: Boolean(raw.isDynamic),
+    verificationStatus: "verified",
+    changedAt: raw.changedAt || raw.updatedAt || nowIso,
+    verifiedAt: raw.verifiedAt || nowIso,
+    lastSuccessfulFetchAt: raw.lastSuccessfulFetchAt || nowIso,
     updatedAt: raw.updatedAt || nowIso
   };
   entry.stateHash = computePosterFingerprint(entry);
@@ -277,23 +346,23 @@ export function reconcileSeriesPosterState(
 ) {
   const nowIso = new Date(nowMs).toISOString();
   const prev = prevEntry && typeof prevEntry === "object" && prevEntry.label ? prevEntry : null;
-  const prevTs = prev?.updatedAt ? Date.parse(prev.updatedAt) : NaN;
-  const prevAgeMs = Number.isFinite(prevTs) ? Math.max(0, nowMs - prevTs) : Infinity;
+  const prevFreshTs = getEntryFreshnessTs(prev);
+  const prevFreshAgeMs = Number.isFinite(prevFreshTs) ? Math.max(0, nowMs - prevFreshTs) : Infinity;
 
+  const isErrorState = ERROR_SOURCE_STATES.has(sourceState) || (sourceState === "auto" && !candidateRaw);
+  const isOfficialCorrection = sourceState === "corrected";
   const cand = normalizeEntry(candidateRaw, nowIso);
-  if (!cand) {
-    const isError = sourceState === "error" || sourceState === "auto";
-    if (isError && prev && prevAgeMs <= maxErrorPreserveMs) {
+
+  if (!cand || isErrorState) {
+    if (isErrorState && prev && prevFreshAgeMs <= maxErrorPreserveMs) {
       const derived = deriveTimeAwareEpisodePresentation(prev, todayStr);
       if (derived.expired || !derived.entry) {
         return { changed: true, decision: "expired_naturally", entry: null, historyEvent: { at: nowIso, incoming: null, final: null, decision: "expired_naturally" } };
       }
-      const nextEntry = { ...derived.entry, decision: "preserved_on_source_error" };
+      const nextEntry = { ...derived.entry, decision: "preserved_on_source_error", verificationStatus: "source_error" };
       const changed = derived.timeShifted || prev.decision !== "preserved_on_source_error";
       return {
-        changed,
-        decision: "preserved_on_source_error",
-        entry: nextEntry,
+        changed, decision: "preserved_on_source_error", entry: nextEntry,
         historyEvent: changed ? { at: nowIso, incoming: null, final: nextEntry.label, decision: "preserved_on_source_error" } : null
       };
     }
@@ -304,60 +373,112 @@ export function reconcileSeriesPosterState(
   }
 
   if (!prev) {
-    const entry = { ...cand, prevLabel: null, decision: "initial_accepted", rejectedCandidateLabel: null };
+    const entry = {
+      ...cand,
+      verificationStatus: sourceState === "conflict" ? "conflict" : "verified",
+      prevLabel: null, decision: "initial_accepted", rejectedCandidateLabel: null
+    };
     return {
-      changed: true,
-      decision: "initial_accepted",
-      entry,
+      changed: true, decision: "initial_accepted", entry,
       historyEvent: { at: nowIso, incoming: cand.label, final: entry.label, decision: "initial_accepted" }
     };
   }
 
+  const prevHighestEp = getHighestVerifiedEp(prev);
+  const prevHighestSeason = Number(prev.highestVerifiedSeason || prev.season || 0) || null;
   const candMeta = extractEpisodeMetaFromLabel(cand.label);
   const prevMeta = extractEpisodeMetaFromLabel(prev.label);
   const isEpisodeBadge = (k) => k === "today" || k === "new";
   const isTerminalTransition = candMeta.kind === "ended" || candMeta.kind === "season" || candMeta.kind === "upcoming";
+  const sameSeason = !prevHighestSeason || !cand.season || prevHighestSeason === cand.season;
+  const seasonReset = Boolean(prevHighestSeason && cand.season && cand.season > prevHighestSeason);
 
-  if (!isTerminalTransition && prevAgeMs <= maxPreserveAgeMs) {
-    const seasonRegressed = Boolean(prev.season && cand.season && cand.season < prev.season);
-    const sameSeason = !prev.season || !cand.season || prev.season === cand.season;
+  if (!isOfficialCorrection && !isTerminalTransition && prevFreshAgeMs <= maxPreserveAgeMs) {
+    const seasonRegressed = Boolean(prevHighestSeason && cand.season && cand.season < prevHighestSeason);
     const epRegressed = Boolean(
-      sameSeason && isEpisodeBadge(prevMeta.kind) && isEpisodeBadge(candMeta.kind) &&
-      prev.lastVerifiedEp && cand.lastVerifiedEp && cand.lastVerifiedEp < prev.lastVerifiedEp
+      sameSeason && isEpisodeBadge(candMeta.kind) && prevHighestEp && cand.displayEpisode && cand.displayEpisode < prevHighestEp
     );
 
     if (seasonRegressed || epRegressed) {
       const decision = seasonRegressed ? "preserved_season_regression" : "preserved_against_regression";
-      const derived = deriveTimeAwareEpisodePresentation(prev, todayStr);
+      const restoreBase = (prev.displayEpisode || prevMeta.lastVerifiedEp)
+        ? prev
+        : {
+            ...prev,
+            rangeStart: prev.highestVerifiedRangeStart ?? prev.rangeStart ?? prevHighestEp,
+            rangeEnd: prev.highestVerifiedRangeEnd ?? prev.rangeEnd ?? prevHighestEp,
+            lastVerifiedEp: prevHighestEp,
+            airDate: prev.highestVerifiedAirDate || prev.airDate
+          };
+
+      const derived = isEpisodeBadge(prevMeta.kind) || prev.isFullSeason
+        ? deriveTimeAwareEpisodePresentation(restoreBase, todayStr)
+        : { expired: false, timeShifted: false, entry: prev };
+
       if (!derived.expired && derived.entry) {
         const preserved = {
           ...derived.entry,
+          highestVerifiedEp: prevHighestEp,
+          highestVerifiedSeason: prevHighestSeason,
+          highestVerifiedRangeStart: prev.highestVerifiedRangeStart ?? prev.rangeStart ?? prevHighestEp,
+          highestVerifiedRangeEnd: prev.highestVerifiedRangeEnd ?? prev.rangeEnd ?? prevHighestEp,
+          highestVerifiedAirDate: prev.highestVerifiedAirDate || prev.airDate || null,
           prevLabel: derived.timeShifted ? prev.label : (prev.prevLabel || null),
-          decision,
-          rejectedCandidateLabel: cand.label
+          decision, verificationStatus: "conflict",
+          rejectedCandidateLabel: cand.label,
+          lastSuccessfulFetchAt: nowIso
         };
         const changed = derived.timeShifted || prev.rejectedCandidateLabel !== cand.label || prev.decision !== decision;
         return {
-          changed,
-          decision,
-          entry: preserved,
+          changed, decision, entry: preserved,
           historyEvent: changed ? { at: nowIso, incoming: cand.label, final: preserved.label, decision } : null
+        };
+      }
+      if (prevMeta.kind === "ongoing") {
+        const keptOngoing = {
+          ...prev, highestVerifiedEp: prevHighestEp, highestVerifiedSeason: prevHighestSeason,
+          decision, rejectedCandidateLabel: cand.label, lastSuccessfulFetchAt: nowIso
+        };
+        const changed = prev.rejectedCandidateLabel !== cand.label || prev.decision !== decision;
+        return {
+          changed, decision, entry: keptOngoing,
+          historyEvent: changed ? { at: nowIso, incoming: cand.label, final: keptOngoing.label, decision } : null
         };
       }
     }
   }
 
-  const seasonReset = Boolean(prev.season && cand.season && cand.season > prev.season);
+  const keepMonotonicMemory = !isOfficialCorrection && !seasonReset && sameSeason && prevHighestEp && (!cand.displayEpisode || cand.displayEpisode < prevHighestEp);
+  const nextHighestEp = keepMonotonicMemory ? prevHighestEp : (cand.highestVerifiedEp ?? (seasonReset ? null : prevHighestEp));
+  const nextHighestSeason = keepMonotonicMemory ? prevHighestSeason : (cand.season || prevHighestSeason);
+  const nextHighestRangeStart = keepMonotonicMemory ? (prev.highestVerifiedRangeStart ?? prev.rangeStart ?? prevHighestEp) : (cand.rangeStart ?? cand.highestVerifiedEp ?? null);
+  const nextHighestRangeEnd = keepMonotonicMemory ? (prev.highestVerifiedRangeEnd ?? prev.rangeEnd ?? prevHighestEp) : (cand.rangeEnd ?? cand.highestVerifiedEp ?? null);
+  const nextHighestAirDate = keepMonotonicMemory ? (prev.highestVerifiedAirDate || prev.airDate || null) : (cand.airDate || null);
+
   const labelChanged = prev.label !== cand.label || prev.color !== cand.color || (prev.secondaryLabel || null) !== cand.secondaryLabel;
-  const decision = seasonReset
-    ? "season_reset"
-    : (isTerminalTransition && prev.label !== cand.label ? "status_transition" : (labelChanged ? "updated" : "unchanged"));
+  const decision = isOfficialCorrection
+    ? "official_correction"
+    : (seasonReset
+        ? "season_reset"
+        : (sourceState === "conflict"
+            ? "conflict_masked_preserved_floor"
+            : (isTerminalTransition && prev.label !== cand.label ? "status_transition" : (labelChanged ? "updated" : "unchanged"))));
 
   const finalEntry = {
     ...cand,
+    lastVerifiedEp: nextHighestEp,
+    highestVerifiedEp: nextHighestEp,
+    highestVerifiedSeason: nextHighestSeason,
+    highestVerifiedRangeStart: nextHighestRangeStart,
+    highestVerifiedRangeEnd: nextHighestRangeEnd,
+    highestVerifiedAirDate: nextHighestAirDate,
+    displayEpisode: cand.displayEpisode,
+    verificationStatus: sourceState === "conflict" ? "conflict" : "verified",
     prevLabel: labelChanged ? prev.label : (prev.prevLabel || null),
-    decision,
-    rejectedCandidateLabel: null,
+    decision, rejectedCandidateLabel: null,
+    changedAt: labelChanged ? nowIso : (prev.changedAt || prev.updatedAt || nowIso),
+    verifiedAt: sourceState === "conflict" ? (prev.verifiedAt || nowIso) : nowIso,
+    lastSuccessfulFetchAt: nowIso,
     updatedAt: labelChanged ? nowIso : (prev.updatedAt || nowIso),
     stateHash: null
   };
@@ -365,10 +486,8 @@ export function reconcileSeriesPosterState(
 
   const changed = labelChanged || prev.stateHash !== finalEntry.stateHash || prev.decision !== decision;
   return {
-    changed,
-    decision,
-    entry: finalEntry,
-    historyEvent: (decision !== "unchanged" && labelChanged)
+    changed, decision, entry: finalEntry,
+    historyEvent: (decision !== "unchanged" && (labelChanged || decision === "conflict_masked_preserved_floor" || decision === "official_correction"))
       ? { at: nowIso, incoming: cand.label, final: finalEntry.label, decision }
       : null
   };
@@ -379,11 +498,22 @@ export function appendPosterHistoryEvent(historyMap = {}, tmdbId, event, maxEven
   const key = String(tmdbId);
   const list = Array.isArray(historyMap[key]) ? historyMap[key] : [];
   const last = list[list.length - 1];
-  if (last && last.decision === event.decision && last.incoming === event.incoming && last.final === event.final) {
-    return false;
-  }
+  if (last && last.decision === event.decision && last.incoming === event.incoming && last.final === event.final) return false;
   historyMap[key] = [...list, event].slice(-maxEvents);
   return true;
+}
+
+export function prunePosterHistoryEntries(historyEntries = {}, nowMs = Date.now(), retentionMs = POSTER_HISTORY_RETENTION_MS) {
+  const out = {};
+  for (const [k, events] of Object.entries(historyEntries || {})) {
+    if (!Array.isArray(events) || events.length === 0) continue;
+    const fresh = events.filter((ev) => {
+      const ts = ev?.at ? Date.parse(ev.at) : NaN;
+      return !Number.isFinite(ts) || (nowMs - ts) <= retentionMs;
+    });
+    if (fresh.length > 0) out[k] = fresh.slice(-MAX_HISTORY_EVENTS_PER_SERIES);
+  }
+  return out;
 }
 
 export function applyUnifiedPosterStateToLive(
@@ -393,12 +523,12 @@ export function applyUnifiedPosterStateToLive(
   { nowMs = Date.now(), todayStr = null, sourceFailed = false } = {}
 ) {
   const central = centralEntry && typeof centralEntry === "object" && centralEntry.label ? centralEntry : null;
+  const centralFreshTs = getEntryFreshnessTs(central);
+  const centralFreshAgeMs = Number.isFinite(centralFreshTs) ? Math.max(0, nowMs - centralFreshTs) : Infinity;
 
   if (!liveStatus || !liveStatus.label) {
     if (!central || !sourceFailed) return liveStatus;
-    const ts = central.updatedAt ? Date.parse(central.updatedAt) : NaN;
-    const fresh = Number.isFinite(ts) && (nowMs - ts) <= DEFAULT_PRESERVE_ERROR_MS;
-    if (fresh && central.color !== "f43f5e") {
+    if (centralFreshAgeMs <= DEFAULT_PRESERVE_ERROR_MS && central.color !== "f43f5e") {
       const derived = deriveTimeAwareEpisodePresentation(central, todayStr);
       if (derived.expired || !derived.entry) return liveStatus;
       const e = derived.entry;
@@ -419,14 +549,32 @@ export function applyUnifiedPosterStateToLive(
   const liveSeason = liveStatus.season ?? (Number(details?.last_episode_to_air?.season_number || 0) || null);
 
   if (central) {
+    const centralHighestEp = getHighestVerifiedEp(central);
+    const centralSeason = Number(central.highestVerifiedSeason || central.season || 0) || null;
+    const sameSeason = !centralSeason || !liveSeason || centralSeason === liveSeason;
+    const liveIsEpisode = liveMeta.kind === "today" || liveMeta.kind === "new";
     const centralMeta = extractEpisodeMetaFromLabel(central.label);
-    const sameSeason = !central.season || !liveSeason || central.season === liveSeason;
-    const bothEpisode = (liveMeta.kind === "today" || liveMeta.kind === "new") && (centralMeta.kind === "today" || centralMeta.kind === "new");
-    const ts = central.updatedAt ? Date.parse(central.updatedAt) : NaN;
-    const fresh = Number.isFinite(ts) && (nowMs - ts) <= DEFAULT_PRESERVE_REGRESSION_MS;
 
-    if (fresh && sameSeason && bothEpisode && central.lastVerifiedEp && liveEp && liveEp < central.lastVerifiedEp) {
-      const derived = deriveTimeAwareEpisodePresentation(central, todayStr);
+    if (
+      centralFreshAgeMs <= DEFAULT_PRESERVE_REGRESSION_MS &&
+      sameSeason && liveIsEpisode && centralHighestEp && liveEp && liveEp < centralHighestEp
+    ) {
+      const restoreBase = central.displayEpisode || centralMeta.lastVerifiedEp
+        ? central
+        : (centralMeta.kind === "ongoing"
+            ? central
+            : {
+                ...central,
+                rangeStart: central.highestVerifiedRangeStart ?? central.rangeStart ?? centralHighestEp,
+                rangeEnd: central.highestVerifiedRangeEnd ?? central.rangeEnd ?? centralHighestEp,
+                lastVerifiedEp: centralHighestEp,
+                airDate: central.highestVerifiedAirDate || central.airDate
+              });
+
+      const derived = (centralMeta.kind === "today" || centralMeta.kind === "new" || central.isFullSeason)
+        ? deriveTimeAwareEpisodePresentation(restoreBase, todayStr)
+        : { expired: false, timeShifted: false, entry: restoreBase };
+
       if (!derived.expired && derived.entry) {
         const e = derived.entry;
         return {
@@ -434,7 +582,7 @@ export function applyUnifiedPosterStateToLive(
           label: e.label, pillColor: e.color, textColor: e.color,
           secondaryLabel: e.secondaryLabel || liveStatus.secondaryLabel,
           season: e.season, airDate: e.airDate || liveStatus.airDate,
-          lastVerifiedEp: e.lastVerifiedEp, rangeStart: e.rangeStart, rangeEnd: e.rangeEnd,
+          lastVerifiedEp: centralHighestEp, rangeStart: e.rangeStart, rangeEnd: e.rangeEnd,
           stateHash: e.stateHash,
           unifiedDecision: derived.timeShifted ? "preserved_central_time_rolled" : "preserved_central_against_live_regression",
           rejectedLiveLabel: liveStatus.label
@@ -456,6 +604,15 @@ export function applyUnifiedPosterStateToLive(
   });
 
   return { ...liveStatus, stateHash: computedHash, unifiedDecision: central ? "live_newer_than_central" : "live_only" };
+}
+
+export function canPersistPosterStateEntries({ entryCount = 0, catalogsBuilt = 0, checkedCount = 0, errorCount = 0 } = {}) {
+  if (entryCount > 0) return { allowed: true, reason: "non_empty" };
+  if (catalogsBuilt <= 0) return { allowed: false, reason: "skip_empty_no_catalogs_built" };
+  if (errorCount > 0 && (checkedCount === 0 || errorCount / Math.max(1, checkedCount) >= 0.25)) {
+    return { allowed: false, reason: "skip_empty_mass_outage_guard" };
+  }
+  return { allowed: true, reason: "legitimate_empty_state" };
 }
 
 export function shouldPersistPosterStateDoc(prevDoc, changed, nowMs = Date.now(), refreshIntervalMs = POSTER_STATE_REFRESH_INTERVAL_MS) {
@@ -484,7 +641,7 @@ export function prunePosterStateEntries(entries = {}, nowMs = Date.now(), maxAge
   const out = {};
   for (const [k, v] of Object.entries(entries || {})) {
     if (!v || typeof v !== "object" || !v.label) continue;
-    const ts = v.updatedAt ? Date.parse(v.updatedAt) : NaN;
+    const ts = getEntryFreshnessTs(v);
     if (Number.isFinite(ts) && (nowMs - ts) > maxAgeMs) continue;
     out[k] = v;
   }
