@@ -1,11 +1,11 @@
 {
   "name": "nuvio-ultimate-cinematic-pro",
-  "version": "9.4.18",
+  "version": "9.4.19",
   "private": true,
   "type": "module",
   "description": "Nuvio Ultimate Cinematic Pro — Cloudflare Worker + External Scanner (Single Source of Truth)",
   "scripts": {
-    "check": "node --check worker.js && node --check scanner.mjs && node --check src/shared/constants.mjs && node --check src/shared/calendar.mjs && node --check src/shared/kv-schema.mjs && node --check src/shared/cinemeta-client.mjs && node --check src/shared/cinemeta-series.mjs && node --check src/shared/tvmaze-client.mjs && node --check src/shared/episode-resolver.mjs && node --check src/worker/cinemeta-videos.mjs && node --check src/poster-engine.mjs && node --check scripts/aio-check.mjs && node --check src/worker/cron-dispatcher.mjs && node --check src/shared/cron-guard.mjs && node --check src/worker/series-cache.mjs && node --check src/worker/series-debug.mjs && node --check src/shared/poster-state.mjs && node --check src/worker/poster-debug.mjs && node --check src/worker/snapshot-store.mjs",
+    "check": "node --check worker.js && node --check scanner.mjs && node --check src/shared/constants.mjs && node --check src/shared/calendar.mjs && node --check src/shared/kv-schema.mjs && node --check src/shared/cinemeta-client.mjs && node --check src/shared/cinemeta-series.mjs && node --check src/shared/tvmaze-client.mjs && node --check src/shared/episode-resolver.mjs && node --check src/worker/cinemeta-videos.mjs && node --check src/poster-engine.mjs && node --check scripts/aio-check.mjs && node --check src/worker/cron-dispatcher.mjs && node --check src/shared/cron-guard.mjs && node --check src/worker/series-cache.mjs && node --check src/worker/series-debug.mjs && node --check src/shared/poster-state.mjs && node --check src/worker/poster-debug.mjs && node --check src/worker/snapshot-store.mjs && node --check src/shared/snapshot-sync.mjs && node --check src/worker/sync-debug.mjs",
     "test": "node --test tests/*.test.mjs",
     "verify": "npm run check && npm test",
     "scan": "node scanner.mjs",

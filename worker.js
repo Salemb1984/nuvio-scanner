@@ -1,12 +1,14 @@
-// Nuvio Ultimate Cinematic Pro 9.4.18 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.19 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
 import { handleScheduledCron, CRON_STATE_KV_KEY, buildCronStatusReport } from "./src/worker/cron-dispatcher.mjs";
 import { buildMergedSeriesCacheKey, computeMergedEpisodesCacheTtl, readMergedVideosEdgeCache, writeMergedVideosEdgeCache } from "./src/worker/series-cache.mjs";
 import { buildSeriesDiagnosticReport } from "./src/worker/series-debug.mjs";
-import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, getSnapshotSlotKeys, validateSnapshotPointer, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
-import { readActiveSnapshotPointer, readPosterStateFromSnapshot, readPrebuiltFromActiveSnapshot } from "./src/worker/snapshot-store.mjs";
+import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, getSnapshotSlotKeys, validateSnapshotPointer, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, deriveTimeAwareEpisodePresentation, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
+import { readActiveSnapshotPointer, readPosterStateFromSnapshot, readPrebuiltFromActiveSnapshot, resolveConsistentSnapshot } from "./src/worker/snapshot-store.mjs";
+import { PUBLISH_HEALTH_KV_KEY } from "./src/shared/snapshot-sync.mjs";
+import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
 import {
   ADDON_VERSION,
@@ -84,6 +86,8 @@ const telemetry = {
   awardsFallback: 0,
   posterRegressionsBlocked: 0,
   snapshotFallbackCount: 0,
+  generationMismatchCount: 0,
+  lastRollbackReason: null,
   recentEvents: []
 };
 function maybeResetTelemetry() {
@@ -806,7 +810,19 @@ const nuvioOriginal = {
       return new Response(JSON.stringify(diag.ok ? diag.report : { error: diag.error }, null, 2), { status: diag.status, headers });
     }
 
-    const debugSeriesMatch = path.match(/^\/debug\/series\/([^/]+)$/);
+    const debugSyncMatch = path.match(/^\/debug\/sync\/([^/]+)$/);
+  if (debugSyncMatch) {
+    headers["Cache-Control"] = "private, no-store";
+    if (!cfg.statusKey) return new Response(JSON.stringify({ error: "Forbidden: STATUS_KEY is mandatory." }), { status: 403, headers });
+    const hdrKey = (request.headers.get("X-Status-Key") || "").trim() || (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
+    const qryKey = cfg.allowQueryStatusKey ? (url.searchParams.get("key") || "").trim() : "";
+    if (!timingSafeEqualStr(hdrKey, cfg.statusKey) && !timingSafeEqualStr(qryKey, cfg.statusKey)) return new Response(JSON.stringify({ error: "Unauthorized: Invalid status key" }), { status: 401, headers });
+    if (!env.TMDB_API_KEY) return new Response(JSON.stringify({ error: "Missing TMDB_API_KEY" }), { status: 500, headers });
+    const syncDiag = await buildSyncDiagnosticReport({ rawId: decodeURIComponent(debugSyncMatch[1]), apiKey: env.TMDB_API_KEY, env, workerOrigin, fetchTmdbJson: (u, ttl, to, r) => fetchTmdbJsonSafe(u, ttl, to, r), determineLiveStatus: (d, snap) => computeRawSeriesStatus(d, env.TMDB_API_KEY, env, snap, null), resolveSnapshot: () => resolveConsistentSnapshot(env, typeof caches !== "undefined" ? caches.default : null, ctx), buildBannerUrl: (wo, ev, img, lbl, col, sec, hash) => buildCinematicTopBanner(wo, ev, img, lbl, col, sec, hash) });
+    return new Response(JSON.stringify(syncDiag.ok ? syncDiag.report : { error: syncDiag.error }, null, 2), { status: syncDiag.status, headers });
+  }
+
+  const debugSeriesMatch = path.match(/^\/debug\/series\/([^/]+)$/);
     if (debugSeriesMatch) {
       headers["Cache-Control"] = "private, no-store";
       if (!cfg.statusKey) {
@@ -893,10 +909,11 @@ const nuvioOriginal = {
         return null;
       };
 
-      const [scannerHeartbeat, snapshotPointerDoc, massDropGuardDoc, legacyPrebuiltDoc, awardsDoc, cronStateDoc, sourceHealth] = await Promise.all([
+      const [scannerHeartbeat, snapshotPointerDoc, massDropGuardDoc, publishHealthDoc, legacyPrebuiltDoc, awardsDoc, cronStateDoc, sourceHealth] = await Promise.all([
       readScannerHeartbeat(),
       readKvMeta(SNAPSHOT_POINTER_KV_KEY),
       readKvMeta(MASS_DROP_GUARD_KV_KEY),
+      readKvMeta(PUBLISH_HEALTH_KV_KEY),
       readKvMeta(PREBUILT_KV_KEY),
       readKvMeta(AWARDS_KV_KEY),
       readKvMeta(CRON_STATE_KV_KEY),
@@ -990,7 +1007,9 @@ const nuvioOriginal = {
         snapshot: { activeSlot: snapshotPointerDoc?.activeSlot || null, previousSlot: snapshotPointerDoc?.previousSlot || null, generationId: snapshotPointerDoc?.generationId || prebuiltDoc?.generationId || null, previousGenerationId: snapshotPointerDoc?.previousGenerationId || null, updatedAt: snapshotPointerDoc?.updatedAt || null, massDropGuard: massDropGuardDoc || null },
       prebuiltCatalogs: prebuiltSummary,
         awardsKv: awardsSummary,
-        diagnostics: getTelemetrySnapshot(),
+        persistentMetrics: { lastSuccessfulPublishAt: publishHealthDoc?.lastSuccessfulPublishAt || snapshotPointerDoc?.updatedAt || null, activeGenerationAgeSec: snapshotPointerDoc?.updatedAt && Number.isFinite(Date.parse(snapshotPointerDoc.updatedAt)) ? Math.max(0, Math.round((Date.now() - Date.parse(snapshotPointerDoc.updatedAt)) / 1000)) : null, servedGenerationId: snapshotPointerDoc?.generationId || prebuiltDoc?.generationId || null, partialWriteFailures: Number(publishHealthDoc?.partialWriteFailures || 0), consecutivePublishFailures: Number(publishHealthDoc?.consecutivePublishFailures || 0), lastRollbackReason: publishHealthDoc?.lastFailureReason || telemetry.lastRollbackReason || null, snapshotConsistency: Boolean(snapshotPointerDoc && prebuiltDoc && (!prebuiltDoc.generationId || prebuiltDoc.generationId === snapshotPointerDoc.generationId)), lastSuccessfulRecoveryAt: publishHealthDoc?.lastSuccessfulRecoveryAt || null, scannerHealthy: typeof scannerHeartbeat?.scannerHealthy === "boolean" ? scannerHeartbeat.scannerHealthy : Boolean(scannerHeartbeat?.healthy), publishHealthy: typeof scannerHeartbeat?.publishHealthy === "boolean" ? scannerHeartbeat.publishHealthy : Boolean(scannerHeartbeat?.prebuiltWritten), servingHealthy: Boolean(prebuiltDoc && validatePrebuiltBundle(prebuiltDoc, releaseDay())) },
+      workerMemoryMetrics: getTelemetrySnapshot(),
+      diagnostics: getTelemetrySnapshot(),
         externalScanner: {
           healthy: Boolean(scannerHeartbeat?.healthy && !scannerStale && versionsMatch),
           minutesSinceLastPulse,
@@ -1367,7 +1386,10 @@ const nuvioOriginal = {
             ...headers,
             "Cache-Control": `public, max-age=${edgeMaxAge}`,
             "X-Nuvio-Dynamic": isDynamicCatalog ? "1" : "0",
-            "X-Nuvio-Source": "prebuilt-kv"
+            "X-Nuvio-Source": "prebuilt-kv",
+        "X-Nuvio-Generation": String(prebuiltBundle?.generationId || "legacy"),
+        "X-Nuvio-Slot": String(prebuiltBundle?.slot || "legacy").toUpperCase(),
+        "X-Nuvio-Snapshot-Source": String(prebuiltBundle?.slot ? "active" : "legacy")
           };
           const response = new Response(responseJsonBody, { headers: cacheHeaders });
           storeGood(ctx, cache, cacheKey, responseJsonBody, cacheHeaders, edgeMaxAge);
@@ -1834,48 +1856,30 @@ async function getTmdbAwardsDatabase(apiKey, cache, ctx, workerOrigin, env = nul
 }
 
 async function getPrebuiltCatalogsBundle(env, cache, workerOrigin, ctx) {
-  if (!env?.EARLY_KV) return null;
-  const edgeReq = new Request(`${workerOrigin}/__prebuilt-catalogs/v1`);
-  const cached = await safeCacheMatch(cache, edgeReq);
-  if (cached) {
-    try {
-      const doc = await cached.json();
-      if (validatePrebuiltBundle(doc, releaseDay())) {
-        return doc;
-      }
-    } catch { warnOnce("prebuilt-cache-json"); }
-  }
-  try {
-    const doc = await readPrebuiltFromActiveSnapshot(env, cache, ctx, () => { telemetry.snapshotFallbackCount += 1; });
-    if (!doc) {
-      return null;
-    }
-    const resp = new Response(JSON.stringify(doc), {
-      headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=120" }
-    });
-    if (ctx) cacheLater(ctx, cache, edgeReq, resp);
-    else try { await cache.put(edgeReq, resp); } catch {}
-    return doc;
-  } catch {
-    warnOnce("prebuilt-kv-read");
-    return null;
-  }
+  const snap = await resolveConsistentSnapshot(env, cache, ctx, { onRollback: (r) => { telemetry.snapshotFallbackCount += 1; telemetry.lastRollbackReason = r; }, onGenerationMismatch: () => { telemetry.generationMismatchCount += 1; } });
+  return snap?.prebuilt || null;
 }
 
 function readPosterStateBundle(env, cache, ctx = null) {
   return readPosterStateFromSnapshot(env, cache, ctx, () => { telemetry.snapshotFallbackCount += 1; });
 }
 
-function renderPrebuiltMeta(row, workerOrigin, env) {
+function renderPrebuiltMeta(row, workerOrigin, env, bundleDay = null, todayStr = null) {
+  let effLabel = row.label, effColor = row.color, effHash = row.stateHash || { id: row.id };
+  if (bundleDay && todayStr && bundleDay !== todayStr && row.label) {
+    const rolled = deriveTimeAwareEpisodePresentation({ label: row.label, color: row.color, airDate: row.airDate || bundleDay, rangeStart: row.rangeStart, rangeEnd: row.rangeEnd, lastVerifiedEp: row.lastVerifiedEp, season: row.season, isFullSeason: row.label === "الموسم كامل" }, todayStr);
+    if (rolled.expired) { effLabel = null; effColor = null; effHash = { id: row.id }; }
+    else if (rolled.timeShifted && rolled.entry) { effLabel = rolled.entry.label; effColor = rolled.entry.color; effHash = rolled.entry.stateHash || effHash; }
+  }
   const posterUrl = row.posterPath
     ? buildCinematicTopBanner(
         workerOrigin,
         env,
         `https://image.tmdb.org/t/p/w500${row.posterPath}`,
-        row.label,
-        row.color,
-        row.secondaryLabel,
-        row.stateHash || { id: row.id }
+        effLabel,
+      effColor,
+      row.secondaryLabel,
+      effHash
       )
     : null;
   return {
@@ -1885,7 +1889,7 @@ function renderPrebuiltMeta(row, workerOrigin, env) {
     poster: posterUrl,
     imdbRating: row.imdbRating || undefined,
     releaseInfo: row.releaseInfo || "",
-    description: [row.label, row.secondaryLabel, row.overview].filter(Boolean).join(" • ")
+    description: [effLabel, row.secondaryLabel, row.overview].filter(Boolean).join(" • ")
   };
 }
 

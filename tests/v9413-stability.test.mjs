@@ -13,7 +13,7 @@ import { computeMergedEpisodesCacheTtl, SERIES_CACHE_TTLS } from "../src/worker/
 import { buildCronStatusReport, recordCronDispatchState, CRON_STATE_KV_KEY } from "../src/worker/cron-dispatcher.mjs";
 import { releaseDay } from "../src/shared/calendar.mjs";
 
-test("v9.4.18: backup schedule guard prevents duplicate runs when heartbeat is fresh", () => {
+test("v9.4.19: backup schedule guard prevents duplicate runs when heartbeat is fresh", () => {
   const now = Date.parse("2026-12-22T12:17:00.000Z");
   const freshHb = { healthy: true, finishedAt: "2026-12-22T12:04:00.000Z" };
   const staleHb = { healthy: true, finishedAt: "2026-12-22T11:10:00.000Z" };
@@ -26,7 +26,7 @@ test("v9.4.18: backup schedule guard prevents duplicate runs when heartbeat is f
   assert.equal(computeNextHalfHourIso(now), "2026-12-22T12:30:00.000Z");
 });
 
-test("v9.4.18: prevents episode duplication when season count matches but distribution differs (S1=3,S2=1 vs S1=2,S2=2)", () => {
+test("v9.4.19: prevents episode duplication when season count matches but distribution differs (S1=3,S2=1 vs S1=2,S2=2)", () => {
   const cinemeta = [
     { id: "tt1:1:1", season: 1, episode: 1, title: "Episode 1", released: "2026-11-01T00:00:00.000Z" },
     { id: "tt1:1:2", season: 1, episode: 2, title: "Episode 2", released: "2026-11-08T00:00:00.000Z" },
@@ -55,7 +55,7 @@ test("v9.4.18: prevents episode duplication when season count matches but distri
   );
 });
 
-test("v9.4.18: keeps two episodes airing on the same day in the same season and handles empty sources", () => {
+test("v9.4.19: keeps two episodes airing on the same day in the same season and handles empty sources", () => {
   const current = [
     { id: "tt2:1:1", season: 1, episode: 1, title: "Ep 1", released: "2024-11-29T00:00:00.000Z" },
     { id: "tt2:2:1", season: 2, episode: 1, title: "A Good Deed", released: "2026-12-18T00:00:00.000Z" },
@@ -77,7 +77,7 @@ test("v9.4.18: keeps two episodes airing on the same day in the same season and 
   assert.deepEqual(allEmpty.videos, []);
 });
 
-test("v9.4.18: tightened 8-35d hiatus window, Edge Cache TTLs, Riyadh midnight, cron state, and wiring", async () => {
+test("v9.4.19: tightened 8-35d hiatus window, Edge Cache TTLs, Riyadh midnight, cron state, and wiring", async () => {
   const hiatusDetails = {
     status: "Returning Series",
     seasons: [{ season_number: 1, episode_count: 10 }],

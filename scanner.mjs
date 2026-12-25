@@ -1,4 +1,5 @@
 import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, POSTER_STATE_SCHEMA_VERSION, POSTER_STATE_TTL_SEC, getSnapshotSlotKeys, selectNextSnapshotSlot, buildGenerationId, validateSnapshotPointer, detectConfirmedRangeSplit, evaluateMassDropTransition, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, reconcileSeriesPosterState, appendPosterHistoryEvent, prunePosterHistoryEntries, canPersistPosterStateEntries, shouldPersistPosterStateDoc, prunePosterStateEntries } from "./src/shared/poster-state.mjs";
+import { EPISODE_PROGRESS_KV_KEY, EPISODE_PROGRESS_TTL_SEC, PUBLISH_HEALTH_KV_KEY, resolveConsistentSnapshotFromKv, extractLongTermEpisodeProgress, hasEpisodeProgressChanged, mergeEpisodeProgressIntoPosterEntries, updatePublishHealthDoc } from "./src/shared/snapshot-sync.mjs";
 import { shouldSkipBackupScheduledRun } from "./src/shared/cron-guard.mjs";
 import { pathToFileURL } from "node:url";
 import {
@@ -2024,18 +2025,19 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   const next14Days = releaseDay(now.getTime() + 14 * 86400000);
   const detailsCache = new Map();
   const seasonCache = new Map();
-  const [prevPointerRaw, prevMassDropGuardDoc, legacyPosterStateDoc, prevPosterHistoryDoc] = await Promise.all([
-    kvGetJson(SNAPSHOT_POINTER_KV_KEY).catch(() => null), kvGetJson(MASS_DROP_GUARD_KV_KEY).catch(() => null),
-    kvGetJson(POSTER_STATE_KV_KEY).catch(() => null), kvGetJson(POSTER_HISTORY_KV_KEY).catch(() => null)
+  const [consistentSnap, prevMassDropGuardDoc, prevProgressDoc, prevPublishHealthDoc, prevPosterHistoryDoc] = await Promise.all([
+    resolveConsistentSnapshotFromKv((k) => kvGetJson(k).catch(() => null), { nowMs: now.getTime(), todayStr }),
+    kvGetJson(MASS_DROP_GUARD_KV_KEY).catch(() => null), kvGetJson(EPISODE_PROGRESS_KV_KEY).catch(() => null),
+    kvGetJson(PUBLISH_HEALTH_KV_KEY).catch(() => null), kvGetJson(POSTER_HISTORY_KV_KEY).catch(() => null)
   ]);
-  const prevPointerDoc = validateSnapshotPointer(prevPointerRaw, now.getTime()) ? prevPointerRaw : null;
-  const activeSlotPosterStateDoc = prevPointerDoc ? await kvGetJson(getSnapshotSlotKeys(prevPointerDoc.activeSlot).posterStateKey).catch(() => null) : null;
-  const prevPosterStateDoc = activeSlotPosterStateDoc || legacyPosterStateDoc;
+  const prevPointerDoc = consistentSnap.pointer || null;
+  const prevPosterStateDoc = consistentSnap.posterState || null;
+  const restoredEntries = mergeEpisodeProgressIntoPosterEntries(prunePosterStateEntries(prevPosterStateDoc?.entries || {}, now.getTime()), prevProgressDoc?.entries || {});
   _lastPosterStateSync = {
-    generationId: buildGenerationId(now), prevPointerDoc, prevMassDropGuardDoc, prevDoc: prevPosterStateDoc,
-    entries: prunePosterStateEntries(prevPosterStateDoc?.entries || {}, now.getTime()),
-    historyEntries: (prevPosterHistoryDoc?.entries && typeof prevPosterHistoryDoc.entries === "object") ? { ...prevPosterHistoryDoc.entries } : {},
-    changed: !prevPosterStateDoc, historyChanged: false, checkedCount: 0, sourceErrors: 0, regressionsBlocked: 0, rangeShrinksBlocked: 0
+    generationId: buildGenerationId(now), prevPointerDoc, prevMassDropGuardDoc, prevProgressDoc, prevPublishHealthDoc,
+    prevDoc: prevPosterStateDoc, recoverySource: consistentSnap.source, recoveryRollbackReason: consistentSnap.rollbackReason,
+    entries: restoredEntries, historyEntries: (prevPosterHistoryDoc?.entries && typeof prevPosterHistoryDoc.entries === "object") ? { ...prevPosterHistoryDoc.entries } : {},
+    reconciledSeriesMap: new Map(), changed: !prevPosterStateDoc, historyChanged: false, checkedCount: 0, sourceErrors: 0, regressionsBlocked: 0, rangeShrinksBlocked: 0
   };
 
   const getDetails = async (mediaType, tmdbId) => {
@@ -2088,13 +2090,13 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
     const title = await resolvePrebuiltTitle(details, item, isMovie);
     if (!title) return null;
 
+    const seriesMemoKey = (!isMovie && details?.id) ? String(details.id) : null;
+    const memoized = seriesMemoKey && _lastPosterStateSync?.reconciledSeriesMap?.get(seriesMemoKey);
     const badgeFetchMeta = {};
-    const badgeInfo = isMovie
-      ? computeMovieBadgeForPrebuilt(details, awardsDb, activeMovieLocks, now, todayStr)
-      : await computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonCache, now, todayStr, badgeFetchMeta);
+    const badgeInfo = memoized ? { ...memoized.badgeInfo } : (isMovie ? computeMovieBadgeForPrebuilt(details, awardsDb, activeMovieLocks, now, todayStr) : await computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonCache, now, todayStr, badgeFetchMeta));
 
     if (requireEarlyOnly && badgeInfo.color !== "f43f5e") return null;
-    if (!isMovie && details?.id && _lastPosterStateSync) {
+    if (!memoized && !isMovie && details?.id && _lastPosterStateSync) {
       _lastPosterStateSync.checkedCount += 1;
       if (badgeFetchMeta.seasonFetchFailed) _lastPosterStateSync.sourceErrors += 1;
       const isConflict = Boolean(badgeInfo?.batchDecision?.startsWith("conflict_"));
@@ -2110,8 +2112,8 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
       const prevSeriesEntry = _lastPosterStateSync.entries[String(details.id)] || null;
       const candSeason = candidatePayload?.season || Number(details.last_episode_to_air?.season_number || 1);
       const cachedSeasonForSplit = seasonCache.get(String(details.id) + ":" + String(candSeason)) || null;
-      const splitCheck = detectConfirmedRangeSplit(prevSeriesEntry, cachedSeasonForSplit, candidatePayload?.rangeStart, candidatePayload?.rangeEnd, candidatePayload?.airDate, { dataCompleteness });
-      const rec = reconcileSeriesPosterState(prevSeriesEntry, candidatePayload, { nowMs: now.getTime(), todayStr, sourceState, dataCompleteness, rangeSplitConfirmed: splitCheck.confirmed, pendingRangeSplitKey: splitCheck.splitDetected ? splitCheck.splitKey : null, seriesStatus: details.status || null });
+      const splitCheck = detectConfirmedRangeSplit(prevSeriesEntry, cachedSeasonForSplit, candidatePayload?.rangeStart, candidatePayload?.rangeEnd, candidatePayload?.airDate, { dataCompleteness, currentGenerationId: _lastPosterStateSync.generationId, nowMs: now.getTime() });
+      const rec = reconcileSeriesPosterState(prevSeriesEntry, candidatePayload, { nowMs: now.getTime(), todayStr, sourceState, dataCompleteness, rangeSplitConfirmed: splitCheck.confirmed, pendingRangeSplitKey: splitCheck.splitDetected ? splitCheck.splitKey : null, pendingRangeSplit: splitCheck.splitDetected ? splitCheck.pendingRangeSplit : null, seriesStatus: details.status || null });
       if (rec?.decision === "preserved_against_regression" || rec?.decision === "preserved_season_regression") _lastPosterStateSync.regressionsBlocked += 1;
       if (rec?.decision === "preserved_range_against_shrinkage") _lastPosterStateSync.rangeShrinksBlocked += 1;
       if (rec) {
@@ -2129,6 +2131,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
           delete _lastPosterStateSync.entries[String(details.id)];
         }
       }
+      if (seriesMemoKey) _lastPosterStateSync.reconciledSeriesMap.set(seriesMemoKey, { badgeInfo: badgeInfo ? { ...badgeInfo } : null });
     }
 
     const contentId = details.external_ids?.imdb_id || `tmdb:${details.id}`;
@@ -2437,9 +2440,12 @@ async function main() {
           const pointerDoc = { schema: POSTER_STATE_SCHEMA_VERSION, activeSlot: nextSlot, previousSlot: _lastPosterStateSync.prevPointerDoc?.activeSlot || null, generationId, previousGenerationId: _lastPosterStateSync.prevPointerDoc?.generationId || null, stats: { catalogs: stats.prebuiltCatalogs, items: stats.prebuiltItems, posterStates: entryCount, regressionsBlocked: _lastPosterStateSync.regressionsBlocked, rangeShrinksBlocked: _lastPosterStateSync.rangeShrinksBlocked }, updatedAt: nowIso };
           if (await kvPutJson(SNAPSHOT_POINTER_KV_KEY, pointerDoc, POSTER_STATE_TTL_SEC)) {
             stats.prebuiltWritten = true; stats.generationId = generationId; stats.activeSlot = nextSlot; stats.posterRegressionsBlocked = _lastPosterStateSync.regressionsBlocked;
+            const nextProgress = extractLongTermEpisodeProgress(_lastPosterStateSync.entries);
+            if (hasEpisodeProgressChanged(_lastPosterStateSync.prevProgressDoc?.entries || {}, nextProgress)) await kvPutJson(EPISODE_PROGRESS_KV_KEY, { schema: POSTER_STATE_SCHEMA_VERSION, updatedAt: nowIso, generationId, entries: nextProgress }, EPISODE_PROGRESS_TTL_SEC);
+            await kvPutJson(PUBLISH_HEALTH_KV_KEY, updatePublishHealthDoc(_lastPosterStateSync.prevPublishHealthDoc, { published: true, generationId, slot: nextSlot, nowIso }), POSTER_STATE_TTL_SEC);
             console.log("[SNAPSHOT] Published " + generationId + " to slot " + nextSlot.toUpperCase() + " (" + stats.prebuiltCatalogs + " catalogs, " + entryCount + " states)");
           }
-        } else console.warn("[SNAPSHOT] Partial write on slot " + nextSlot.toUpperCase());
+        } else { stats.partialWriteFailures = (stats.partialWriteFailures || 0) + 1; await kvPutJson(PUBLISH_HEALTH_KV_KEY, updatePublishHealthDoc(_lastPosterStateSync.prevPublishHealthDoc, { published: false, partialFailure: true, reason: "partial_slot_write", nowIso }), POSTER_STATE_TTL_SEC); console.warn("[SNAPSHOT] Partial write on slot " + nextSlot.toUpperCase()); }
       }
       if (_lastPosterStateSync.historyChanged) {
         const prunedHistory = prunePosterHistoryEntries(_lastPosterStateSync.historyEntries, now.getTime());
@@ -2462,13 +2468,12 @@ async function main() {
   stats.finishedAt = new Date().toISOString();
   stats.durationSec = Math.round((Date.now() - startMs) / 1000);
 
-  const healthy =
-    !stats.processingErrors &&
-    !stats.moviesDeferred &&
-    !stats.seriesDeferred &&
-    !stats.aioErrors && !stats.discoveryFailures && !stats.scheduleReadErrors && !stats.scheduleWriteErrors;
+  const scannerHealthy = !stats.processingErrors && !stats.moviesDeferred && !stats.seriesDeferred && !stats.aioErrors && !stats.discoveryFailures && !stats.scheduleReadErrors && !stats.scheduleWriteErrors;
+  const publishHealthy = Boolean(stats.prebuiltWritten) && !(stats.partialWriteFailures > 0);
+  const servingHealthy = Boolean(stats.prebuiltWritten || _lastPosterStateSync?.prevPointerDoc);
+  const healthy = scannerHealthy && publishHealthy;
 
-  if (!(await kvPutJson(`${LOCK_NAMESPACE}:scanner:heartbeat`, { ...stats, healthy })) || stats.processingErrors) {
+  if (!(await kvPutJson(LOCK_NAMESPACE + ":scanner:heartbeat", { ...stats, healthy, scannerHealthy, publishHealthy, servingHealthy })) || stats.processingErrors) {
     process.exitCode = 1;
   }
 

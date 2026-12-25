@@ -31,11 +31,16 @@ export function selectNextSnapshotSlot(pointerDoc) {
   return pointerDoc?.activeSlot === "a" ? "b" : "a";
 }
 
-export function buildGenerationId(date = new Date()) {
+let _genSeq = 0;
+export function buildGenerationId(date = new Date(), runSuffix = null) {
   const d = date instanceof Date ? date : new Date(date);
   const riyadh = new Date(d.getTime() + 3 * 3600 * 1000);
   const pad = (n) => String(n).padStart(2, "0");
-  return `${riyadh.getUTCFullYear()}${pad(riyadh.getUTCMonth() + 1)}${pad(riyadh.getUTCDate())}-${pad(riyadh.getUTCHours())}${pad(riyadh.getUTCMinutes())}`;
+  _genSeq = (_genSeq + 1) % 10000;
+  const envRun = (typeof process !== "undefined" && process.env && process.env.GITHUB_RUN_ID) ? (String(process.env.GITHUB_RUN_ID).slice(-4) + String(process.env.GITHUB_RUN_ATTEMPT || "1")) : null;
+  const rand = Math.floor(Math.random() * 65536).toString(16).padStart(4, "0");
+  const tag = String(runSuffix || envRun || (rand + String(_genSeq).padStart(2, "0"))).replace(/[^a-zA-Z0-9]/g, "").slice(0, 8);
+  return String(riyadh.getUTCFullYear()) + pad(riyadh.getUTCMonth() + 1) + pad(riyadh.getUTCDate()) + "-" + pad(riyadh.getUTCHours()) + pad(riyadh.getUTCMinutes()) + pad(riyadh.getUTCSeconds()) + "-" + tag;
 }
 
 export function validateSnapshotPointer(doc, nowMs = Date.now()) {
@@ -229,57 +234,36 @@ export function buildValidatedSeriesBadge({
   };
 }
 
-export function detectConfirmedRangeSplit(
-  prevEntry,
-  seasonData,
-  candidateRangeStart,
-  candidateRangeEnd,
-  candidateAirDate,
-  { dataCompleteness = "complete", secondSourceSeasonData = null } = {}
-) {
-  if (dataCompleteness !== "complete" || !prevEntry || !Array.isArray(seasonData?.episodes)) {
-    return { splitDetected: false, confirmed: false, splitKey: null, reason: "incomplete_season" };
-  }
+export function detectConfirmedRangeSplit(prevEntry, seasonData, candidateRangeStart, candidateRangeEnd, candidateAirDate, { dataCompleteness = "complete", secondSourceSeasonData = null, currentGenerationId = null, nowMs = Date.now() } = {}) {
+  if (dataCompleteness !== "complete" || !prevEntry || !Array.isArray(seasonData?.episodes)) return { splitDetected: false, confirmed: false, splitKey: null, pendingRangeSplit: null, reason: "incomplete_season" };
   const prevStart = prevEntry.episodeProgress?.rangeStart ?? prevEntry.highestVerifiedRangeStart ?? prevEntry.rangeStart ?? null;
   const prevEnd = prevEntry.episodeProgress?.rangeEnd ?? prevEntry.highestVerifiedRangeEnd ?? prevEntry.rangeEnd ?? null;
-  const candStart = Number(candidateRangeStart || 0);
-  const candEnd = Number(candidateRangeEnd || 0);
-  const candDate = extractIsoDate(candidateAirDate);
-
-  if (!prevStart || !prevEnd || prevStart >= prevEnd || !candStart || !candEnd || candEnd !== prevEnd || candStart <= prevStart || !candDate) {
-    return { splitDetected: false, confirmed: false, splitKey: null, reason: "no_shrinkage" };
-  }
-
-  const hasExplicitDifferentDates = (sData) => {
+  const candStart = Number(candidateRangeStart || 0), candEnd = Number(candidateRangeEnd || 0), candDate = extractIsoDate(candidateAirDate);
+  if (!prevStart || !prevEnd || prevStart >= prevEnd || !candStart || !candEnd || candEnd !== prevEnd || candStart <= prevStart || !candDate) return { splitDetected: false, confirmed: false, splitKey: null, pendingRangeSplit: null, reason: "no_shrinkage" };
+  const hasDiff = (sData) => {
     if (!Array.isArray(sData?.episodes)) return false;
-    const epMap = new Map();
-    for (const e of sData.episodes) {
-      const n = Number(e?.episode_number || 0);
-      const d = extractIsoDate(e?.air_date);
-      if (n > 0 && d) epMap.set(n, d);
-    }
-    if (epMap.get(candEnd) !== candDate) return false;
-    for (let ep = prevStart; ep < candStart; ep++) {
-      const d = epMap.get(ep);
-      if (!d || d === candDate) return false;
-    }
+    const m = new Map();
+    for (const e of sData.episodes) { const n = Number(e?.episode_number || 0), d = extractIsoDate(e?.air_date); if (n > 0 && d) m.set(n, d); }
+    if (m.get(candEnd) !== candDate) return false;
+    for (let ep = prevStart; ep < candStart; ep++) { const d = m.get(ep); if (!d || d === candDate) return false; }
     return true;
   };
-
-  if (!hasExplicitDifferentDates(seasonData)) {
-    return { splitDetected: false, confirmed: false, splitKey: null, reason: "missing_positive_split_evidence" };
+  if (!hasDiff(seasonData)) return { splitDetected: false, confirmed: false, splitKey: null, pendingRangeSplit: null, reason: "missing_positive_split_evidence" };
+  const splitKey = String(prevEntry.episodeProgress?.season ?? prevEntry.season ?? 1) + ":" + String(candStart) + "-" + String(candEnd) + ":" + String(candDate);
+  const twoSource = secondSourceSeasonData ? hasDiff(secondSourceSeasonData) : false;
+  const prevP = prevEntry.pendingRangeSplit && typeof prevEntry.pendingRangeSplit === "object" ? prevEntry.pendingRangeSplit : null;
+  const sameKey = prevP ? (prevP.key === splitKey) : (prevEntry.pendingRangeSplitKey === splitKey);
+  let confirmedCycles = 1, firstSeenGeneration = currentGenerationId || null, firstSeenAt = nowMs;
+  if (sameKey) {
+    firstSeenGeneration = prevP?.firstSeenGeneration || null;
+    firstSeenAt = Number(prevP?.firstSeenAt || 0) || nowMs;
+    const diffGen = Boolean(currentGenerationId && prevP?.lastSeenGeneration && currentGenerationId !== prevP.lastSeenGeneration);
+    const diffTime = !currentGenerationId && prevP?.lastSeenAt && (nowMs - Number(prevP.lastSeenAt)) >= 600000;
+    const legacy = !prevP && prevEntry.pendingRangeSplitKey === splitKey && !currentGenerationId;
+    confirmedCycles = (diffGen || diffTime || legacy) ? (Number(prevP?.confirmedCycles || 1) + 1) : Number(prevP?.confirmedCycles || 1);
   }
-
-  const splitKey = `${prevEntry.episodeProgress?.season ?? prevEntry.season ?? 1}:${candStart}-${candEnd}:${candDate}`;
-  const twoSourceConfirmed = secondSourceSeasonData ? hasExplicitDifferentDates(secondSourceSeasonData) : false;
-  const twoCycleConfirmed = prevEntry.pendingRangeSplitKey === splitKey;
-
-  return {
-    splitDetected: true,
-    confirmed: twoSourceConfirmed || twoCycleConfirmed,
-    splitKey,
-    reason: twoSourceConfirmed ? "two_source_confirmed" : (twoCycleConfirmed ? "two_cycle_confirmed" : "pending_second_cycle_confirm")
-  };
+  const pendingRangeSplit = { key: splitKey, firstSeenGeneration, lastSeenGeneration: currentGenerationId || prevP?.lastSeenGeneration || null, firstSeenAt, lastSeenAt: nowMs, confirmedCycles };
+  return { splitDetected: true, confirmed: twoSource || confirmedCycles >= 2, splitKey, pendingRangeSplit, reason: twoSource ? "two_source_confirmed" : (confirmedCycles >= 2 ? "two_cycle_confirmed" : "pending_second_cycle_confirm") };
 }
 
 export function extractEpisodeMetaFromLabel(label) {
@@ -438,6 +422,8 @@ function buildExpiredProgressOnlyRecord(prev, nowIso) {
     decision: "expired_naturally",
     rejectedCandidateLabel: null,
     pendingRangeSplitKey: null,
+    pendingRangeSplit: null,
+    pendingRangeSplit: null,
     verificationStatus: "verified",
     changedAt: nowIso,
     verifiedAt: prev.verifiedAt || nowIso,
@@ -534,6 +520,7 @@ export function evaluateUnifiedPosterDecision(
     dataCompleteness = "complete",
     rangeSplitConfirmed = false,
     pendingRangeSplitKey = null,
+    pendingRangeSplit = null,
     seriesStatus = null,
     maxPreserveAgeMs = DEFAULT_PROGRESS_RETENTION_MS,
     maxErrorPreserveMs = DEFAULT_PRESERVE_ERROR_MS
@@ -681,6 +668,7 @@ export function evaluateUnifiedPosterDecision(
           verificationStatus: dataCompleteness === "partial_no_season" ? "partial" : "verified",
           rejectedCandidateLabel: cand.label,
           pendingRangeSplitKey: pendingRangeSplitKey || prev.pendingRangeSplitKey || null,
+          pendingRangeSplit: pendingRangeSplit || prev.pendingRangeSplit || null,
           lastSuccessfulFetchAt: nowIso,
           stateHash: null
         });

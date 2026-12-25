@@ -1,3 +1,4 @@
+import { daysBetweenIsoDates } from "./cinemeta-client.mjs";
 /**
  * Nuvio Ultimate Cinematic Pro — Explicit KV Schema Validators
  * Protects Worker and Scanner from corrupted, partial, or legacy KV documents.
@@ -49,13 +50,12 @@ export function validateAwardsDoc(doc) {
   return true;
 }
 
-export function validatePrebuiltBundle(doc, expectedDay, nowMs = Date.now()) {
-  if (!isPlainObject(doc)) return false;
-  if (doc.schema !== 1) return false;
-  if (doc.day !== expectedDay) return false;
-  if (!isPlainObject(doc.catalogs)) return false;
-  if (typeof doc.generatedAt !== "string") return false;
+export function validatePrebuiltBundle(doc, expectedDay, nowMs = Date.now(), { midnightGraceMs = 3600000 } = {}) {
+  if (!isPlainObject(doc) || doc.schema !== 1 || !isPlainObject(doc.catalogs) || typeof doc.generatedAt !== "string") return false;
   const ts = Date.parse(doc.generatedAt);
   if (!Number.isFinite(ts) || nowMs - ts > PREBUILT_MAX_AGE_MS || ts - nowMs > 300000) return false;
-  return true;
+  if (doc.day === expectedDay) return true;
+  const riyadhMsOfDay = ((nowMs + 3 * 3600000) % 86400000 + 86400000) % 86400000;
+  if (expectedDay && doc.day && riyadhMsOfDay <= midnightGraceMs && daysBetweenIsoDates(expectedDay, doc.day) === 1 && nowMs - ts <= midnightGraceMs) return true;
+  return false;
 }

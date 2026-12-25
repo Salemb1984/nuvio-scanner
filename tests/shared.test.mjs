@@ -23,9 +23,9 @@ import {
 } from "../src/shared/kv-schema.mjs";
 
 test("shared version & filter constants stay aligned", () => {
-  assert.equal(ADDON_VERSION, "9.4.18");
-  assert.equal(RENDER_VERSION, "9.4.18");
-  assert.equal(SCANNER_VERSION, "9.4.18");
+  assert.equal(ADDON_VERSION, "9.4.19");
+  assert.equal(RENDER_VERSION, "9.4.19");
+  assert.equal(SCANNER_VERSION, "9.4.19");
   assert.equal(LOCK_NAMESPACE, "v-lock-kv-v1");
   assert.equal(MOVIE_FILTER_VER, "strict-v12");
   assert.equal(SERIES_LOCK_VER, "seq-v13");
