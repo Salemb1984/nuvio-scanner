@@ -8,6 +8,7 @@ import { buildSeriesDiagnosticReport } from "./src/worker/series-debug.mjs";
 import { POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, getSnapshotSlotKeys, validateSnapshotPointer, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, extractEpisodeMetaFromLabel, deriveTimeAwareEpisodePresentation, computePosterFingerprint } from "./src/shared/poster-state.mjs";
 import { createRequestScopedEnv, readActiveSnapshotPointer, readPosterStateFromSnapshot, readPrebuiltFromActiveSnapshot, resolveConsistentSnapshot } from "./src/worker/snapshot-store.mjs";
 import { PUBLISH_HEALTH_KV_KEY, classifyServingHealth } from "./src/shared/snapshot-sync.mjs";
+import { LEDGER_TITLES_HEADER, readEpisodeLedger, applyEpisodeLedger, detectEpisodeDiscovery, recordEpisodeDiscoveries, describeLedgerTitles, isBehindLedger } from "./src/worker/episode-ledger.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
 import {
@@ -834,8 +835,14 @@ function buildMetaLinks(mediaType, imdbId, imdbRating, genres, cast, director) {
   return links.length > 0 ? links : undefined;
 }
 
+function seriesTitlesHeader(metas, ledger) {
+  const ids = metas.filter((m) => m.type === "series").map((m) => m.id);
+  return ids.length ? { [LEDGER_TITLES_HEADER]: describeLedgerTitles(ids, ledger) } : {};
+}
+
 function clientResponse(response, isDynamic, hit) {
   const resHeaders = new Headers(response.headers);
+  resHeaders.delete(LEDGER_TITLES_HEADER);
   resHeaders.set("X-Nuvio-Version", ADDON_VERSION);
   resHeaders.set("X-Nuvio-Cache", hit ? "HIT" : "MISS");
   if (isDynamic) {
@@ -926,7 +933,7 @@ const nuvioOriginal = {
     const qryKey = cfg.allowQueryStatusKey ? (url.searchParams.get("key") || "").trim() : "";
     if (!timingSafeEqualStr(hdrKey, cfg.statusKey) && !timingSafeEqualStr(qryKey, cfg.statusKey)) return new Response(JSON.stringify({ error: "Unauthorized: Invalid status key" }), { status: 401, headers });
     if (!env.TMDB_API_KEY) return new Response(JSON.stringify({ error: "Missing TMDB_API_KEY" }), { status: 500, headers });
-    const syncDiag = await buildSyncDiagnosticReport({ rawId: decodeURIComponent(debugSyncMatch[1]), apiKey: env.TMDB_API_KEY, env, workerOrigin, fetchTmdbJson: (u, ttl, to, r) => fetchTmdbJsonSafe(u, ttl, to, r), determineLiveStatus: (d, snap) => computeRawSeriesStatus(d, env.TMDB_API_KEY, env, snap, null), resolveSnapshot: () => resolveConsistentSnapshot(env, typeof caches !== "undefined" ? caches.default : null, ctx), buildBannerUrl: (wo, ev, img, lbl, col, sec, hash) => buildCinematicTopBanner(wo, ev, img, lbl, col, sec, hash) });
+    const syncDiag = await buildSyncDiagnosticReport({ rawId: decodeURIComponent(debugSyncMatch[1]), apiKey: env.TMDB_API_KEY, env, workerOrigin, fetchTmdbJson: (u, ttl, to, r) => fetchTmdbJsonSafe(u, ttl, to, r), determineLiveStatus: (d, snap) => computeRawSeriesStatus(d, env.TMDB_API_KEY, env, snap, null), resolveSnapshot: async () => (await resolveSnapshotWithLedger(env, typeof caches !== "undefined" ? caches.default : null, ctx, workerOrigin)).snap, buildBannerUrl: (wo, ev, img, lbl, col, sec, hash) => buildCinematicTopBanner(wo, ev, img, lbl, col, sec, hash) });
     return new Response(JSON.stringify(syncDiag.ok ? syncDiag.report : { error: syncDiag.error }, null, 2), { status: syncDiag.status, headers });
   }
 
@@ -1189,7 +1196,7 @@ const nuvioOriginal = {
 
       const cache = typeof caches !== "undefined" ? caches.default : null;
       const metaTodayStr = releaseDay(new Date());
-    const metaSnap = await resolveConsistentSnapshot(env, cache, ctx, { onRollback: (r) => { telemetry.snapshotFallbackCount += 1; telemetry.lastRollbackReason = r; }, onGenerationMismatch: () => { telemetry.generationMismatchCount += 1; } });
+    const { published: metaPublished, snap: metaSnap, ledger: metaLedger } = await resolveSnapshotWithLedger(env, cache, ctx, workerOrigin, { onRollback: (r) => { telemetry.snapshotFallbackCount += 1; telemetry.lastRollbackReason = r; }, onGenerationMismatch: () => { telemetry.generationMismatchCount += 1; } });
     const metaGenTag = metaSnap?.generationId || "live";
     headers["X-Nuvio-Generation"] = String(metaGenTag);
     headers["X-Nuvio-Slot"] = String(metaSnap?.slot || "live").toUpperCase();
@@ -1198,7 +1205,7 @@ const nuvioOriginal = {
     const cleanMetaCacheKey = buildMetaCacheKey({ origin: workerOrigin, version: ADDON_VERSION, generationId: metaGenTag, todayStr: metaTodayStr, mediaType, contentId: baseContentId });
       const metaLastGoodKey = buildStaleKey(workerOrigin, "meta", [mediaType, baseContentId]);
       const cachedMetaResp = await safeCacheMatch(cache, cleanMetaCacheKey);
-      if (cachedMetaResp) {
+      if (cachedMetaResp && !isBehindLedger(cachedMetaResp, metaLedger)) {
         const isDyn = cachedMetaResp.headers.get("X-Nuvio-Dynamic") === "1";
         return clientResponse(cachedMetaResp, isDyn, true);
       }
@@ -1265,9 +1272,11 @@ const nuvioOriginal = {
 
       const status = isMovie
         ? await determineMovieStatusAndAwards(details, awardsDb, env, statusHealth)
-        : await determineSeriesStatus(details, apiKey, env, seasonSnapshot, statusHealth);
+        : await determineSeriesStatus(details, apiKey, env, seasonSnapshot, statusHealth, metaSnap?.posterState);
 
       const statusFailed = Boolean(health.failed || statusHealth.failed);
+      const metaDiscoveries = isMovie || statusFailed ? [] : [detectEpisodeDiscovery(status, details, metaPublished)];
+      const metaSeenLedger = recordEpisodeDiscoveries({ env, cache, ctx, origin: workerOrigin, ledger: metaLedger, discoveries: metaDiscoveries });
       const partialDegraded = Boolean(videosHealth.failed || health.awardsDegraded || statusHealth.failed);
 
       if (isMovie && Boolean(status?.needsMovieCheck)) {
@@ -1343,6 +1352,7 @@ const nuvioOriginal = {
       const cacheHeaders = {
         ...headers,
         "Cache-Control": `public, max-age=${metaTtl}`,
+        ...(isMovie ? {} : { [LEDGER_TITLES_HEADER]: describeLedgerTitles([resolvedImdbId || `tmdb:${details.id}`], metaSeenLedger) }),
         "X-Nuvio-Dynamic": isDynamicMeta ? "1" : "0"
       };
       const resp = new Response(body, { headers: cacheHeaders });
@@ -1477,7 +1487,7 @@ const nuvioOriginal = {
         return resp;
       };
     const catalogTodayStr = releaseDay(new Date());
-    const catalogSnap = await resolveConsistentSnapshot(env, cache, ctx, { onRollback: (r) => { telemetry.snapshotFallbackCount += 1; telemetry.lastRollbackReason = r; }, onGenerationMismatch: () => { telemetry.generationMismatchCount += 1; } });
+    const { published: catalogPublished, snap: catalogSnap, ledger: catalogLedger } = await resolveSnapshotWithLedger(env, cache, ctx, workerOrigin, { onRollback: (r) => { telemetry.snapshotFallbackCount += 1; telemetry.lastRollbackReason = r; }, onGenerationMismatch: () => { telemetry.generationMismatchCount += 1; } });
     const catalogGenTag = catalogSnap?.generationId || "live";
     headers["X-Nuvio-Generation"] = String(catalogGenTag);
     headers["X-Nuvio-Slot"] = String(catalogSnap?.slot || "live").toUpperCase();
@@ -1494,7 +1504,7 @@ const nuvioOriginal = {
       const isDefaultFirstPage = skip === 0 && (!extraFilter || extraFilter === "All") && !searchQuery;
 
       const cachedResponse = await safeCacheMatch(cache, cacheKey);
-      if (cachedResponse) {
+      if (cachedResponse && !isBehindLedger(cachedResponse, catalogLedger)) {
         const isDyn = cachedResponse.headers.get("X-Nuvio-Dynamic") === "1";
         rememberNextPage(Number(cachedResponse.headers.get("X-Nuvio-Count") || 0));
         return clientResponse(cachedResponse, isDyn, true);
@@ -1512,7 +1522,8 @@ const nuvioOriginal = {
           metas = metas.filter((m) => isTodayCatalogLabel(m?.description, isEarlyPosterUrl(m?.poster) ? "f43f5e" : null));
         }
           const isDynamicCatalog = isEarlyCatalog || catalogId === "tv-today" || prebuiltRows.some((r) => r.isDynamic);
-          const jsonCacheMaxAge = (isEarlyCatalog || catalogId === "tv-today") ? 0 : (isDynamicCatalog ? 300 : 1800);
+          // Clients that honor cacheMaxAge must not hold an older episode number for long.
+          const jsonCacheMaxAge = (isEarlyCatalog || catalogId === "tv-today") ? 0 : 300;
           const edgeMaxAge = (isEarlyCatalog || catalogId === "tv-today") ? 120 : 300;
           const responseJsonBody = JSON.stringify({
             metas,
@@ -1525,6 +1536,7 @@ const nuvioOriginal = {
             "Cache-Control": `public, max-age=${edgeMaxAge}`,
             "X-Nuvio-Dynamic": isDynamicCatalog ? "1" : "0",
             "X-Nuvio-Source": "prebuilt-kv",
+            ...seriesTitlesHeader(metas, catalogLedger),
             "X-Nuvio-Count": String(metas.length),
         "X-Nuvio-Generation": String(catalogSnap?.generationId || prebuiltBundle?.generationId || "legacy"),
         "X-Nuvio-Slot": String(catalogSnap?.slot || prebuiltBundle?.slot || "legacy").toUpperCase(),
@@ -1620,6 +1632,7 @@ const nuvioOriginal = {
       let shortestItemTtl = 21600;
       let failedItemsCount = 0;
       const mapperHealth = { failed: false };
+      const discoveries = [];
 
       const rawMetas = await mapWithConcurrencyLimit(items, 6, async (item) => {
         const itemMediaType = item._resolvedType;
@@ -1689,6 +1702,7 @@ const nuvioOriginal = {
           ? await determineMovieStatusAndAwards(details, awardsDb, env, itemHealth)
           : await determineSeriesStatus(details, apiKey, env, undefined, itemHealth, catalogSnap?.posterState);
         if (itemHealth.failed) failedItemsCount++;
+        else if (!isMovie) discoveries.push(detectEpisodeDiscovery(status, details, catalogPublished));
 
         const isItemDynamic = Boolean(status?.isDynamicEarly || status?.needsMovieCheck || itemHealth.failed);
         if (isItemDynamic) hasDynamicEarlyCandidate = true;
@@ -1753,6 +1767,7 @@ const nuvioOriginal = {
         return finalMeta;
       }, mapperHealth);
 
+      const seenLedger = recordEpisodeDiscoveries({ env, cache, ctx, origin: workerOrigin, ledger: catalogLedger, discoveries });
       let metas = rawMetas.filter(Boolean);
       if (isTodayCatalog) {
         metas.sort((a, b) => (a._todayRank || 0) - (b._todayRank || 0));
@@ -1777,6 +1792,7 @@ const nuvioOriginal = {
         "Cache-Control": `public, max-age=${cacheMaxAge}`,
         "X-Nuvio-Dynamic": isDynamicCatalog ? "1" : "0",
         "X-Nuvio-Source": "live-tmdb",
+        ...seriesTitlesHeader(metas, seenLedger),
         "X-Nuvio-Count": String(metas.length),
         ...(failedItemsCount > 0 || mapperHealth.failed ? { "X-Nuvio-Degraded": "partial" } : {})
       };
@@ -1826,9 +1842,10 @@ async function diagnoseItemStatus({ rawId, mediaType, apiKey, env, cache, worker
 
   if (!details) return { error: "TMDB details fetch failed", tmdbId };
 
+  const { snap: dbgSnap } = await resolveSnapshotWithLedger(env, cache, ctx, workerOrigin);
   const status = isMovie
     ? await determineMovieStatusAndAwards(details, awardsDb, env, health)
-    : await determineSeriesStatus(details, apiKey, env, undefined, health);
+    : await determineSeriesStatus(details, apiKey, env, undefined, health, dbgSnap?.posterState);
 
   const kvLock = isMovie
     ? await getLockedEarlyStatus(env, `movie:${tmdbId}`)
@@ -1840,7 +1857,6 @@ async function diagnoseItemStatus({ rawId, mediaType, apiKey, env, cache, worker
 
   const canonicalId = details.external_ids?.imdb_id || `tmdb:${tmdbId}`;
   const cachedItem = await getCachedResolvedItem(cache, workerOrigin, mediaType, tmdbId);
-  const dbgSnap = await resolveConsistentSnapshot(env, cache, null);
   const cachedPoster = rehydrateCachedStaticItem(cachedItem, {
     isMovie, tmdbId, catalogSnap: dbgSnap, catalogTodayStr: releaseDay(new Date()),
     catalogGenTag: dbgSnap?.generationId || "live", workerOrigin, env, isTodayCatalog: false
@@ -1918,9 +1934,10 @@ async function resolveStyledPosterUrl({ rawId, mediaType, apiKey, env, cache, wo
 
   if (!details || !details.poster_path) return null;
 
+  const posterSnap = isMovie ? null : (await resolveSnapshotWithLedger(env, cache, ctx, workerOrigin)).snap;
   const status = isMovie
     ? await determineMovieStatusAndAwards(details, awardsDb, env, health)
-    : await determineSeriesStatus(details, apiKey, env, undefined, health);
+    : await determineSeriesStatus(details, apiKey, env, undefined, health, posterSnap?.posterState);
 
   const tmdbImg = `https://image.tmdb.org/t/p/w500${details.poster_path}`;
   const posterUrl = buildCinematicTopBanner(workerOrigin, env, 
@@ -2021,6 +2038,15 @@ async function getTmdbAwardsDatabase(apiKey, cache, ctx, workerOrigin, env = nul
     otherAwardsSet: new Set(),
     degraded: true
   };
+}
+
+// The published snapshot plus any newer episode that search or details already verified.
+async function resolveSnapshotWithLedger(env, cache, ctx, workerOrigin, callbacks = {}) {
+  const [published, ledger] = await Promise.all([
+    resolveConsistentSnapshot(env, cache, ctx, callbacks),
+    readEpisodeLedger(env, cache, workerOrigin)
+  ]);
+  return { published, ...applyEpisodeLedger(published, ledger, releaseDay()) };
 }
 
 function readPosterStateBundle(env, cache, ctx = null) {
