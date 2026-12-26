@@ -578,19 +578,3 @@ export async function fetchTvMazeSeriesVideos({
     return null;
   }
 }
-
-export function isTvMazeRescueBetter(tvMazeVideos, currentVideos) {
-  if (!Array.isArray(tvMazeVideos) || tvMazeVideos.length === 0) return false;
-  const tvMazeReg = tvMazeVideos.filter(
-    (v) => Number.isInteger(v?.season) && v.season > 0 && Number.isInteger(v?.episode) && v.episode > 0
-  ).length;
-  if (tvMazeReg === 0) return false;
-
-  const currentReg = Array.isArray(currentVideos)
-    ? currentVideos.filter(
-        (v) => Number.isInteger(v?.season) && v.season > 0 && Number.isInteger(v?.episode) && v.episode > 0
-      ).length
-    : 0;
-
-  return tvMazeReg > currentReg;
-}

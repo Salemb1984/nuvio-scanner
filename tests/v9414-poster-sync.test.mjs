@@ -124,6 +124,6 @@ test("v9.4.21: live catalog unification, poster URL fingerprint v=hash, bundle v
   assert.ok(workerSrc.includes("readPosterStateBundle"));
   assert.ok(workerSrc.includes("buildPosterDiagnosticReport") && workerSrc.includes("debugPosterMatch"));
   assert.ok(scannerSrc.includes("buildValidatedSeriesBadge"));
-  assert.ok(scannerSrc.includes("reconcileSeriesPosterState") && scannerSrc.includes("POSTER_STATE_KV_KEY"));
+  assert.ok(scannerSrc.includes("reconcileSeriesPosterState") && scannerSrc.includes("posterStateKey"));
   assert.ok(POSTER_STATE_KV_KEY.includes("poster_state"));
 });

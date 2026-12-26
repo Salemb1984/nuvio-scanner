@@ -1,4 +1,4 @@
-import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, POSTER_STATE_SCHEMA_VERSION, POSTER_STATE_TTL_SEC, getSnapshotSlotKeys, selectNextSnapshotSlot, buildGenerationId, validateSnapshotPointer, detectConfirmedRangeSplit, evaluateMassDropTransition, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, reconcileSeriesPosterState, appendPosterHistoryEvent, prunePosterHistoryEntries, canPersistPosterStateEntries, shouldPersistPosterStateDoc, prunePosterStateEntries } from "./src/shared/poster-state.mjs";
+import { POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, POSTER_STATE_SCHEMA_VERSION, POSTER_STATE_TTL_SEC, getSnapshotSlotKeys, buildGenerationId, detectConfirmedRangeSplit, evaluateMassDropTransition, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, reconcileSeriesPosterState, appendPosterHistoryEvent, prunePosterHistoryEntries, prunePosterStateEntries } from "./src/shared/poster-state.mjs";
 import { EPISODE_PROGRESS_KV_KEY, EPISODE_PROGRESS_TTL_SEC, PUBLISH_HEALTH_KV_KEY, resolveConsistentSnapshotFromKv, selectRecoverySafeNextSlot, classifyServingHealth, extractLongTermEpisodeProgress, hasEpisodeProgressChanged, mergeEpisodeProgressIntoPosterEntries, updatePublishHealthDoc } from "./src/shared/snapshot-sync.mjs";
 import { shouldSkipBackupScheduledRun } from "./src/shared/cron-guard.mjs";
 import { pathToFileURL } from "node:url";
@@ -34,6 +34,8 @@ import {
   isPureLatinEnglish,
   isPureArabicOrLatin,
   isLowVoteLgbtWork,
+  isTodayCatalogLabel,
+  getTodayCatalogRank,
   resolveArabicOrEnglishOverview
 } from "./src/shared/calendar.mjs";
 
@@ -101,6 +103,8 @@ async function getCachedTvMazeSeasonData(details, seasonNumber) {
  */
 
 const AWARDS_REFRESH_MS = 24 * 3600 * 1000;
+const AWARDS_PARTIAL_REFRESH_MS = 2 * 3600 * 1000;
+const KV_RETRY_DELAYS_MS = [500, 1500];
 const PREBUILT_TTL_SEC = 4 * 3600;
 const DEBUG_LOGS = String(process.env.DEBUG_LOGS || "").toLowerCase() === "true";
 
@@ -325,12 +329,28 @@ async function kvListKeys(prefix) {
   return keys;
 }
 
+// Single KV value request with bounded retries on timeouts, 429 and 5xx. PUT/GET of a
+// whole value are idempotent, so repeating one is safe. Throws only when every try failed.
+async function kvValueRequest(url, init = {}) {
+  for (let attempt = 0; ; attempt++) {
+    const canRetry = attempt < KV_RETRY_DELAYS_MS.length;
+    try {
+      const res = await fetch(url, {
+        ...init,
+        headers: { Authorization: `Bearer ${ENV.CF_API_TOKEN}`, ...(init.headers || {}) },
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!canRetry || (res.status !== 429 && res.status < 500)) return res;
+    } catch (err) {
+      if (!canRetry) throw err;
+    }
+    await new Promise((r) => setTimeout(r, KV_RETRY_DELAYS_MS[attempt]));
+  }
+}
+
 async function kvGetJson(fullKey, strict = false) {
   try {
-    const res = await fetch(`${kvBaseUrl()}/values/${encodeURIComponent(fullKey)}`, {
-      headers: { Authorization: `Bearer ${ENV.CF_API_TOKEN}` },
-      signal: AbortSignal.timeout(10000)
-    });
+    const res = await kvValueRequest(`${kvBaseUrl()}/values/${encodeURIComponent(fullKey)}`);
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`KV GET ${res.status}`);
     return await res.json();
@@ -345,18 +365,21 @@ async function kvPutJson(fullKey, valueObj, expirationTtlSec = null) {
   if (expirationTtlSec && Number.isFinite(expirationTtlSec) && expirationTtlSec >= 60) {
     url.searchParams.set("expiration_ttl", String(Math.round(expirationTtlSec)));
   }
-  const res = await fetch(url.toString(), {
-    method: "PUT",
-    headers: {
-      Authorization: `Bearer ${ENV.CF_API_TOKEN}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(valueObj),
-    signal: AbortSignal.timeout(10000)
-  });
-  if (!res.ok) {
+  // Never throws: callers rely on `false` to record the failure (publish health, exit code).
+  let failure = null;
+  try {
+    const res = await kvValueRequest(url.toString(), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(valueObj)
+    });
+    if (!res.ok) failure = res.status;
+  } catch (err) {
+    failure = err?.name || "NETWORK_ERROR";
+  }
+  if (failure !== null) {
     stats.processingErrors++;
-    console.warn(`[KV PUT WARN] ${fullKey}: ${res.status}`);
+    console.warn(`[KV PUT WARN] ${fullKey}: ${failure}`);
     return false;
   }
   stats.kvWrites++;
@@ -1962,38 +1985,38 @@ async function computeSeriesBadgeForPrebuilt(details, activeSeriesLocks, seasonC
 }
 
 async function syncAwardsToKv(now) {
+  let existing = null;
+  let existingReadFailed = false;
   try {
-    const existing = await kvGetJson(AWARDS_KV_KEY);
-    if (
-      validateAwardsDoc(existing) &&
-      existing.updatedAt &&
-      Number.isFinite(Date.parse(existing.updatedAt)) &&
-      now.getTime() - Date.parse(existing.updatedAt) < AWARDS_REFRESH_MS
-    ) {
-      return {
-        oscarSet: new Set([...GUARANTEED_OSCAR_IDS, ...existing.oscarIds]),
-        otherAwardsSet: new Set(existing.otherAwardIds || [])
-      };
+    const doc = await kvGetJson(AWARDS_KV_KEY, true);
+    if (validateAwardsDoc(doc)) existing = doc;
+  } catch {
+    existingReadFailed = true;
+  }
+  const toSets = (oscarIds, otherAwardIds) => ({
+    oscarSet: new Set([...GUARANTEED_OSCAR_IDS, ...(oscarIds || [])]),
+    otherAwardsSet: new Set(otherAwardIds || [])
+  });
+
+  try {
+    const refreshMs = existing?.complete === false ? AWARDS_PARTIAL_REFRESH_MS : AWARDS_REFRESH_MS;
+    const existingTs = Date.parse(existing?.updatedAt || "");
+    if (existing && Number.isFinite(existingTs) && now.getTime() - existingTs < refreshMs) {
+      return toSets(existing.oscarIds, existing.otherAwardIds);
     }
 
+    // ok=false when any page is missing, so a short list is never mistaken for the full one.
     const fetchListAllPages = async (listId, maxPages) => {
-      const ids = [];
-      const first = await fetchJsonSafe(`https://api.themoviedb.org/3/list/${listId}?api_key=${ENV.TMDB_API_KEY}&page=1`);
-      if (!Array.isArray(first?.items)) return null;
-      for (const m of first.items) if (m?.id) ids.push(m.id);
+      const pageUrl = (p) => `https://api.themoviedb.org/3/list/${listId}?api_key=${ENV.TMDB_API_KEY}&page=${p}`;
+      const first = await fetchJsonSafe(pageUrl(1));
+      if (!Array.isArray(first?.items)) return { ok: false, ids: [] };
       const totalPages = Math.min(first.total_pages || 1, maxPages);
-      if (totalPages > 1) {
-        const nums = Array.from({ length: totalPages - 1 }, (_, i) => i + 2);
-        const pages = await mapWithConcurrency(nums, 4, (p) =>
-          fetchJsonSafe(`https://api.themoviedb.org/3/list/${listId}?api_key=${ENV.TMDB_API_KEY}&page=${p}`)
-        );
-        for (const pd of pages) {
-          if (Array.isArray(pd?.items)) {
-            for (const m of pd.items) if (m?.id) ids.push(m.id);
-          }
-        }
-      }
-      return ids;
+      const nums = Array.from({ length: Math.max(0, totalPages - 1) }, (_, i) => i + 2);
+      const pages = [first, ...(await mapWithConcurrency(nums, 4, (p) => fetchJsonSafe(pageUrl(p))))];
+      return {
+        ok: pages.every((pd) => Array.isArray(pd?.items)),
+        ids: pages.flatMap((pd) => (Array.isArray(pd?.items) ? pd.items : [])).map((m) => m?.id).filter(Boolean)
+      };
     };
 
     const [bestPic, oscarAll, goldenGlobe] = await Promise.all([
@@ -2002,21 +2025,25 @@ async function syncAwardsToKv(now) {
       fetchListAllPages(3682, 8)
     ]);
 
-    if (bestPic || oscarAll || goldenGlobe) {
-      const oscarIds = [...new Set([...GUARANTEED_OSCAR_IDS, ...(bestPic || []), ...(oscarAll || [])])];
-      const otherAwardIds = [...new Set([...(goldenGlobe || [])])];
-      const ok = await kvPutJson(
-        AWARDS_KV_KEY,
-        { version: 1, oscarIds, otherAwardIds, updatedAt: now.toISOString() },
-        7 * 86400
-      );
-      if (ok) stats.awardsRefreshed = true;
-      return { oscarSet: new Set(oscarIds), otherAwardsSet: new Set(otherAwardIds) };
+    // A list that failed keeps its previously stored IDs instead of wiping them.
+    const oscarOk = bestPic.ok && oscarAll.ok;
+    const oscarIds = [...new Set([...GUARANTEED_OSCAR_IDS, ...bestPic.ids, ...oscarAll.ids, ...(oscarOk ? [] : existing?.oscarIds || [])])];
+    const otherAwardIds = [...new Set([...goldenGlobe.ids, ...(goldenGlobe.ok ? [] : existing?.otherAwardIds || [])])];
+    const complete = oscarOk && goldenGlobe.ok;
+    const gotAny = bestPic.ids.length + oscarAll.ids.length + goldenGlobe.ids.length > 0;
+
+    if (!complete) console.warn("[AWARDS] TMDB list incomplete; kept stored IDs, retrying in 2h");
+    // With an unreadable stored copy, a partial result could overwrite better data.
+    if (gotAny && (complete || !existingReadFailed)) {
+      if (await kvPutJson(AWARDS_KV_KEY, { version: 1, oscarIds, otherAwardIds, complete, updatedAt: now.toISOString() }, 7 * 86400)) {
+        stats.awardsRefreshed = true;
+      }
     }
+    return toSets(oscarIds, otherAwardIds);
   } catch (err) {
     console.warn("[AWARDS SYNC WARN]", err?.name || "UNKNOWN");
   }
-  return { oscarSet: new Set(GUARANTEED_OSCAR_IDS), otherAwardsSet: new Set() };
+  return toSets(existing?.oscarIds, existing?.otherAwardIds);
 }
 
 let _lastPosterStateSync = null;
@@ -2131,7 +2158,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
           delete _lastPosterStateSync.entries[String(details.id)];
         }
       }
-      if (seriesMemoKey) _lastPosterStateSync.reconciledSeriesMap.set(seriesMemoKey, { badgeInfo: badgeInfo ? { ...badgeInfo } : null });
+      if (seriesMemoKey) _lastPosterStateSync.reconciledSeriesMap.set(seriesMemoKey, { badgeInfo: badgeInfo ? { ...badgeInfo } : null, seasonFetchFailed: Boolean(badgeFetchMeta.seasonFetchFailed) });
     }
 
     const contentId = details.external_ids?.imdb_id || `tmdb:${details.id}`;
@@ -2157,10 +2184,10 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
     };
 
     if (isTodayCatalog) {
-      const isAnimeShow = Array.isArray(details.genres) && details.genres.some((g) => Number(g.id) === 16);
-      const epNum = Number(details.next_episode_to_air?.episode_number || details.last_episode_to_air?.episode_number || 0);
-      const isLongDaily = !isAnimeShow && (epNum >= 35 || Number(details.number_of_episodes || 0) >= 150);
-      return { ...row, _todayRank: isLongDaily ? 1 : 0 };
+      // A failed season lookup says nothing about today: keep what TMDB listed.
+      const seasonFetchFailed = memoized ? Boolean(memoized.seasonFetchFailed) : Boolean(badgeFetchMeta.seasonFetchFailed);
+      if (!seasonFetchFailed && !isTodayCatalogLabel(row.label, row.color)) return null;
+      return { ...row, _todayRank: getTodayCatalogRank(details) };
     }
     return row;
   };
@@ -2292,16 +2319,11 @@ async function main() {
   }
 
   const manifestCheck = await fetchJsonSafe(`${AIO_BASE_URL}/manifest.json`, 15000, 1);
-  if (!manifestCheck?.id) {
-    console.error("[FATAL] AIOStreams Stable manifest unreachable. Aborting to protect existing KV locks.");
-    stats.finishedAt = new Date().toISOString();
-    stats.durationSec = Math.round((Date.now() - startMs) / 1000);
-    await kvPutJson(`${LOCK_NAMESPACE}:scanner:heartbeat`, {
-      ...stats,
-      healthy: false,
-      error: "AIO_MANIFEST_UNREACHABLE"
-    });
-    process.exit(1);
+  // Catalogs, badges and awards come from TMDB. Without AIOStreams only the early-release
+  // scan is skipped (existing locks stay untouched); the snapshot is still published.
+  const aioAvailable = Boolean(manifestCheck?.id);
+  if (!aioAvailable) {
+    console.error("[DEGRADED] AIOStreams Stable manifest unreachable. Skipping the early-release scan; locks are kept and catalogs are still published.");
   }
 
   const allKeys = await kvListKeys(`${LOCK_NAMESPACE}:`);
@@ -2361,41 +2383,43 @@ async function main() {
   });
 
   if (stats.processingErrors) throw new Error("Existing lock read failed; aborting to preserve locks");
-  const { movieIds, seriesIds, rotatingAsian } = await fetchTmdbCandidates(todayStr);
+  if (aioAvailable) {
+    const { movieIds, seriesIds, rotatingAsian } = await fetchTmdbCandidates(todayStr);
 
-  // إعادة التدوير مع الحذف الفوري عند إتمام الفحص لمنع احتكار الطلبات المتعثرة
-  const hints = allKeys.map((k) => k.match(hintKeyRe)?.[1]).filter(Boolean);
-  const offset = (Math.floor(Date.now() / 1800000) * MAX_PRIORITY_HINTS_PER_RUN) % Math.max(1, hints.length);
-  const priority = hints
-    .slice(offset)
-    .concat(hints.slice(0, offset))
-    .slice(0, MAX_PRIORITY_HINTS_PER_RUN);
-  const priorityHintSet = new Set(priority);
+    // إعادة التدوير مع الحذف الفوري عند إتمام الفحص لمنع احتكار الطلبات المتعثرة
+    const hints = allKeys.map((k) => k.match(hintKeyRe)?.[1]).filter(Boolean);
+    const offset = (Math.floor(Date.now() / 1800000) * MAX_PRIORITY_HINTS_PER_RUN) % Math.max(1, hints.length);
+    const priority = hints
+      .slice(offset)
+      .concat(hints.slice(0, offset))
+      .slice(0, MAX_PRIORITY_HINTS_PER_RUN);
+    const priorityHintSet = new Set(priority);
 
-  const discoveredMovies = new Set(movieIds);
-  const discoveredSeries = new Set(seriesIds);
-  for (const id of movieIds) touchDiscovery("movie",id,now.getTime());
-  for (const id of seriesIds) touchDiscovery("series",id,now.getTime());
-  const baseMovies = new Set([...priority,...lockedMovieIds,...movieIds]);
-  for (const id of lockedSeriesIds) seriesIds.add(id);
-  const movieBacklog = dueBacklog("movie",baseMovies,now.getTime());
-  const seriesBacklog = dueBacklog("series",seriesIds,now.getTime());
-  stats.movieBacklog = movieBacklog.length;
-  stats.seriesBacklog = seriesBacklog.length;
-  const scanMovieIds = [...new Set([...priority,...lockedMovieIds,...movieBacklog,...movieIds])];
-  const scanSeriesIds = [...new Set([...lockedSeriesIds,...seriesBacklog,...seriesIds])];
+    const discoveredMovies = new Set(movieIds);
+    const discoveredSeries = new Set(seriesIds);
+    for (const id of movieIds) touchDiscovery("movie",id,now.getTime());
+    for (const id of seriesIds) touchDiscovery("series",id,now.getTime());
+    const baseMovies = new Set([...priority,...lockedMovieIds,...movieIds]);
+    for (const id of lockedSeriesIds) seriesIds.add(id);
+    const movieBacklog = dueBacklog("movie",baseMovies,now.getTime());
+    const seriesBacklog = dueBacklog("series",seriesIds,now.getTime());
+    stats.movieBacklog = movieBacklog.length;
+    stats.seriesBacklog = seriesBacklog.length;
+    const scanMovieIds = [...new Set([...priority,...lockedMovieIds,...movieBacklog,...movieIds])];
+    const scanSeriesIds = [...new Set([...lockedSeriesIds,...seriesBacklog,...seriesIds])];
 
-  console.log(
-    `[QUEUE] Movies: ${scanMovieIds.length} (hints:${priority.length}/${hints.length}) | Series: ${scanSeriesIds.length} | AsianSlot: ${rotatingAsian} | RotatingPage: ${stats.discoveryPage} | Concurrency: ${CONCURRENCY}x`
-  );
+    console.log(
+      `[QUEUE] Movies: ${scanMovieIds.length} (hints:${priority.length}/${hints.length}) | Series: ${scanSeriesIds.length} | AsianSlot: ${rotatingAsian} | RotatingPage: ${stats.discoveryPage} | Concurrency: ${CONCURRENCY}x`
+    );
 
-  await mapWithConcurrency(scanMovieIds, CONCURRENCY, (id) =>
-    processMovie(id, existingLockMap, priorityHintSet, now, todayStr, discoveredMovies.has(id) || priorityHintSet.has(id))
-  );
+    await mapWithConcurrency(scanMovieIds, CONCURRENCY, (id) =>
+      processMovie(id, existingLockMap, priorityHintSet, now, todayStr, discoveredMovies.has(id) || priorityHintSet.has(id))
+    );
 
-  await mapWithConcurrency(scanSeriesIds, CONCURRENCY, (id) =>
-    processSeries(id, existingLockMap, lockedSeriesKeysByTvId, now, todayStr, discoveredSeries.has(id))
-  );
+    await mapWithConcurrency(scanSeriesIds, CONCURRENCY, (id) =>
+      processSeries(id, existingLockMap, lockedSeriesKeysByTvId, now, todayStr, discoveredSeries.has(id))
+    );
+  }
 
   console.log(`--- ACTIVE LOCKED SERIES (${activeSeriesReport.length}) ---`);
   for (const s of activeSeriesReport) {
@@ -2463,7 +2487,7 @@ async function main() {
 
   const state = schedulePayload(now.getTime());
   stats.scheduleEntries = state.entries.length;
-  if (scheduleWritable) {
+  if (scheduleWritable && aioAvailable) {
     try {
       if (await kvPutJson(SCHEDULE_KEY,state,8*86400)) stats.scheduleWrites++;
       else stats.scheduleWriteErrors++;
@@ -2473,14 +2497,14 @@ async function main() {
   stats.finishedAt = new Date().toISOString();
   stats.durationSec = Math.round((Date.now() - startMs) / 1000);
 
-  const scannerHealthy = !stats.processingErrors && !stats.moviesDeferred && !stats.seriesDeferred && !stats.aioErrors && !stats.discoveryFailures && !stats.scheduleReadErrors && !stats.scheduleWriteErrors;
+  const scannerHealthy = aioAvailable && !stats.processingErrors && !stats.moviesDeferred && !stats.seriesDeferred && !stats.aioErrors && !stats.discoveryFailures && !stats.scheduleReadErrors && !stats.scheduleWriteErrors;
   const publishHealthy = Boolean(stats.prebuiltWritten) && !(stats.partialWriteFailures > 0) && !(stats.pointerWriteFailures > 0);
   const servingEval = classifyServingHealth(_lastPosterStateSync?.consistentSnap, { publishedThisRun: Boolean(stats.prebuiltWritten), nowMs: Date.now() });
   const servingHealthy = servingEval.servingHealthy;
   const servingState = servingEval.servingState;
   const healthy = scannerHealthy && publishHealthy;
 
-  if (!(await kvPutJson(LOCK_NAMESPACE + ":scanner:heartbeat", { ...stats, healthy, scannerHealthy, publishHealthy, servingHealthy, servingState })) || stats.processingErrors) {
+  if (!(await kvPutJson(LOCK_NAMESPACE + ":scanner:heartbeat", { ...stats, healthy, scannerHealthy, publishHealthy, servingHealthy, servingState, ...(aioAvailable ? {} : { error: "AIO_MANIFEST_UNREACHABLE" }) })) || stats.processingErrors || !aioAvailable || (!publishHealthy && !stats.massDropRejections)) {
     process.exitCode = 1;
   }
 

@@ -8,8 +8,6 @@ export const MASS_DROP_GUARD_KV_KEY = `${LOCK_NAMESPACE}:mass_drop_guard:v1`;
 export const POSTER_STATE_SCHEMA_VERSION = 1;
 export const POSTER_STATE_TTL_SEC = 14 * 86400;
 export const POSTER_STATE_MAX_AGE_MS = 72 * 3600 * 1000;
-export const POSTER_STATE_REFRESH_INTERVAL_MS = 12 * 3600 * 1000;
-export const DEFAULT_PRESERVE_REGRESSION_MS = 365 * 86400 * 1000;
 export const DEFAULT_PROGRESS_RETENTION_MS = 365 * 86400 * 1000;
 export const DEFAULT_PRESERVE_ERROR_MS = 48 * 3600 * 1000;
 export const POSTER_STATE_PRUNE_MS = 365 * 86400 * 1000;
@@ -988,17 +986,6 @@ export function evaluateMassDropTransition(
       errorRatio: Number(check.errorRatio.toFixed(4))
     }
   };
-}
-
-export function shouldPersistPosterStateDoc(prevDoc, changed, nowMs = Date.now(), refreshIntervalMs = POSTER_STATE_REFRESH_INTERVAL_MS) {
-  if (changed) return { persist: true, reason: "state_changed" };
-  if (!prevDoc || typeof prevDoc !== "object") return { persist: true, reason: "initial_doc" };
-  const verifiedRaw = prevDoc.verifiedAt || prevDoc.generatedAt || prevDoc.updatedAt || null;
-  const ts = verifiedRaw ? Date.parse(verifiedRaw) : NaN;
-  if (!Number.isFinite(ts) || (nowMs - ts) >= refreshIntervalMs) {
-    return { persist: true, reason: "periodic_verification_refresh" };
-  }
-  return { persist: false, reason: "fresh_unchanged" };
 }
 
 export function validatePosterStateBundle(doc, nowMs = Date.now()) {

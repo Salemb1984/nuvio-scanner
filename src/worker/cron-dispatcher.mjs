@@ -65,7 +65,7 @@ export function buildCronStatusReport(cronState, scannerHeartbeat, env = {}, now
   const tokenConfigured = Boolean(typeof env?.GH_DISPATCH_TOKEN === "string" && env.GH_DISPATCH_TOKEN.trim());
   return {
     primaryTrigger: "Cloudflare Worker Cron (*/30 * * * *)",
-    backupTrigger: "GitHub Actions Schedule (17 */2 * * *, skips if heartbeat < 50m)",
+    backupTrigger: "GitHub Actions Schedule (17,47 * * * *, skips if heartbeat < 40m)",
     tokenConfigured,
     lastCloudflareAttemptAt: cronState?.lastAttemptAt || null,
     lastGithubAcceptedAt: cronState?.lastAcceptedAt || null,

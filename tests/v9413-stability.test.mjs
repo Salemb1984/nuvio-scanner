@@ -130,6 +130,6 @@ test("v9.4.21: tightened 8-35d hiatus window, Edge Cache TTLs, Riyadh midnight, 
   assert.ok(workerSrc.includes("readMergedVideosEdgeCache"));
   assert.ok(workerSrc.includes("buildCronStatusReport"));
   const yml = fs.readFileSync(".github/workflows/scanner.yml", "utf8");
-  assert.ok(yml.includes('cron: "17 */2 * * *"'));
+  assert.ok(yml.includes('cron: "17,47 * * * *"'));
   assert.ok(yml.includes("GITHUB_EVENT_NAME"));
 });

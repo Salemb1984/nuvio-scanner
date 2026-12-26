@@ -1,11 +1,11 @@
-// Nuvio Ultimate Cinematic Pro 9.4.22 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.23 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
 import { handleScheduledCron, CRON_STATE_KV_KEY, buildCronStatusReport } from "./src/worker/cron-dispatcher.mjs";
 import { buildMergedSeriesCacheKey, computeMergedEpisodesCacheTtl, readMergedVideosEdgeCache, writeMergedVideosEdgeCache } from "./src/worker/series-cache.mjs";
 import { buildSeriesDiagnosticReport } from "./src/worker/series-debug.mjs";
-import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, getSnapshotSlotKeys, validateSnapshotPointer, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, extractEpisodeMetaFromLabel, deriveTimeAwareEpisodePresentation, computePosterFingerprint, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
+import { POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, getSnapshotSlotKeys, validateSnapshotPointer, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, extractEpisodeMetaFromLabel, deriveTimeAwareEpisodePresentation, computePosterFingerprint } from "./src/shared/poster-state.mjs";
 import { createRequestScopedEnv, readActiveSnapshotPointer, readPosterStateFromSnapshot, readPrebuiltFromActiveSnapshot, resolveConsistentSnapshot } from "./src/worker/snapshot-store.mjs";
 import { PUBLISH_HEALTH_KV_KEY, classifyServingHealth } from "./src/shared/snapshot-sync.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
@@ -22,9 +22,6 @@ import {
   SERIES_LOCK_VER,
   NEW_DIGITAL_TTL_DAYS,
   MOVIE_WINDOW,
-  MOVIE_EARLY_VALID_MS,
-  SERIES_LOCK_MAX_AGE_MS,
-  PREBUILT_MAX_AGE_MS,
   EXCLUDED_INDIAN_LANGS,
   EXCLUDED_INDIAN_LANGS_PARAM,
   EXCLUDED_TV_GENRES,
@@ -48,14 +45,15 @@ import {
   isPureLatinEnglish,
   isPureArabicOrLatin,
   isLowVoteLgbtWork,
+  isTodayCatalogLabel,
+  getTodayCatalogRank,
   resolveArabicOrEnglishOverview
 } from "./src/shared/calendar.mjs";
 
 import {
   validateMovieLock,
   validateSeriesLock,
-  validateAwardsDoc,
-  validatePrebuiltBundle
+  validateAwardsDoc
 } from "./src/shared/kv-schema.mjs";
 
 import {
@@ -100,6 +98,7 @@ function maybeResetTelemetry() {
     telemetryStartedAt = Date.now();
     for (const k of Object.keys(telemetry)) {
       if (Array.isArray(telemetry[k])) telemetry[k] = [];
+      else if (k === "lastRollbackReason") telemetry[k] = null;
       else telemetry[k] = 0;
     }
   }
@@ -144,14 +143,27 @@ function cacheLater(ctx, cache, key, response) {
   const work = Promise.resolve().then(() => cache.put(key, response)).catch(() => warnOnce("cache-write"));
   if (ctx?.waitUntil) ctx?.waitUntil?.(work);
 }
-function staleKey(key) { return new Request(key.url + (key.url.includes("?") ? "&" : "?") + "__stale=1"); }
-function storeGood(ctx, cache, key, body, headers, ttl) {
+// Last-good copies live under a stable key: no generation, day or version in it, otherwise
+// every new snapshot (each 30 min) would orphan the copy exactly when an outage needs it.
+function buildStaleKey(origin, kind, parts, params = {}) {
+  const u = new URL(`${origin}/__last-good-v1/${kind}/${parts.map((p) => encodeURIComponent(String(p))).join("/")}`);
+  for (const [k, v] of Object.entries(params)) if (v) u.searchParams.set(k, String(v));
+  return new Request(u.toString(), { method: "GET" });
+}
+// A copy saved on a previous day must not keep claiming "اليوم".
+function dropExpiredTodayBadge(item) {
+  const [label, ...rest] = String(item?.description || "").split(" • ");
+  if (!label.startsWith("اليوم")) return item;
+  return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.join(" • ") };
+}
+function storeGood(ctx, cache, key, lastGoodKey, body, headers, ttl) {
   cacheLater(ctx, cache, key, new Response(body, {headers}));
   // Bounded last-good snapshot. Never extend it on a failed refresh.
   const h = new Headers(headers);
   h.set("Cache-Control", `public, max-age=${Math.max(ttl + 300, 86400)}`);
   h.set("X-Nuvio-Snapshot-At", String(Date.now()));
-  cacheLater(ctx, cache, staleKey(key), new Response(body, {headers:h}));
+  h.set("X-Nuvio-Day", releaseDay());
+  cacheLater(ctx, cache, lastGoodKey, new Response(body, {headers:h}));
 }
 function isEarlyPosterUrl(posterUrl) {
   if (typeof posterUrl !== "string") return false;
@@ -159,16 +171,19 @@ function isEarlyPosterUrl(posterUrl) {
   const decoded = safeDecode(posterUrl);
   return decoded.includes("مبكرة") || decoded.includes("مبكراً");
 }
-async function degradedCatalog(cache, key, headers, partial = []) {
-  recordTelemetry("catalogDegraded", key?.url || "catalog");
-  const stale = await safeCacheMatch(cache, staleKey(key));
+async function degradedCatalog(cache, lastGoodKey, headers, partial = [], { isTodayCatalog = false } = {}) {
+  recordTelemetry("catalogDegraded", lastGoodKey?.url || "catalog");
+  let stale = await safeCacheMatch(cache, lastGoodKey);
+  const isOtherDay = Boolean(stale) && stale.headers.get("X-Nuvio-Day") !== releaseDay();
+  // Yesterday's "Today" list is wrong as a whole, not just outdated.
+  if (isOtherDay && isTodayCatalog) stale = null;
   let metas = partial;
   let state = "PARTIAL";
   if (stale) {
     try {
       const doc = await stale.json();
       if (Array.isArray(doc.metas) && doc.metas.length >= partial.length) {
-        metas = doc.metas;
+        metas = isOtherDay ? doc.metas.map(dropExpiredTodayBadge) : doc.metas;
         state = "STALE";
       }
     } catch { warnOnce("stale-json"); }
@@ -191,6 +206,7 @@ async function degradedCatalog(cache, key, headers, partial = []) {
       "Cache-Control": "no-store",
       "X-Nuvio-Cache": state,
       "X-Nuvio-Dynamic": "1",
+      "X-Nuvio-Count": String(metas.length),
       "X-Nuvio-Version": ADDON_VERSION,
       ...(metas.length || state === "STALE" ? {} : { "Retry-After": "30" })
     }
@@ -403,7 +419,7 @@ function rehydrateCachedStaticItem(cachedItemMeta, { isMovie, tmdbId, catalogSna
     const centralEntry = catalogSnap?.posterState?.entries?.[String(tmdbId)] || null;
     // The cold response already reconciled live and central data for this snapshot.
     if (centralEntry && isSameGen && isSameDay && cachedItemMeta.hadCentralEntry &&
-        centralEntry.stateHash && centralEntry.stateHash === cachedItemMeta.centralHash) {
+        (centralEntry.stateHash || null) === (cachedItemMeta.centralHash || null)) {
       revalidated = true;
     } else if (centralEntry) {
       // Recheck the source before accepting an apparent rollback across snapshots.
@@ -440,9 +456,12 @@ function rehydrateCachedStaticItem(cachedItemMeta, { isMovie, tmdbId, catalogSna
   } else {
     if ((cachedItemMeta.isDynamicEarly || effLabel === "متوفر مبكراً" || effLabel === "جديد رقمي" || effLabel === "قريباً") && (!isSameGen || !isSameDay)) return null;
   }
-  if (isTodayCatalog && (!effLabel || (!effLabel.startsWith("اليوم") && !effLabel.startsWith("الموسم كامل")))) return { dropFromToday: true, revalidated: true };
+  if (isTodayCatalog && !isTodayCatalogLabel(effLabel, effColor)) return { dropFromToday: true, revalidated: true };
   const posterUrl = sm.posterPath ? (effLabel ? buildCinematicTopBanner(workerOrigin, env, "https://image.tmdb.org/t/p/w500" + sm.posterPath, effLabel, effColor, effSecondary, effHash) : ("https://image.tmdb.org/t/p/w500" + sm.posterPath)) : null;
-  return { revalidated, expectedHash: effLabel ? effHash : null, meta: { id: sm.id, type: sm.type, name: sm.name, poster: posterUrl, imdbRating: sm.imdbRating, releaseInfo: sm.releaseInfo, description: [effLabel, effSecondary, sm.overview].filter(Boolean).join(" • ") } };
+  // Prefer the published central hash, so the check compares two independent values.
+  const centralNow = isMovie ? null : catalogSnap?.posterState?.entries?.[String(tmdbId)];
+  const expectedHash = !effLabel ? null : (centralNow?.stateHash && centralNow.label === effLabel && (centralNow.secondaryLabel || null) === (effSecondary || null) ? centralNow.stateHash : effHash);
+  return { revalidated, expectedHash, expectedLabel: effLabel, todayRank: Number(sm.todayRank || 0), meta: { id: sm.id, type: sm.type, name: sm.name, poster: posterUrl, imdbRating: sm.imdbRating, releaseInfo: sm.releaseInfo, description: [effLabel, effSecondary, sm.overview].filter(Boolean).join(" • ") } };
 }
 
 async function getCachedResolvedItem(cache, workerOrigin, mediaType, tmdbId) {
@@ -825,6 +844,29 @@ function clientResponse(response, isDynamic, hit) {
   return new Response(response.body, { status: response.status, headers: resHeaders });
 }
 
+// Nuvio asks for the next page with skip = number of items it has received so far. Filtering
+// makes pages shorter than TMDB's 20, so skip/20 alone would hand out the same page again.
+// Each answer therefore stores "after N items comes TMDB page P"; without that record
+// (another data center, evicted cache) rounding up may repeat a page but never skips one.
+const TMDB_PAGE_SIZE = 20;
+function buildCatalogCursorKey(workerOrigin, mediaType, catalogId, listParams, skip) {
+  return buildStaleKey(workerOrigin, "cursor", [mediaType, catalogId, skip], listParams);
+}
+async function resolveCatalogPage(cache, workerOrigin, mediaType, catalogId, listParams, skip) {
+  if (skip <= 0) return 1;
+  const hit = await safeCacheMatch(cache, buildCatalogCursorKey(workerOrigin, mediaType, catalogId, listParams, skip));
+  if (hit) {
+    const saved = Number(await hit.text().catch(() => 0));
+    if (Number.isInteger(saved) && saved > 1) return saved;
+  }
+  return Math.ceil(skip / TMDB_PAGE_SIZE) + 1;
+}
+function rememberCatalogPage(ctx, cache, workerOrigin, mediaType, catalogId, listParams, skip, count, page) {
+  if (!cache || !(count > 0)) return;
+  cacheLater(ctx, cache, buildCatalogCursorKey(workerOrigin, mediaType, catalogId, listParams, skip + count),
+    new Response(String(page + 1), { headers: { "Content-Type": "text/plain", "Cache-Control": "public, max-age=86400" } }));
+}
+
 // Awards requests are deduplicated within a catalog request, not across isolates/requests.
 
 const nuvioOriginal = {
@@ -1154,6 +1196,7 @@ const nuvioOriginal = {
     headers["X-Nuvio-Snapshot-Source"] = String(metaSnap?.source || "none");
     headers["X-Nuvio-Consistency"] = metaSnap?.consistent ? "verified" : "degraded";
     const cleanMetaCacheKey = buildMetaCacheKey({ origin: workerOrigin, version: ADDON_VERSION, generationId: metaGenTag, todayStr: metaTodayStr, mediaType, contentId: baseContentId });
+      const metaLastGoodKey = buildStaleKey(workerOrigin, "meta", [mediaType, baseContentId]);
       const cachedMetaResp = await safeCacheMatch(cache, cleanMetaCacheKey);
       if (cachedMetaResp) {
         const isDyn = cachedMetaResp.headers.get("X-Nuvio-Dynamic") === "1";
@@ -1180,10 +1223,11 @@ const nuvioOriginal = {
 
       if (!details || !details.id) {
         if (health.failed) {
-          const stale = await safeCacheMatch(cache,staleKey(cleanMetaCacheKey));
+          const stale = await safeCacheMatch(cache, metaLastGoodKey);
           if (stale) try {
             const doc = await stale.json();
             if (doc.meta) {
+              if (stale.headers.get("X-Nuvio-Day") !== metaTodayStr) doc.meta = dropExpiredTodayBadge(doc.meta);
               if (isEarlyPosterUrl(doc.meta.poster)) {
                 doc.meta.poster = kURL(doc.meta.poster,"plain","",{});
                 doc.meta.description = ["بيانات غير محدثة — تعذر التحقق",doc.meta.description].filter(Boolean).join(" • ");
@@ -1302,7 +1346,7 @@ const nuvioOriginal = {
         "X-Nuvio-Dynamic": isDynamicMeta ? "1" : "0"
       };
       const resp = new Response(body, { headers: cacheHeaders });
-      if (!statusFailed && !partialDegraded) storeGood(ctx, cache, cleanMetaCacheKey, body, cacheHeaders, metaTtl);
+      if (!statusFailed && !partialDegraded) storeGood(ctx, cache, cleanMetaCacheKey, metaLastGoodKey, body, cacheHeaders, metaTtl);
       else if (!statusFailed) {
         cacheLater(ctx, cache, cleanMetaCacheKey, new Response(body, { headers: cacheHeaders }));
         if (videosHealth.failed) resp.headers.set("X-Nuvio-Degraded", "partial");
@@ -1420,10 +1464,18 @@ const nuvioOriginal = {
         return new Response(JSON.stringify({ metas: [] }), { headers });
       }
 
-      const page = Math.floor(skip / 20) + 1;
-      if (page > 500) return new Response(JSON.stringify({ metas: [] }), { headers });
-
       const cache = typeof caches !== "undefined" ? caches.default : null;
+      const listParams = { genre: extraFilter, search: searchQuery.trim() };
+      const page = await resolveCatalogPage(cache, workerOrigin, mediaType, catalogId, listParams, skip);
+      if (page > 500) return new Response(JSON.stringify({ metas: [] }), { headers });
+      const lastGoodKey = buildStaleKey(workerOrigin, "catalog", [mediaType, catalogId, page], listParams);
+      // Every non-empty answer records which TMDB page follows it (see resolveCatalogPage).
+      const rememberNextPage = (count) => rememberCatalogPage(ctx, cache, workerOrigin, mediaType, catalogId, listParams, skip, count, page);
+      const degraded = async (partial = []) => {
+        const resp = await degradedCatalog(cache, lastGoodKey, headers, partial, { isTodayCatalog: catalogId === "tv-today" });
+        rememberNextPage(Number(resp.headers.get("X-Nuvio-Count") || 0));
+        return resp;
+      };
     const catalogTodayStr = releaseDay(new Date());
     const catalogSnap = await resolveConsistentSnapshot(env, cache, ctx, { onRollback: (r) => { telemetry.snapshotFallbackCount += 1; telemetry.lastRollbackReason = r; }, onGenerationMismatch: () => { telemetry.generationMismatchCount += 1; } });
     const catalogGenTag = catalogSnap?.generationId || "live";
@@ -1433,6 +1485,7 @@ const nuvioOriginal = {
     headers["X-Nuvio-Consistency"] = catalogSnap?.consistent ? "verified" : "degraded";
     const canonicalCacheUrl = new URL(workerOrigin + "/__catalog-cache-v3/" + ADDON_VERSION + "/" + encodeURIComponent(catalogGenTag) + "/" + encodeURIComponent(catalogTodayStr) + "/" + encodeURIComponent(mediaType) + "/" + encodeURIComponent(catalogId));
       canonicalCacheUrl.searchParams.set("skip", String(skip));
+      canonicalCacheUrl.searchParams.set("page", String(page));
       if (extraFilter) canonicalCacheUrl.searchParams.set("genre", extraFilter);
       if (searchQuery) canonicalCacheUrl.searchParams.set("search", searchQuery.trim());
       const cacheKey = new Request(canonicalCacheUrl.toString(), { method: "GET" });
@@ -1443,6 +1496,7 @@ const nuvioOriginal = {
       const cachedResponse = await safeCacheMatch(cache, cacheKey);
       if (cachedResponse) {
         const isDyn = cachedResponse.headers.get("X-Nuvio-Dynamic") === "1";
+        rememberNextPage(Number(cachedResponse.headers.get("X-Nuvio-Count") || 0));
         return clientResponse(cachedResponse, isDyn, true);
       }
 
@@ -1455,7 +1509,7 @@ const nuvioOriginal = {
           recordTelemetry("catalogPrebuiltHits");
           let metas = prebuiltRows.map((row) => renderPrebuiltMeta(row, workerOrigin, env, prebuiltBundle?.day || null, catalogTodayStr));
         if (catalogId === "tv-today" && prebuiltBundle?.day && prebuiltBundle.day !== catalogTodayStr) {
-          metas = metas.filter((m) => { const d = String(m?.description || ""); return d.startsWith("اليوم") || d.startsWith("الموسم كامل"); });
+          metas = metas.filter((m) => isTodayCatalogLabel(m?.description, isEarlyPosterUrl(m?.poster) ? "f43f5e" : null));
         }
           const isDynamicCatalog = isEarlyCatalog || catalogId === "tv-today" || prebuiltRows.some((r) => r.isDynamic);
           const jsonCacheMaxAge = (isEarlyCatalog || catalogId === "tv-today") ? 0 : (isDynamicCatalog ? 300 : 1800);
@@ -1471,13 +1525,15 @@ const nuvioOriginal = {
             "Cache-Control": `public, max-age=${edgeMaxAge}`,
             "X-Nuvio-Dynamic": isDynamicCatalog ? "1" : "0",
             "X-Nuvio-Source": "prebuilt-kv",
+            "X-Nuvio-Count": String(metas.length),
         "X-Nuvio-Generation": String(catalogSnap?.generationId || prebuiltBundle?.generationId || "legacy"),
         "X-Nuvio-Slot": String(catalogSnap?.slot || prebuiltBundle?.slot || "legacy").toUpperCase(),
         "X-Nuvio-Snapshot-Source": String(catalogSnap?.source || "legacy"),
         "X-Nuvio-Consistency": catalogSnap?.consistent ? "verified" : "degraded"
           };
           const response = new Response(responseJsonBody, { headers: cacheHeaders });
-          storeGood(ctx, cache, cacheKey, responseJsonBody, cacheHeaders, edgeMaxAge);
+          storeGood(ctx, cache, cacheKey, lastGoodKey, responseJsonBody, cacheHeaders, edgeMaxAge);
+          rememberNextPage(metas.length);
           return clientResponse(response, isDynamicCatalog, false);
         }
       }
@@ -1504,7 +1560,7 @@ const nuvioOriginal = {
           "X-Nuvio-Source": "live-kv"
         };
         const response = new Response(responseJsonBody, { headers: cacheHeaders });
-        storeGood(ctx, cache, cacheKey, responseJsonBody, cacheHeaders, 180);
+        storeGood(ctx, cache, cacheKey, lastGoodKey, responseJsonBody, cacheHeaders, 180);
         return clientResponse(response, true, false);
       }
 
@@ -1523,13 +1579,13 @@ const nuvioOriginal = {
 
       if (catalogId === "mov-oscar") {
         const oscarRaw = await fetchOscarCatalogItems(apiKey, extraFilter || "Popular", page, health);
-        if (health.failed && oscarRaw.length === 0) return degradedCatalog(cache, cacheKey, headers);
+        if (health.failed && oscarRaw.length === 0) return degraded();
         taggedItems = oscarRaw.map((it) => ({ ...it, _resolvedType: "movie" }));
       } else {
         const tmdbUrl = buildTmdbUrl(mediaType, catalogId, extraFilter, searchQuery, page, apiKey);
         const listCacheTtl = isTodayCatalog ? 300 : 1800;
         const listData = await fetchTmdbJsonSafe(tmdbUrl, listCacheTtl, 4500, 1, health);
-        if (!Array.isArray(listData?.results)) { fault(health,"catalog-data"); return degradedCatalog(cache,cacheKey,headers); }
+        if (!Array.isArray(listData?.results)) { fault(health,"catalog-data"); return degraded(); }
         taggedItems = listData.results.map((it) => ({ ...it, _resolvedType: mediaType }));
       }
 
@@ -1571,6 +1627,8 @@ const nuvioOriginal = {
 
         const cachedItemMeta = await getCachedResolvedItem(cache, workerOrigin, itemMediaType, item.id);
         if (cachedItemMeta) {
+          // Country/content blocks do not depend on the snapshot: keep them for their full TTL.
+          if (cachedItemMeta.skip && cachedItemMeta.reason === "blocked") return null;
           if (cachedItemMeta.cachedDay !== catalogTodayStr || cachedItemMeta.cachedGenerationId !== catalogGenTag) {
             recordTelemetry("staleItemCount");
           } else if (cachedItemMeta.skip) { shortestItemTtl=Math.min(shortestItemTtl,Math.max(1,Math.floor((cachedItemMeta.expiresAt-Date.now())/1000)||1)); return null; }
@@ -1582,13 +1640,14 @@ const nuvioOriginal = {
                 if (rehydrated.revalidated) recordTelemetry("itemCacheRevalidated");
                 if (rehydrated.expectedHash && rehydrated.meta.poster) {
                   recordTelemetry("itemPosterChecks");
-                  if (new URL(rehydrated.meta.poster).searchParams.get("v") !== rehydrated.expectedHash) {
+                  const servedPoster = new URL(rehydrated.meta.poster);
+                  if (servedPoster.searchParams.get("v") !== rehydrated.expectedHash || !safeDecode(servedPoster.pathname).includes("/" + rehydrated.expectedLabel)) {
                     recordTelemetry("posterHashMismatchCount");
                   }
                 }
                 if (cachedItemMeta.isDynamicEarly) hasDynamicEarlyCandidate = true;
                 shortestItemTtl = Math.min(shortestItemTtl, Math.max(1, Math.floor((cachedItemMeta.expiresAt - Date.now()) / 1000) || 1));
-                return rehydrated.meta;
+                return isTodayCatalog ? { ...rehydrated.meta, _todayRank: rehydrated.todayRank } : rehydrated.meta;
               }
             }
         }
@@ -1610,7 +1669,7 @@ const nuvioOriginal = {
           (Array.isArray(details.production_countries) && details.production_countries.some((c) => c.iso_3166_1 === "IN"));
 
         if (isIndianBlocked || isLowVoteLgbtWork(details, item, isMovie)) {
-          ctx?.waitUntil?.(setCachedResolvedItem(cache, workerOrigin, itemMediaType, item.id, { skip: true, cachedDay: catalogTodayStr, cachedGenerationId: catalogGenTag }, cfg.ttlStable));
+          ctx?.waitUntil?.(setCachedResolvedItem(cache, workerOrigin, itemMediaType, item.id, { skip: true, reason: "blocked" }, cfg.ttlStable));
           return null;
         }
 
@@ -1641,10 +1700,11 @@ const nuvioOriginal = {
 
         // Never strip valid non-early badges on transient secondary errors (KV/season).
         let posterUrl = null;
-        if (item.poster_path) {
-          const tmdbImg = `https://image.tmdb.org/t/p/w500${item.poster_path}`;
+        const posterPath = details.poster_path || item.poster_path;
+        if (posterPath) {
+          const tmdbImg = `https://image.tmdb.org/t/p/w500${posterPath}`;
           posterUrl = (itemHealth.failed && status?.pillColor === "f43f5e")
-            ? `https://image.tmdb.org/t/p/w342${item.poster_path}`
+            ? `https://image.tmdb.org/t/p/w342${posterPath}`
             : buildCinematicTopBanner(workerOrigin, env, 
                 tmdbImg,
                 status.label,
@@ -1675,7 +1735,7 @@ const nuvioOriginal = {
             itemMediaType,
             item.id,
             {
-                staticMeta: { id: contentId, type: itemMediaType, tmdbId: item.id, name: titleRes.title, posterPath: details.poster_path || item.poster_path || null, imdbRating, releaseInfo: year, overview: resolveArabicOrEnglishOverview(details, item.overview), statusText: details.status || null },
+                staticMeta: { id: contentId, type: itemMediaType, tmdbId: item.id, name: titleRes.title, posterPath: posterPath || null, imdbRating, releaseInfo: year, overview: resolveArabicOrEnglishOverview(details, item.overview), statusText: details.status || null, todayRank: isMovie ? 0 : getTodayCatalogRank(details) },
                 baseStatus: { label: status.label || null, pillColor: status.pillColor || status.textColor || null, secondaryLabel: status.secondaryLabel || null, stateHash: status.stateHash || null, airDate: status.airDate || null, season: status.season || null, rangeStart: status.rangeStart ?? null, rangeEnd: status.rangeEnd ?? null, lastVerifiedEp: status.lastVerifiedEp ?? null, isFullSeason: Boolean(status.isFullSeason || status.label === "الموسم كامل") },
                 centralHash: isMovie ? null : catalogSnap?.posterState?.entries?.[String(item.id)]?.stateHash || null,
                 hadCentralEntry: Boolean(!isMovie && catalogSnap?.posterState?.entries?.[String(item.id)]),
@@ -1686,10 +1746,9 @@ const nuvioOriginal = {
         );
 
         if (isTodayCatalog) {
-          const isAnimeShow = Array.isArray(details.genres) && details.genres.some((g) => Number(g.id) === 16);
-          const epNum = Number(details.next_episode_to_air?.episode_number || details.last_episode_to_air?.episode_number || 0);
-          const isLongDaily = !isAnimeShow && (epNum >= 35 || Number(details.number_of_episodes || 0) >= 150);
-          return { ...finalMeta, _todayRank: isLongDaily ? 1 : 0 };
+          // A failed season lookup says nothing about today: keep what TMDB listed.
+          if (!itemHealth.failed && !isTodayCatalogLabel(status.label, status.pillColor || status.textColor)) return null;
+          return { ...finalMeta, _todayRank: getTodayCatalogRank(details) };
         }
         return finalMeta;
       }, mapperHealth);
@@ -1700,7 +1759,7 @@ const nuvioOriginal = {
         metas = metas.map(({ _todayRank, ...clean }) => clean);
       }
       const majorityFailed = items.length > 0 && (failedItemsCount > Math.floor(items.length / 2) || (metas.length === 0 && failedItemsCount > 0));
-      if (health.failed || majorityFailed) return degradedCatalog(cache, cacheKey, headers, metas);
+      if (health.failed || majorityFailed) return degraded(metas);
       const partialDegraded = Boolean(failedItemsCount > 0 || mapperHealth.failed || health.awardsDegraded);
       if (partialDegraded) shortestItemTtl = Math.min(shortestItemTtl, cfg.ttlDynamic);
       const isDynamicCatalog = hasDynamicEarlyCandidate || partialDegraded || isTodayCatalog;
@@ -1718,12 +1777,14 @@ const nuvioOriginal = {
         "Cache-Control": `public, max-age=${cacheMaxAge}`,
         "X-Nuvio-Dynamic": isDynamicCatalog ? "1" : "0",
         "X-Nuvio-Source": "live-tmdb",
+        "X-Nuvio-Count": String(metas.length),
         ...(failedItemsCount > 0 || mapperHealth.failed ? { "X-Nuvio-Degraded": "partial" } : {})
       };
       const response = new Response(responseJsonBody, { headers: cacheHeaders });
 
       if (partialDegraded) cacheLater(ctx, cache, cacheKey, new Response(responseJsonBody, { headers: cacheHeaders }));
-      else storeGood(ctx, cache, cacheKey, responseJsonBody, cacheHeaders, cacheMaxAge);
+      else storeGood(ctx, cache, cacheKey, lastGoodKey, responseJsonBody, cacheHeaders, cacheMaxAge);
+      rememberNextPage(metas.length);
       return clientResponse(response, isDynamicCatalog, false);
     }
 
@@ -1960,11 +2021,6 @@ async function getTmdbAwardsDatabase(apiKey, cache, ctx, workerOrigin, env = nul
     otherAwardsSet: new Set(),
     degraded: true
   };
-}
-
-async function getPrebuiltCatalogsBundle(env, cache, workerOrigin, ctx) {
-  const snap = await resolveConsistentSnapshot(env, cache, ctx, { onRollback: (r) => { telemetry.snapshotFallbackCount += 1; telemetry.lastRollbackReason = r; }, onGenerationMismatch: () => { telemetry.generationMismatchCount += 1; } });
-  return snap?.prebuilt || null;
 }
 
 function readPosterStateBundle(env, cache, ctx = null) {

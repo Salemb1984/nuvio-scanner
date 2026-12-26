@@ -10,7 +10,6 @@ import {
   normalizeTvMazeEpisodes,
   shouldRescueEpisodesWithTvMaze,
   scoreTvMazeShowCandidate,
-  isTvMazeRescueBetter,
   fetchTvMazeSeriesVideos
 } from "../src/shared/tvmaze-client.mjs";
 
@@ -243,7 +242,6 @@ test("fetchTvMazeSeriesVideos caps alternative-title search at 3 queries, retrie
   assert.equal(searchQueries.length, 3);
   assert.equal(epAttempts, 2);
   assert.equal(sleptMs, 1000);
-  assert.equal(isTvMazeRescueBetter(result.videos, [{ season: 1, episode: 1 }]), true);
   resetTvMazeCircuitBreaker();
 });
 

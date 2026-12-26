@@ -9,7 +9,6 @@ import {
   deriveTimeAwareEpisodePresentation,
   reconcileSeriesPosterState,
   applyUnifiedPosterStateToLive,
-  shouldPersistPosterStateDoc,
   validatePosterStateBundle,
   appendPosterHistoryEvent
 } from "../src/shared/poster-state.mjs";
@@ -83,8 +82,6 @@ test("v9.4.21: 72h validity with 12h periodic refresh, outage vs natural expiry,
     generatedAt: "2026-12-25T00:00:00.000Z", updatedAt: "2026-12-25T00:00:00.000Z", entries: {}
   };
 
-  assert.equal(shouldPersistPosterStateDoc(prevDoc, false, t0 + 6 * 3600 * 1000).persist, false);
-  assert.equal(shouldPersistPosterStateDoc(prevDoc, false, t0 + 13 * 3600 * 1000).persist, true);
   assert.equal(validatePosterStateBundle(prevDoc, t0 + 60 * 3600 * 1000), true);
   assert.equal(validatePosterStateBundle(prevDoc, t0 + 75 * 3600 * 1000), false);
 
@@ -118,6 +115,6 @@ test("v9.4.21: 72h validity with 12h periodic refresh, outage vs natural expiry,
   const hashPasses = [...wSrc.matchAll(/(status\.stateHash|row\.stateHash)/g)].length;
   assert.ok(bannerCalls >= 6 && hashPasses >= 6);
   assert.ok(((wSrc.includes("_posterStateInflight") || wSrc.includes("snapshot-store.mjs")) || wSrc.includes("snapshot-store.mjs")) && wSrc.includes("resolveTodayAnchorAndFloor"));
-  assert.ok(sSrc.includes("shouldPersistPosterStateDoc") && sSrc.includes("POSTER_HISTORY_KV_KEY") && sSrc.includes("resolveTodayAnchorAndFloor"));
+  assert.ok(sSrc.includes("POSTER_HISTORY_KV_KEY") && sSrc.includes("resolveTodayAnchorAndFloor"));
   assert.ok(POSTER_HISTORY_KV_KEY.includes("poster_history"));
 });

@@ -1,4 +1,4 @@
-export const DEFAULT_BACKUP_FRESH_MS = 50 * 60 * 1000;
+export const DEFAULT_BACKUP_FRESH_MS = 40 * 60 * 1000;
 
 export function getHeartbeatTimestampMs(heartbeat) {
   if (!heartbeat || typeof heartbeat !== "object") return null;

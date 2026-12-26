@@ -145,5 +145,5 @@ test("v9.4.21: corrupt today anchor below floor rejected, per-series verifiedAt,
   const wSrc = fs.readFileSync("worker.js", "utf8");
   const sSrc = fs.readFileSync("scanner.mjs", "utf8");
   assert.ok(wSrc.includes("getExpectedSeasonEpisodeCount"));
-  assert.ok(sSrc.includes("getExpectedSeasonEpisodeCount") && sSrc.includes("canPersistPosterStateEntries") && sSrc.includes("prunePosterHistoryEntries"));
+  assert.ok(sSrc.includes("getExpectedSeasonEpisodeCount") && sSrc.includes("evaluateMassDropTransition") && sSrc.includes("prunePosterHistoryEntries"));
 });

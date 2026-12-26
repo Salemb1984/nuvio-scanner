@@ -42,9 +42,13 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run synced AIOStreams diagnostic (v9.4.22)
+      - name: Run synced AIOStreams diagnostic (v9.4.23)
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           AIOSTREAMS_URL: ${{ secrets.AIOSTREAMS_URL }}
+          MEDIA_TYPE: ${{ inputs.media_type }}
+          CONTENT_ID: ${{ inputs.content_id }}
+          SEASON: ${{ inputs.season }}
+          EPISODE: ${{ inputs.episode }}
         run: |
-          node scripts/aio-check.mjs "${{ inputs.media_type }}" "${{ inputs.content_id }}" "${{ inputs.season }}" "${{ inputs.episode }}"
+          node scripts/aio-check.mjs "$MEDIA_TYPE" "$CONTENT_ID" "$SEASON" "$EPISODE"
