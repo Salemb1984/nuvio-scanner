@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { POSTER_JPEG } from "./helpers/poster-jpeg.mjs";
 import fs from "node:fs";
 import worker from "../worker.js";
 import {
@@ -109,6 +110,7 @@ test("Home + Search + Details + Standalone Poster stay 100% synced across Gen A-
 
   globalThis.fetch = async (url) => {
     const u = String(url);
+    if (u.includes("image.tmdb.org")) return new Response(POSTER_JPEG, { headers: { "Content-Type": "image/jpeg" } });
     if (u.includes("/search/") || u.includes("/trending/") || u.includes("/discover/")) {
       return new Response(JSON.stringify({ results: [{ id: 99901, media_type: "tv", name: "Test Drama", poster_path: "/poster123.jpg", first_air_date: "2026-01-01", vote_average: 8.2, original_language: "en", genre_ids: [18] }] }), { status: 200, headers: { "Content-Type": "application/json" } });
     }
@@ -135,7 +137,7 @@ test("Home + Search + Details + Standalone Poster stay 100% synced across Gen A-
     assert.ok(hA.metas[0].poster.includes("v=aaaa1111"));
     assert.ok(sA.metas[0].poster.includes("v=aaaa1111"));
     assert.ok(mA.meta.poster.includes("v=aaaa1111"));
-    assert.ok((pA.headers.get("Location") || "").includes("v=aaaa1111"));
+    assert.ok((pA.headers.get("Content-Location") || "").includes("v=aaaa1111"));
     assert.ok([...mockCaches.store.keys()].some((k) => k.includes("/__list-items-v1/")));
 
     kv.set(SNAPSHOT_POINTER_KV_KEY, { schema: POSTER_STATE_SCHEMA_VERSION, activeSlot: "b", previousSlot: "a", generationId: genB, previousGenerationId: genA, updatedAt: nowIso });
@@ -151,7 +153,7 @@ test("Home + Search + Details + Standalone Poster stay 100% synced across Gen A-
     assert.ok(sB.metas[0].poster.includes("v=bbbb2222"));
     assert.ok(sB.metas[0].description.startsWith("جديد ح17-18"));
     assert.ok(mB.meta.poster.includes("v=bbbb2222"));
-    assert.ok((pB.headers.get("Location") || "").includes("v=bbbb2222"));
+    assert.ok((pB.headers.get("Content-Location") || "").includes("v=bbbb2222"));
 
     const origDate = globalThis.Date;
     let fakeNowMs = Date.parse("2026-12-25T20:59:00.000Z");

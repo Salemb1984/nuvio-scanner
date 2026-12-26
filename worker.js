@@ -63,6 +63,7 @@ import {
   KART,
   buildCinematicTopBanner,
   serveArt,
+  serveLivePoster,
   kRoute,
   kURL,
   kPhoto,
@@ -1451,7 +1452,12 @@ const nuvioOriginal = {
       }
 
       const posterTodayStr = releaseDay(new Date());
-    const posterSnap = versionParam ? null : await resolveConsistentSnapshot(env, cache, ctx);
+    const posterSnap = versionParam ? null : (await resolveSnapshotWithLedger(env, cache, ctx, workerOrigin)).snap;
+    // A title on Home already has its poster in the snapshot: same badge, and no request to TMDB.
+    const publishedRow = findPrebuiltRow(posterSnap?.prebuilt, cleanType, cleanId);
+    if (publishedRow?.posterPath) {
+      return new Response(null, { status: 302, headers: { "Location": renderPrebuiltMeta(publishedRow, workerOrigin, env, posterSnap.prebuilt.day || null, posterTodayStr).poster } });
+    }
     const effectivePosterVersion = versionParam ? String(versionParam) : ("gen:" + String(posterSnap?.generationId || "live") + ":" + posterTodayStr);
     const cachedPoster = await getCachedPosterUrl(cache, workerOrigin, cleanType, cleanId, effectivePosterVersion);
       if (cachedPoster && cachedPoster.posterUrl) {
@@ -1490,7 +1496,8 @@ const nuvioOriginal = {
         headers: {
           "Location": resolved.posterUrl,
           "Access-Control-Allow-Origin": "*",
-          "Cache-Control": `public, max-age=${posterTtl}`
+          "Cache-Control": `public, max-age=${posterTtl}`,
+          ...(resolved.degraded ? { "X-Nuvio-Degraded": "poster" } : {})
         }
       });
     }
@@ -2128,6 +2135,14 @@ async function resolveSnapshotWithLedger(env, cache, ctx, workerOrigin, callback
 
 function readPosterStateBundle(env, cache, ctx = null) {
   return readPosterStateFromSnapshot(env, cache, ctx, () => { telemetry.snapshotFallbackCount += 1; });
+}
+
+function findPrebuiltRow(prebuilt, mediaType, contentId) {
+  for (const rows of Object.values(prebuilt?.catalogs || {})) {
+    const row = Array.isArray(rows) ? rows.find((r) => r?.type === mediaType && r.id === contentId) : null;
+    if (row) return row;
+  }
+  return null;
 }
 
 function renderPrebuiltMeta(row, workerOrigin, env, bundleDay = null, todayStr = null) {
@@ -2898,6 +2913,11 @@ export async function handleRequest(request, env, ctx) {
     }
     const input=forced?new Request(u.href,{method:request.method,headers:request.headers}):request;
     const result=await nuvioOriginal.fetch(input,env,ctx);
+    if (/^\/poster(?:\/|$)/.test(path) && result.status === 302) {
+      return serveLivePoster(request, result.headers.get("Location"), {
+        mode, env: posterEnv, ctx, origin: getRuntimeConfig(env, u.origin).workerOrigin, isDegraded: result.headers.has("X-Nuvio-Degraded")
+      });
+    }
     const media=/^\/(?:catalog|meta|poster)(?:\/|$)/.test(path);
     if(!media&&!KART.test(path))return result;
     const headers=new Headers(result.headers);
