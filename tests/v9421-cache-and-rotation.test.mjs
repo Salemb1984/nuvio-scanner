@@ -45,7 +45,7 @@ function makeSeriesSlot(slot, genId, day, nowIso, label, hash, epEnd = 16, airDa
   ];
 }
 
-test("v9.4.21 #1 & #4: scanner.mjs wires consistentSnap, 3-cycle A->B->A->B rotation works, and failed recovery write keeps healthy A intact", async () => {
+test("scanner.mjs wires consistentSnap, 3-cycle A->B->A->B rotation works, and failed recovery write keeps healthy A intact", async () => {
   const scannerSrc = fs.readFileSync("scanner.mjs", "utf8");
   assert.match(scannerSrc, /_lastPosterStateSync\s*=\s*\{[\s\S]{0,160}\bconsistentSnap\b/);
   const workerSrc = fs.readFileSync("worker.js", "utf8");
@@ -90,7 +90,7 @@ test("v9.4.21 #1 & #4: scanner.mjs wires consistentSnap, 3-cycle A->B->A->B rota
   assert.equal(classifyServingHealth(afterFail).servingHealthy, true);
 });
 
-test("v9.4.21 #2 & #3: Home + Search + Details + Standalone Poster stay 100% synced across Gen A->B AND Riyadh midnight (23:59->00:01) WITHOUT clearing cache", async () => {
+test("Home + Search + Details + Standalone Poster stay 100% synced across Gen A->B AND Riyadh midnight (23:59->00:01) WITHOUT clearing cache", async () => {
   resetSnapshotStoreCache();
   const prevCaches = globalThis.caches, origFetch = globalThis.fetch;
   const mockCaches = makeMockCaches();
