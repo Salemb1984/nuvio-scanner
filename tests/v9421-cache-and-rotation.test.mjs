@@ -136,7 +136,7 @@ test("Home + Search + Details + Standalone Poster stay 100% synced across Gen A-
     assert.ok(sA.metas[0].poster.includes("v=aaaa1111"));
     assert.ok(mA.meta.poster.includes("v=aaaa1111"));
     assert.ok((pA.headers.get("Location") || "").includes("v=aaaa1111"));
-    assert.ok([...mockCaches.store.keys()].some((k) => k.includes("__item-meta-v7")));
+    assert.ok([...mockCaches.store.keys()].some((k) => k.includes("/__list-items-v1/")));
 
     kv.set(SNAPSHOT_POINTER_KV_KEY, { schema: POSTER_STATE_SCHEMA_VERSION, activeSlot: "b", previousSlot: "a", generationId: genB, previousGenerationId: genA, updatedAt: nowIso });
     const c2 = makeCtx();
@@ -244,16 +244,17 @@ test("live episode survives different search keys, a lagging generation, and a l
     const first = await search("Drama");
     assert.match(first.description, /اليوم ح20/);
     const coldReads = detailsReads;
-    const second = await search("Test");
+    for (const k of [...mockCaches.store.keys()]) if (k.includes("/__catalog-cache-")) mockCaches.store.delete(k);
+    const second = await search("Drama");
     assert.equal(second.poster, first.poster);
     assert.equal(second.description, first.description);
     assert.equal(detailsReads, coldReads);
     kv.set(SNAPSHOT_POINTER_KV_KEY, {schema: 1, activeSlot: "b", generationId: genB, updatedAt: nowIso});
-    assert.equal((await search("Third")).poster, first.poster);
+    assert.equal((await search("Drama")).poster, first.poster);
     const genC = buildGenerationId(new Date(), "syncC");
     for (const [k,v] of makeSeriesSlot("a", genC, day, nowIso, "اليوم ح21-22", "cccc3333", 22, day)) kv.set(k,v);
     kv.set(SNAPSHOT_POINTER_KV_KEY, {schema: 1, activeSlot: "a", generationId: genC, updatedAt: nowIso});
-    const advanced = await search("Fourth");
+    const advanced = await search("Drama");
     assert.match(advanced.description, /اليوم ح21-22/);
     assert.match(advanced.poster, /v=cccc3333/);
     const ctx = makeCtx();
@@ -268,15 +269,16 @@ test("live episode survives different search keys, a lagging generation, and a l
     assert.equal(metrics.responseConsistent, true);
     assert.equal(metrics.posterHashMismatchCount, 0);
 
-    const key = [...mockCaches.store.keys()].find(k => k.includes("/__item-meta-v7/") && k.endsWith("/99901"));
+    const key = [...mockCaches.store.keys()].find(k => k.includes("/__list-items-v1/") && k.includes("search=Drama"));
     assert.ok(key);
-    for (const [term, cachedGenerationId, cachedDay, expiresAt] of [
-      ["OlderGeneration", genB, day, Date.now() + 60000],
-      ["Yesterday", genC, yday, Date.now() + 60000],
-      ["Expired", genC, day, Date.now() - 1]
+    for (const [cachedGenerationId, cachedDay, expiresAt] of [
+      [genB, day, Date.now() + 60000],
+      [genC, yday, Date.now() + 60000],
+      [genC, day, Date.now() - 1]
     ]) {
-      mockCaches.store.set(key, Response.json({ skip: true, cachedGenerationId, cachedDay, expiresAt }));
-      assert.match((await search(term)).description, /اليوم ح21-22/);
+      for (const k of [...mockCaches.store.keys()]) if (k.includes("/__catalog-cache-")) mockCaches.store.delete(k);
+      mockCaches.store.set(key, Response.json({ items: { 99901: { skip: true, cachedGenerationId, cachedDay, expiresAt } }, seasons: {} }));
+      assert.match((await search("Drama")).description, /اليوم ح21-22/);
     }
   } finally {
     globalThis.fetch = origFetch;

@@ -84,6 +84,7 @@ function runScanner(scenario) {
 }
 
 const SEARCH = "/catalog/series/tv-search/search=abc.json";
+const evictPages = (w) => { for (const k of [...w.store.keys()]) if (k.includes("/__catalog-cache-")) w.store.delete(k); };
 
 test("fix 1: the last-good catalog and meta survive a TMDB outage after a new generation is published", async () => {
   await withWorld(async (w) => {
@@ -228,7 +229,8 @@ test("a central entry without a hash neither regresses the badge nor disables th
     w.details = airingToday;
     const first = await w.get(SEARCH);
     w.calls.length = 0;
-    const second = await w.get("/catalog/series/tv-search/search=other.json");
+    evictPages(w);
+    const second = await w.get(SEARCH);
     assert.deepEqual(second.body.metas, first.body.metas);
     assert.equal(w.calls.length, 1);
   });
@@ -250,11 +252,12 @@ test("telemetry: rollback reason resets to null, and a wrong cached hash is actu
     w.details = airingToday;
     await w.get(SEARCH);
     const before = (await status()).posterHashMismatchCount;
-    const key = [...w.store.keys()].find((k) => k.includes("/__item-meta-v7/"));
+    const key = [...w.store.keys()].find((k) => k.includes("/__list-items-v1/"));
     const entry = await w.store.get(key).clone().json();
-    entry.baseStatus.stateHash = "deadbeef";
+    Object.values(entry.items)[0].baseStatus.stateHash = "deadbeef";
     w.store.set(key, json(entry));
-    await w.get("/catalog/series/tv-search/search=other.json");
+    evictPages(w);
+    await w.get(SEARCH);
     assert.equal((await status()).posterHashMismatchCount, before + 1);
   });
 });
