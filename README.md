@@ -9,6 +9,8 @@
 * `src/shared/calendar.mjs` — التقويم اليومي بتوقيت الرياض (UTC+3)، تقويم الأفلام، والوصف العربي.
 * `src/shared/kv-schema.mjs` — التحقق الصريح من سلامة بيانات KV عند القراءة.
 * `src/worker/episode-ledger.mjs` — سجل الحلقات المكتشفة بعد آخر نشر، لتوحيد رقم الحلقة بين الرئيسية والبحث والتفاصيل.
+* `src/worker/subrequest-budget.mjs` — عدّاد طلبات Cloudflare لكل قائمة (حد الخطة المجانية 50).
+* `src/worker/list-items-cache.mjs` — ملف واحد محفوظ لأعمال كل صفحة في القوائم.
 * `src/poster-engine.mjs` — محرّك البوسترات المحلي المعزول (SVG للتلفزيون + JPEG للآيباد).
 * `scripts/aio-check.mjs` — أداة الفحص اليدوي المستوردة مباشرة من `scanner.mjs`.
 * `tests/` — اختبارات آلية مدمجة (`node --test`) بدون مكتبات خارجية.
