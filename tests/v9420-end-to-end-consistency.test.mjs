@@ -189,6 +189,7 @@ test("v9.4.21 E2E #9, #10 & #12: /debug/sync matches production kURL (/p11/), Ho
     assert.ok(jpegPath.url.includes("/p11/"));
     assert.equal(jpegPath.status, "verified");
     assert.equal(syncRep.verificationLevel, "partial");
+    assert.notEqual(syncRep.responseConsistent, true);
     assert.equal(syncRep.paths.find((p) => p.route === "meta_details").status, "inferred");
 
     // #12: 20-series live search catalog -> pointer read ONLY ONCE (<=3 KV reads total)

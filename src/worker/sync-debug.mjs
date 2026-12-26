@@ -99,7 +99,7 @@ export async function buildSyncDiagnosticReport({
       snapshot: { consistent: Boolean(snap?.consistent), source: snap?.source || "none", slot: snap?.slot || null, generationId: genId, rollbackReason: snap?.rollbackReason || null },
       verificationLevel: hasInferred ? "partial" : "full",
       snapshotConsistent: Boolean(snap?.consistent !== false),
-      responseConsistent: Boolean(snap?.consistent !== false && !hasFailure),
+      responseConsistent: hasFailure || snap?.consistent === false ? false : (hasInferred || !snap?.consistent ? null : true),
       allPathsSynced: Boolean(snap?.consistent !== false && !hasFailure),
       allVerifiedSynced: Boolean(snap?.consistent !== false && !hasFailure && !hasInferred),
       paths

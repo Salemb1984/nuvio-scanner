@@ -25,7 +25,7 @@ function makeMockKv(initial = {}) {
 
 const mockCtx = { waitUntil() {} };
 
-test("GET /manifest.json returns valid v9.4.21 manifest with Early Releases catalogs", async () => {
+test("GET /manifest.json returns valid v9.4.22 manifest with Early Releases catalogs", async () => {
   const req = new Request("https://nuvio-s.example/manifest.json", {
     headers: { "User-Agent": "iPad" }
   });
@@ -75,6 +75,7 @@ test("/status enforces STATUS_KEY authentication", async () => {
   const body = await okRes.json();
   assert.equal(body.version, ADDON_VERSION);
   assert.ok(body.diagnostics);
+  assert.equal(body.persistentMetrics.responseConsistent, null);
 });
 
 test("Prebuilt KV catalog fast-path serves iPad JPEG URLs & Arabic overview with zero TMDB calls", async () => {

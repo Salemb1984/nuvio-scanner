@@ -11,7 +11,18 @@ import {
 } from "../src/shared/snapshot-sync.mjs";
 import { resetSnapshotStoreCache } from "../src/worker/snapshot-store.mjs";
 
-const decodePosterLabel = (u) => { const m = String(u || "").match(/\/p11\/[^/]+\/[^/]+\/([^/]+)\//); return m ? Buffer.from(m[1], "base64url").toString("utf8") : decodePosterLabel(String(u || "")); };
+function decodePosterLabel(u) {
+  const path = new URL(String(u || ""), "https://test.invalid").pathname;
+  const jpeg = path.match(/^\/p11\/[^/]+\/[^/]+\/([^/]+)\//);
+  if (jpeg) return Buffer.from(jpeg[1], "base64url").toString("utf8");
+  const svg = path.match(/^\/art[123]\/[^/]+\/[^/]+\/([^/]+)\.svg$/);
+  return svg ? decodeURIComponent(svg[1]) : null;
+}
+
+test("poster label decoder handles SVG and unbadged posters", () => {
+  assert.equal(decodePosterLabel("/art3/342/abc/" + encodeURIComponent("اليوم ح20") + ".svg?v=123"), "اليوم ح20");
+  assert.equal(decodePosterLabel("/poster.jpg"), null);
+});
 const riyadhDay = (ms = Date.now()) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Riyadh" }).format(new Date(ms));
 
 function makeMockCaches() {
@@ -182,4 +193,94 @@ test("v9.4.21 #2 & #3: Home + Search + Details + Standalone Poster stay 100% syn
       assert.ok(decodePosterLabel(m00.meta.poster).includes("جديد ح15-16"));
     } finally { globalThis.Date = origDate; }
   } finally { globalThis.fetch = origFetch; globalThis.caches = prevCaches; }
+});
+
+test("live episode survives different search keys, a lagging generation, and a later central advance", async () => {
+  resetSnapshotStoreCache();
+  const prevCaches = globalThis.caches, origFetch = globalThis.fetch;
+  const mockCaches = makeMockCaches();
+  globalThis.caches = mockCaches;
+
+  const day = riyadhDay(), yday = riyadhDay(Date.now() - 86400000), nowIso = new Date().toISOString();
+  const genA = buildGenerationId(new Date(), "syncA"), genB = buildGenerationId(new Date(), "syncB");
+  const kv = new Map([
+    [SNAPSHOT_POINTER_KV_KEY, { schema: POSTER_STATE_SCHEMA_VERSION, activeSlot: "a", previousSlot: null, generationId: genA, updatedAt: nowIso }],
+    ...makeSeriesSlot("a", genA, day, nowIso, "جديد ح15-16", "aaaa1111", 16, yday),
+    ...makeSeriesSlot("b", genB, day, nowIso, "جديد ح17-18", "bbbb2222", 18, yday)
+  ]);
+  const env = { TMDB_API_KEY: "test-key", EARLY_KV: { async get(k) { return kv.has(k) ? structuredClone(kv.get(k)) : null; } } };
+  const makeCtx = () => { const p = []; return { waitUntil(x) { p.push(x); }, flush: () => Promise.allSettled(p) }; };
+  let mockAirDate = day;
+  let detailsReads = 0;
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("/search/") || u.includes("/trending/") || u.includes("/discover/")) {
+      return new Response(JSON.stringify({ results: [{ id: 99901, media_type: "tv", name: "Test Drama", poster_path: "/poster123.jpg", first_air_date: "2026-01-01", vote_average: 8.2, original_language: "en", genre_ids: [18] }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (u.includes("/season/")) {
+      return new Response(JSON.stringify({ episodes: [{ episode_number: 19, air_date: mockAirDate }, { episode_number: 20, air_date: mockAirDate }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    detailsReads++;
+    return new Response(JSON.stringify({
+      id: 99901, name: "Test Drama", status: "Returning Series", poster_path: "/poster123.jpg",
+      first_air_date: "2026-01-01", vote_average: 8.2, original_language: "en", genres: [{ id: 18, name: "Drama" }],
+      external_ids: { imdb_id: "tt1234567" }, last_episode_to_air: { season_number: 1, episode_number: 20, air_date: mockAirDate },
+      seasons: [{ season_number: 1, episode_count: 30 }]
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+
+  const search = async term => {
+    const ctx = makeCtx();
+    const res = await worker.fetch(new Request("https://nuvio-s.workers.dev/catalog/series/tv-trending/search=" + term + ".json"), env, ctx);
+    await ctx.flush();
+    assert.equal(res.status, 200);
+    const item = (await res.json()).metas[0];
+    assert.equal(item.id, "tt1234567");
+    return item;
+  };
+  try {
+    const first = await search("Drama");
+    assert.match(first.description, /اليوم ح20/);
+    const coldReads = detailsReads;
+    const second = await search("Test");
+    assert.equal(second.poster, first.poster);
+    assert.equal(second.description, first.description);
+    assert.equal(detailsReads, coldReads);
+    kv.set(SNAPSHOT_POINTER_KV_KEY, {schema: 1, activeSlot: "b", generationId: genB, updatedAt: nowIso});
+    assert.equal((await search("Third")).poster, first.poster);
+    const genC = buildGenerationId(new Date(), "syncC");
+    for (const [k,v] of makeSeriesSlot("a", genC, day, nowIso, "اليوم ح21-22", "cccc3333", 22, day)) kv.set(k,v);
+    kv.set(SNAPSHOT_POINTER_KV_KEY, {schema: 1, activeSlot: "a", generationId: genC, updatedAt: nowIso});
+    const advanced = await search("Fourth");
+    assert.match(advanced.description, /اليوم ح21-22/);
+    assert.match(advanced.poster, /v=cccc3333/);
+    const ctx = makeCtx();
+    const status = await worker.fetch(new Request("https://nuvio-s.workers.dev/status", {
+      headers: { "X-Status-Key": "local-test" }
+    }), { ...env, STATUS_KEY: "local-test" }, ctx);
+    await ctx.flush();
+    assert.equal(status.status, 200);
+    const metrics = (await status.json()).persistentMetrics;
+    assert.ok(metrics.itemPosterChecks >= 2);
+    assert.ok(metrics.staleItemCount >= 2);
+    assert.equal(metrics.responseConsistent, true);
+    assert.equal(metrics.posterHashMismatchCount, 0);
+
+    const key = [...mockCaches.store.keys()].find(k => k.includes("/__item-meta-v7/") && k.endsWith("/99901"));
+    assert.ok(key);
+    for (const [term, cachedGenerationId, cachedDay, expiresAt] of [
+      ["OlderGeneration", genB, day, Date.now() + 60000],
+      ["Yesterday", genC, yday, Date.now() + 60000],
+      ["Expired", genC, day, Date.now() - 1]
+    ]) {
+      mockCaches.store.set(key, Response.json({ skip: true, cachedGenerationId, cachedDay, expiresAt }));
+      assert.match((await search(term)).description, /اليوم ح21-22/);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.caches = prevCaches;
+    resetSnapshotStoreCache();
+  }
 });
