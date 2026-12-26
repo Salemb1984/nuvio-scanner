@@ -125,23 +125,27 @@ function getTelemetrySnapshot() {
     recentEvents: [...telemetry.recentEvents]
   };
 }
-function warnOnce(code) {
+// The runtime's own words, without anything that could carry an address or a key.
+function safeErrorText(err) {
+  return String(err?.message || "").replace(/\b[a-z]+:\/\/\S+/gi, "[url]").replace(/\b[\w-]*(?:key|token|secret|authorization)\b\s*[=:]\s*\S+/gi, "[redacted]").slice(0, 200);
+}
+function warnOnce(code, err = null) {
   const now = Date.now();
   if (now - (logTimes.get(code) || 0) < 60000) return;
   logTimes.set(code, now);
-  console.warn("[Nuvio] " + code);
+  console.warn("[Nuvio] " + code + (err ? ": " + safeErrorText(err) : ""));
 }
-function fault(health, code) {
+function fault(health, code, err = null) {
   if (health) health.failed = true;
-  warnOnce(code);
+  warnOnce(code, err);
 }
 async function safeCacheMatch(cache, key) {
   if (!cache) return null;
-  try { return await cache.match(key); } catch { warnOnce("cache-read"); return null; }
+  try { return await cache.match(key); } catch (e) { warnOnce("cache-read", e); return null; }
 }
 function cacheLater(ctx, cache, key, response) {
   if (!cache) return;
-  const work = Promise.resolve().then(() => cache.put(key, response)).catch(() => warnOnce("cache-write"));
+  const work = Promise.resolve().then(() => cache.put(key, response)).catch((e) => warnOnce("cache-write", e));
   if (ctx?.waitUntil) ctx?.waitUntil?.(work);
 }
 // Last-good copies live under a stable key: no generation, day or version in it, otherwise
@@ -396,7 +400,7 @@ async function fetchTmdbJsonSafe(url, cacheTtl = 3600, timeoutMs = 4500, retries
         await new Promise((r) => setTimeout(r, 250));
         continue;
       }
-      fault(health, "tmdb-network-or-json");
+      fault(health, "tmdb-network-or-json", e);
       return null;
     }
   }
@@ -413,7 +417,7 @@ async function mapWithConcurrencyLimit(items, limit, asyncMapper, health = null)
       try {
         results[current] = await asyncMapper(items[current], current);
       } catch (e) {
-        fault(health, "mapper-failure");
+        fault(health, "mapper-failure", e);
         results[current] = null;
       }
     }
@@ -510,7 +514,7 @@ async function getCachedResolvedItem(cache, workerOrigin, mediaType, tmdbId) {
       const entry = await match.json();
       if (entry?.expiresAt > Date.now()) return entry;
     }
-  } catch (e) { warnOnce("cache-read"); }
+  } catch (e) { warnOnce("cache-read", e); }
   return null;
 }
 
@@ -525,7 +529,7 @@ async function setCachedResolvedItem(cache, workerOrigin, mediaType, tmdbId, pay
       }
     });
     await cache.put(req, resp);
-  } catch (e) { warnOnce("cache-write"); }
+  } catch (e) { warnOnce("cache-write", e); }
 }
 
 async function getCachedPosterUrl(cache, workerOrigin, mediaType, cleanId, versionParam = "") {
@@ -535,7 +539,7 @@ async function getCachedPosterUrl(cache, workerOrigin, mediaType, cleanId, versi
     const req = new Request(`${workerOrigin}/__poster-cache-v5/${ADDON_VERSION}/${mediaType}/${encodeURIComponent(cleanId)}/${vKey}`);
     const match = await cache.match(req);
     if (match) return await match.json();
-  } catch (e) { warnOnce("cache-read"); }
+  } catch (e) { warnOnce("cache-read", e); }
   return null;
 }
 
@@ -551,7 +555,7 @@ async function setCachedPosterUrl(cache, workerOrigin, mediaType, cleanId, versi
       }
     });
     await cache.put(req, resp);
-  } catch (e) { warnOnce("cache-write"); }
+  } catch (e) { warnOnce("cache-write", e); }
 }
 
 
@@ -2752,7 +2756,8 @@ export default {
         requestId,
         method: request?.method || "UNKNOWN",
         path: safePath,
-        error: err?.name || "UNKNOWN"
+        error: err?.name || "UNKNOWN",
+        message: safeErrorText(err)
       }));
       return new Response(
         JSON.stringify({ error: "Temporary service error", requestId }),

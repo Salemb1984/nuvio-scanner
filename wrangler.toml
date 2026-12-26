@@ -10,5 +10,10 @@ compatibility_date = "2026-12-01"
 binding = "EARLY_KV"
 id = "REPLACE_WITH_CF_KV_NAMESPACE_ID"
 
+# سجلات الخادم في لوحة Cloudflare. بدون هذا القسم يوقفها كل نشر.
+[observability]
+enabled = true
+head_sampling_rate = 1
+
 [triggers]
 crons = ["*/30 * * * *"]
