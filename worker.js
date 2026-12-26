@@ -796,6 +796,19 @@ async function buildTmdbSeriesVideosList(details, baseContentId, apiKey, seasonS
   return videos;
 }
 
+// Nuvio falls back to meta.poster, badge included, for any season without its own poster.
+// Every season therefore gets a plain TMDB image: its own, else the unbadged series poster.
+function buildSeasonPosters(details, videos) {
+  const ownPoster = new Map((details.seasons || []).map((s) => [Number(s.season_number), s.poster_path]));
+  const seasons = new Set([...ownPoster.keys(), ...videos.map((v) => Number(v.season))]);
+  const posters = {};
+  for (const season of seasons) {
+    const posterPath = ownPoster.get(season) || details.poster_path;
+    if (Number.isInteger(season) && season >= 0 && posterPath) posters[season] = `https://image.tmdb.org/t/p/w342${posterPath}`;
+  }
+  return posters;
+}
+
 function extractBestLogoUrl(details) {
   const logos = details?.images?.logos;
   if (!Array.isArray(logos) || logos.length === 0) return undefined;
@@ -1336,7 +1349,7 @@ const nuvioOriginal = {
         links: buildMetaLinks(mediaType, resolvedImdbId, imdbRating, genres, cast, director),
         ...(isMovie
           ? { behaviorHints: { defaultVideoId: effectiveContentId } }
-          : { videos })
+          : { videos, app_extras: { seasonPosters: buildSeasonPosters(details, videos) } })
       };
 
       const isEndedSeries = !isMovie && (details.status === "Ended" || details.status === "Canceled");
