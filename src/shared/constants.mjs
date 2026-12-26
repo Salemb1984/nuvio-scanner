@@ -3,12 +3,12 @@
  * Used by both Cloudflare Worker (worker.js) and External Scanner (scanner.mjs).
  */
 
-export const ADDON_VERSION = "9.4.24";
-export const RENDER_VERSION = "9.4.24";
+export const ADDON_VERSION = "9.4.25";
+export const RENDER_VERSION = "9.4.25";
 // Identifies the drawing itself. Raise it only when a badge looks different: every other release
 // must keep the posters that are already drawn.
 export const POSTER_ART_VERSION = "1";
-export const SCANNER_VERSION = "9.4.24";
+export const SCANNER_VERSION = "9.4.25";
 export const STATIC_ADDON_ID = "com.nuvio.ultimate.tmdb.pro";
 
 export const LOCK_NAMESPACE = "v-lock-kv-v1";
@@ -29,6 +29,9 @@ export const SERIES_LOCK_MAX_AGE_MS = SERIES_LOCK_TTL_SEC * 1000;
 
 export const MAX_FUTURE_DAYS_MOVIE = 120;
 export const MAX_FUTURE_DAYS_SERIES = 30;
+// Time from the start of a run after which the early-release search stops and publishing begins.
+// Normal search: about 200 s. GitHub stops the whole job after 15 minutes.
+export const SCAN_BUDGET_MS = 9 * 60 * 1000;
 export const PREBUILT_MAX_AGE_MS = 90 * 60 * 1000;
 
 export const ARABIC_MONTHS = [

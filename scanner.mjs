@@ -14,6 +14,7 @@ import {
   MOVIE_WINDOW,
   MOVIE_EARLY_TTL_SEC,
   SERIES_LOCK_TTL_SEC,
+  SCAN_BUDGET_MS,
   MAX_FUTURE_DAYS_MOVIE,
   MAX_FUTURE_DAYS_SERIES,
   EXCLUDED_INDIAN_LANGS,
@@ -128,6 +129,8 @@ const SCHEDULE_MAX_ITEMS = 2000;
 const SCHEDULE_RETENTION_MS = 7 * 86400000;
 const MAX_BACKLOG_PER_TYPE = 20;
 const HALF_HOUR_MS = 30 * 60000;
+// Movies are searched first and may use this share of the time, so series always get a turn.
+const MOVIE_SCAN_SHARE = 0.55;
 // One bounded KV document; only complete negative observations may defer a scan.
 const scanSchedule = new Map();
 let scheduleWritable = true;
@@ -245,6 +248,7 @@ const stats = {
   seriesPending: 0,
   seriesMissHeld: 0,
   processingErrors: 0,
+  scanCutShort: 0,
   seriesLockedEarly: 0,
   seriesUnchanged: 0,
   aioRequests: 0,
@@ -279,6 +283,10 @@ function sanitizeLogSnippet(text) {
 
 let aioPacerChain = Promise.resolve();
 let aioCooldownUntilMs = 0;
+// Once this moment passes no title is started, asked again or waited for. Titles without an answer
+// are deferred, which never touches their locks.
+let scanDeadlineMs = Infinity;
+const scanTimeLeftMs = () => scanDeadlineMs - Date.now();
 
 function waitForAioSlot() {
   const task = aioPacerChain.then(async () => {
@@ -405,11 +413,11 @@ async function kvDelete(fullKey) {
 
 // -------------------- Utility & Concurrency --------------------
 
-async function mapWithConcurrency(items, limit, fn) {
+async function mapWithConcurrency(items, limit, fn, shouldStop = () => false) {
   const results = new Array(items.length);
   let idx = 0;
   async function worker() {
-    while (idx < items.length) {
+    while (idx < items.length && !shouldStop()) {
       const current = idx++;
       try {
         results[current] = await fn(items[current], current);
@@ -423,6 +431,15 @@ async function mapWithConcurrency(items, limit, fn) {
   const count = Math.min(limit, items.length);
   await Promise.all(Array.from({ length: count }, () => worker()));
   return results;
+}
+
+// Searches until `deadlineMs`; whatever is left is counted and waits for the next run.
+async function scanUntil(deadlineMs, ids, fn) {
+  let started = 0;
+  scanDeadlineMs = deadlineMs;
+  await mapWithConcurrency(ids, CONCURRENCY, (id) => { started++; return fn(id); }, () => scanTimeLeftMs() <= 0);
+  scanDeadlineMs = Infinity;
+  stats.scanCutShort += ids.length - started;
 }
 
 async function fetchJsonSafe(url, timeoutMs = TMDB_TIMEOUT_MS, retries = 1) {
@@ -479,13 +496,17 @@ async function fetchAioStreams(mediaType, streamId) {
   let lastReason = "UNKNOWN";
 
   for (let attempt = 0; attempt <= MAX_AIO_RETRIES; attempt++) {
+    if (scanTimeLeftMs() > 0) await waitForAioSlot();
+    if (scanTimeLeftMs() <= 0) {
+      lastReason = "SCAN_TIME_UP";
+      break;
+    }
     if (attempt > 0) stats.aioRetries++;
-    await waitForAioSlot();
     stats.aioRequests++;
 
     try {
       const res = await fetch(url, {
-        signal: AbortSignal.timeout(STREAM_TIMEOUT_MS),
+        signal: AbortSignal.timeout(Math.max(1, Math.ceil(Math.min(STREAM_TIMEOUT_MS, scanTimeLeftMs())))),
         headers: {
           "User-Agent": `Nuvio-Scanner/${SCANNER_VERSION}`,
           "Accept": "application/json"
@@ -2412,13 +2433,17 @@ async function main() {
       `[QUEUE] Movies: ${scanMovieIds.length} (hints:${priority.length}/${hints.length}) | Series: ${scanSeriesIds.length} | AsianSlot: ${rotatingAsian} | RotatingPage: ${stats.discoveryPage} | Concurrency: ${CONCURRENCY}x`
     );
 
-    await mapWithConcurrency(scanMovieIds, CONCURRENCY, (id) =>
+    const budgetMs = Number(process.env.SCAN_BUDGET_MS) || SCAN_BUDGET_MS;
+    await scanUntil(startMs + budgetMs * MOVIE_SCAN_SHARE, scanMovieIds, (id) =>
       processMovie(id, existingLockMap, priorityHintSet, now, todayStr, discoveredMovies.has(id) || priorityHintSet.has(id))
     );
 
-    await mapWithConcurrency(scanSeriesIds, CONCURRENCY, (id) =>
+    await scanUntil(startMs + budgetMs, scanSeriesIds, (id) =>
       processSeries(id, existingLockMap, lockedSeriesKeysByTvId, now, todayStr, discoveredSeries.has(id))
     );
+    if (stats.scanCutShort) {
+      console.log(`::warning::AIOStreams is slow: ${stats.scanCutShort} titles were left for the next run (timeouts: ${stats.aioTimeouts}). Catalogs are still published.`);
+    }
   }
 
   console.log(`--- ACTIVE LOCKED SERIES (${activeSeriesReport.length}) ---`);
@@ -2497,7 +2522,7 @@ async function main() {
   stats.finishedAt = new Date().toISOString();
   stats.durationSec = Math.round((Date.now() - startMs) / 1000);
 
-  const scannerHealthy = aioAvailable && !stats.processingErrors && !stats.moviesDeferred && !stats.seriesDeferred && !stats.aioErrors && !stats.discoveryFailures && !stats.scheduleReadErrors && !stats.scheduleWriteErrors;
+  const scannerHealthy = aioAvailable && !stats.processingErrors && !stats.scanCutShort && !stats.moviesDeferred && !stats.seriesDeferred && !stats.aioErrors && !stats.discoveryFailures && !stats.scheduleReadErrors && !stats.scheduleWriteErrors;
   const publishHealthy = Boolean(stats.prebuiltWritten) && !(stats.partialWriteFailures > 0) && !(stats.pointerWriteFailures > 0);
   const servingEval = classifyServingHealth(_lastPosterStateSync?.consistentSnap, { publishedThisRun: Boolean(stats.prebuiltWritten), nowMs: Date.now() });
   const servingHealthy = servingEval.servingHealthy;
