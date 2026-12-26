@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { POSTER_JPEG } from "./helpers/poster-jpeg.mjs";
 import fs from "node:fs";
 import worker from "../worker.js";
 import {
@@ -45,7 +46,7 @@ function makeSeriesSlot(slot, genId, day, nowIso, label, hash, epEnd = 16, airDa
   ];
 }
 
-test("v9.4.21 #1 & #4: scanner.mjs wires consistentSnap, 3-cycle A->B->A->B rotation works, and failed recovery write keeps healthy A intact", async () => {
+test("scanner.mjs wires consistentSnap, 3-cycle A->B->A->B rotation works, and failed recovery write keeps healthy A intact", async () => {
   const scannerSrc = fs.readFileSync("scanner.mjs", "utf8");
   assert.match(scannerSrc, /_lastPosterStateSync\s*=\s*\{[\s\S]{0,160}\bconsistentSnap\b/);
   const workerSrc = fs.readFileSync("worker.js", "utf8");
@@ -90,7 +91,7 @@ test("v9.4.21 #1 & #4: scanner.mjs wires consistentSnap, 3-cycle A->B->A->B rota
   assert.equal(classifyServingHealth(afterFail).servingHealthy, true);
 });
 
-test("v9.4.21 #2 & #3: Home + Search + Details + Standalone Poster stay 100% synced across Gen A->B AND Riyadh midnight (23:59->00:01) WITHOUT clearing cache", async () => {
+test("Home + Search + Details + Standalone Poster stay 100% synced across Gen A->B AND Riyadh midnight (23:59->00:01) WITHOUT clearing cache", async () => {
   resetSnapshotStoreCache();
   const prevCaches = globalThis.caches, origFetch = globalThis.fetch;
   const mockCaches = makeMockCaches();
@@ -109,6 +110,7 @@ test("v9.4.21 #2 & #3: Home + Search + Details + Standalone Poster stay 100% syn
 
   globalThis.fetch = async (url) => {
     const u = String(url);
+    if (u.includes("image.tmdb.org")) return new Response(POSTER_JPEG, { headers: { "Content-Type": "image/jpeg" } });
     if (u.includes("/search/") || u.includes("/trending/") || u.includes("/discover/")) {
       return new Response(JSON.stringify({ results: [{ id: 99901, media_type: "tv", name: "Test Drama", poster_path: "/poster123.jpg", first_air_date: "2026-01-01", vote_average: 8.2, original_language: "en", genre_ids: [18] }] }), { status: 200, headers: { "Content-Type": "application/json" } });
     }
@@ -135,8 +137,8 @@ test("v9.4.21 #2 & #3: Home + Search + Details + Standalone Poster stay 100% syn
     assert.ok(hA.metas[0].poster.includes("v=aaaa1111"));
     assert.ok(sA.metas[0].poster.includes("v=aaaa1111"));
     assert.ok(mA.meta.poster.includes("v=aaaa1111"));
-    assert.ok((pA.headers.get("Location") || "").includes("v=aaaa1111"));
-    assert.ok([...mockCaches.store.keys()].some((k) => k.includes("__item-meta-v7")));
+    assert.ok((pA.headers.get("Content-Location") || "").includes("v=aaaa1111"));
+    assert.ok([...mockCaches.store.keys()].some((k) => k.includes("/__list-items-v1/")));
 
     kv.set(SNAPSHOT_POINTER_KV_KEY, { schema: POSTER_STATE_SCHEMA_VERSION, activeSlot: "b", previousSlot: "a", generationId: genB, previousGenerationId: genA, updatedAt: nowIso });
     const c2 = makeCtx();
@@ -151,7 +153,7 @@ test("v9.4.21 #2 & #3: Home + Search + Details + Standalone Poster stay 100% syn
     assert.ok(sB.metas[0].poster.includes("v=bbbb2222"));
     assert.ok(sB.metas[0].description.startsWith("جديد ح17-18"));
     assert.ok(mB.meta.poster.includes("v=bbbb2222"));
-    assert.ok((pB.headers.get("Location") || "").includes("v=bbbb2222"));
+    assert.ok((pB.headers.get("Content-Location") || "").includes("v=bbbb2222"));
 
     const origDate = globalThis.Date;
     let fakeNowMs = Date.parse("2026-12-25T20:59:00.000Z");
@@ -244,16 +246,17 @@ test("live episode survives different search keys, a lagging generation, and a l
     const first = await search("Drama");
     assert.match(first.description, /اليوم ح20/);
     const coldReads = detailsReads;
-    const second = await search("Test");
+    for (const k of [...mockCaches.store.keys()]) if (k.includes("/__catalog-cache-")) mockCaches.store.delete(k);
+    const second = await search("Drama");
     assert.equal(second.poster, first.poster);
     assert.equal(second.description, first.description);
     assert.equal(detailsReads, coldReads);
     kv.set(SNAPSHOT_POINTER_KV_KEY, {schema: 1, activeSlot: "b", generationId: genB, updatedAt: nowIso});
-    assert.equal((await search("Third")).poster, first.poster);
+    assert.equal((await search("Drama")).poster, first.poster);
     const genC = buildGenerationId(new Date(), "syncC");
     for (const [k,v] of makeSeriesSlot("a", genC, day, nowIso, "اليوم ح21-22", "cccc3333", 22, day)) kv.set(k,v);
     kv.set(SNAPSHOT_POINTER_KV_KEY, {schema: 1, activeSlot: "a", generationId: genC, updatedAt: nowIso});
-    const advanced = await search("Fourth");
+    const advanced = await search("Drama");
     assert.match(advanced.description, /اليوم ح21-22/);
     assert.match(advanced.poster, /v=cccc3333/);
     const ctx = makeCtx();
@@ -268,15 +271,16 @@ test("live episode survives different search keys, a lagging generation, and a l
     assert.equal(metrics.responseConsistent, true);
     assert.equal(metrics.posterHashMismatchCount, 0);
 
-    const key = [...mockCaches.store.keys()].find(k => k.includes("/__item-meta-v7/") && k.endsWith("/99901"));
+    const key = [...mockCaches.store.keys()].find(k => k.includes("/__list-items-v1/") && k.includes("search=Drama"));
     assert.ok(key);
-    for (const [term, cachedGenerationId, cachedDay, expiresAt] of [
-      ["OlderGeneration", genB, day, Date.now() + 60000],
-      ["Yesterday", genC, yday, Date.now() + 60000],
-      ["Expired", genC, day, Date.now() - 1]
+    for (const [cachedGenerationId, cachedDay, expiresAt] of [
+      [genB, day, Date.now() + 60000],
+      [genC, yday, Date.now() + 60000],
+      [genC, day, Date.now() - 1]
     ]) {
-      mockCaches.store.set(key, Response.json({ skip: true, cachedGenerationId, cachedDay, expiresAt }));
-      assert.match((await search(term)).description, /اليوم ح21-22/);
+      for (const k of [...mockCaches.store.keys()]) if (k.includes("/__catalog-cache-")) mockCaches.store.delete(k);
+      mockCaches.store.set(key, Response.json({ items: { 99901: { skip: true, cachedGenerationId, cachedDay, expiresAt } }, seasons: {} }));
+      assert.match((await search("Drama")).description, /اليوم ح21-22/);
     }
   } finally {
     globalThis.fetch = origFetch;

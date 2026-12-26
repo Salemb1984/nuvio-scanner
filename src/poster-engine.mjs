@@ -5,7 +5,7 @@ import { computePosterFingerprint } from "./shared/poster-state.mjs";
  * Zero external dependencies; independently unit-testable.
  */
 
-import { ADDON_VERSION, RENDER_VERSION, STATIC_ADDON_ID } from "./shared/constants.mjs";
+import { ADDON_VERSION, RENDER_VERSION, POSTER_ART_VERSION, STATIC_ADDON_ID } from "./shared/constants.mjs";
 import { safeDecode } from "./shared/calendar.mjs";
 
 let _warnOnce = (code) => console.warn("[Nuvio] " + code);
@@ -49,7 +49,7 @@ async function serveArt(url, env, ctx) {
   if (env.POSTER_MODE === "plain") return fallback("plain");
   const art = badge(safeDecode(m[3]), m[2]);
   if (!art) { warnOnce("svg-badge-unsupported"); return fallback("badge"); }
-  const key = new Request(url.origin + url.pathname + "?render=" + RENDER_VERSION);
+  const key = new Request(url.origin + url.pathname + "?render=art-" + POSTER_ART_VERSION);
   try {
     const hit = await caches.default.match(key);
     if (hit) { recordTelemetry("svgServed"); return hit; }
@@ -225,7 +225,7 @@ async function kPhoto(url,env,ctx){
   if(env.POSTER_MODE==="plain"||env.IPAD_POSTERS==="plain")return fallback("plain");
   const label=kLabel(safeDecode(m[3]));
   if(!label){warnOnce("jpeg-badge-unsupported");return fallback("label");}
-  const key=new Request(url.origin+url.pathname+"?render="+RENDER_VERSION+"-"+size);
+  const key=new Request(url.origin+url.pathname+"?render=art-"+POSTER_ART_VERSION+"-"+size);
   try{
     const hit=await caches.default.match(key);
     if(hit?.status===200&&hit.headers.get("X-Nuvio-Poster")==="jpeg"&&hit.headers.get("Content-Type")==="image/jpeg"){
@@ -256,6 +256,44 @@ async function kPhoto(url,env,ctx){
     return kPhotoResponse(primary.bytes, "original");
   }
   return fallback(primary.reason || "error");
+}
+// Posters behind a fixed address (/poster?id=...). Nuvio keeps an image under the address it asked
+// for, for as long as the final answer allows, so the answer is the image itself, short-lived, and
+// carries an ETag: the TV app only refreshes images that have one.
+const LIVE_POSTER_MAX_AGE_SEC = 600;
+async function serveLivePoster(request, posterUrl, { mode, origin, env, ctx, isDegraded = false }) {
+  const target = new URL(kURL(posterUrl, mode, origin, env));
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(POSTER_ART_VERSION + "|" + target.hostname + target.pathname));
+  const tag = '"' + [...new Uint8Array(digest).subarray(0, 8)].map((b) => b.toString(16).padStart(2, "0")).join("") + '"';
+  const headers = {
+    "Cache-Control": `public, max-age=${isDegraded ? 60 : LIVE_POSTER_MAX_AGE_SEC}`,
+    "ETag": "W/" + tag,
+    "Vary": "User-Agent, Save-Data",
+    "Content-Location": target.href,
+    "Access-Control-Allow-Origin": "*",
+    "X-Nuvio-Format": mode,
+    "X-Nuvio-Version": ADDON_VERSION
+  };
+  const known = (request.headers.get("If-None-Match") || "").split(",").map((t) => t.trim().replace(/^W\//, ""));
+  if (known.includes(tag)) return new Response(null, { status: 304, headers });
+
+  const redirect = (location) => new Response(null, { status: 302, headers: { Location: location, "Cache-Control": "private, no-store", "Vary": headers.Vary, "Access-Control-Allow-Origin": "*" } });
+  let image;
+  if (KART.test(target.pathname)) image = await serveArt(target, env, ctx);
+  else if (KJPG.test(target.pathname)) image = await kPhoto(target, env, ctx);
+  else {
+    try {
+      image = await fetch(target.href, { signal: AbortSignal.timeout(5500), cf: { cacheEverything: true, cacheTtlByStatus: { "200-299": 86400, "300-599": -1 } } });
+    } catch { return redirect(target.href); }
+    if (!(image.headers.get("Content-Type") || "").startsWith("image/")) return redirect(target.href);
+  }
+  if (image.status !== 200) return redirect(image.headers.get("Location") || target.href);
+  // The badge could not be drawn: show the plain image now and try again next time.
+  if (image.headers.get("X-Nuvio-Poster") === "original") return image;
+  for (const name of ["Content-Type", "X-Content-Type-Options", "Content-Security-Policy", "X-Nuvio-Poster"]) {
+    if (image.headers.has(name)) headers[name] = image.headers.get(name);
+  }
+  return new Response(image.body, { headers });
 }
 function kCheck(url,mode,env){
   const sample=kPhotoPath("oYuLEt3zVCKq57qu2F8dT7NIa6f.jpg","ea580c","سينما",kSize(env));
@@ -764,6 +802,7 @@ export {
   KJPG,
   buildCinematicTopBanner,
   serveArt,
+  serveLivePoster,
   badge,
   wrapPoster,
   svgResponse,

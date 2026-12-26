@@ -350,7 +350,7 @@ function getEntryFreshnessTs(entry) {
   return raw ? Date.parse(raw) : NaN;
 }
 
-function getHighestVerifiedEp(entry) {
+export function getHighestVerifiedEp(entry) {
   if (!entry || typeof entry !== "object") return null;
   const p = Number(entry.episodeProgress?.highestVerifiedEp || 0);
   const h = Number(entry.highestVerifiedEp || 0);

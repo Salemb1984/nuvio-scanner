@@ -4,12 +4,12 @@ import { validatePrebuiltBundle } from "../shared/kv-schema.mjs";
 import { releaseDay } from "../shared/calendar.mjs";
 
 const REQ_SNAP_SYM = Symbol.for("nuvio.reqSnapshotBox");
+// Only finished data is shared between requests, never a promise: Cloudflare drops the pending
+// I/O of a request whose client left, and whoever waited on it would hang with it.
 let _snapMem = { kvRef: null, day: null, key: null, snap: null, expiresAt: 0 };
-let _snapInflight = null;
 
 export function resetSnapshotStoreCache() {
   _snapMem = { kvRef: null, day: null, key: null, snap: null, expiresAt: 0 };
-  _snapInflight = null;
 }
 
 export function createRequestScopedEnv(env) {
@@ -52,47 +52,37 @@ export async function resolveConsistentSnapshot(env, cache = null, ctx = null, c
     if (_snapMem.kvRef === kvRef && _snapMem.day === todayStr && _snapMem.key === pointerTag && _snapMem.snap && nowMs < _snapMem.expiresAt) {
       return _snapMem.snap;
     }
-    if (_snapInflight && _snapInflight.kvRef === kvRef && _snapInflight.key === pointerTag && _snapInflight.day === todayStr) {
-      return _snapInflight.promise;
-    }
 
     const edgeReq = new Request(`https://nuvio-edge-cache.internal/v9420/consistent-snapshot/${encodeURIComponent(pointerTag)}/${todayStr}`);
-    const innerPromise = (async () => {
-      if (cache && pointer) {
-        try {
-          const hit = await cache.match(edgeReq);
-          if (hit?.ok) {
-            const cached = await hit.json();
-            if (cached?.consistent && cached.generationId === pointer.generationId && validatePrebuiltBundle(cached.prebuilt, todayStr, nowMs) && validatePosterStateBundle(cached.posterState, nowMs)) {
-              _snapMem = { kvRef, day: todayStr, key: pointerTag, snap: cached, expiresAt: Date.now() + 30000 };
-              return cached;
-            }
+    if (cache && pointer) {
+      try {
+        const hit = await cache.match(edgeReq);
+        if (hit?.ok) {
+          const cached = await hit.json();
+          if (cached?.consistent && cached.generationId === pointer.generationId && validatePrebuiltBundle(cached.prebuilt, todayStr, nowMs) && validatePosterStateBundle(cached.posterState, nowMs)) {
+            _snapMem = { kvRef, day: todayStr, key: pointerTag, snap: cached, expiresAt: Date.now() + 30000 };
+            return cached;
           }
-        } catch {}
-      }
-
-      const kvGetJson = (k) => kvRef.get(k, { type: "json" }).catch(() => null);
-      const snap = await resolveConsistentSnapshotFromKv(kvGetJson, { nowMs, todayStr, preloadedPointer: pointerRaw });
-
-      if (snap.rollbackReason && typeof callbacks.onRollback === "function") callbacks.onRollback(snap.rollbackReason, snap);
-      if (snap.rollbackReason?.includes("generation_mismatch") && typeof callbacks.onGenerationMismatch === "function") callbacks.onGenerationMismatch(snap.rollbackReason);
-
-      _snapMem = { kvRef, day: todayStr, key: pointerTag, snap, expiresAt: Date.now() + 30000 };
-
-      if (cache && snap.consistent && snap.source === "active" && snap.generationId) {
-        try {
-          const resp = new Response(JSON.stringify(snap), { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=120" } });
-          const putP = cache.put(edgeReq, resp).catch(() => {});
-          if (ctx?.waitUntil) ctx.waitUntil(putP); else await putP;
-        } catch {}
-      }
-      return snap;
-    })();
-
-    _snapInflight = { kvRef, key: pointerTag, day: todayStr, promise: innerPromise };
-    try { return await innerPromise; } finally {
-      if (_snapInflight?.promise === innerPromise) _snapInflight = null;
+        }
+      } catch {}
     }
+
+    const kvGetJson = (k) => kvRef.get(k, { type: "json" }).catch(() => null);
+    const snap = await resolveConsistentSnapshotFromKv(kvGetJson, { nowMs, todayStr, preloadedPointer: pointerRaw });
+
+    if (snap.rollbackReason && typeof callbacks.onRollback === "function") callbacks.onRollback(snap.rollbackReason, snap);
+    if (snap.rollbackReason?.includes("generation_mismatch") && typeof callbacks.onGenerationMismatch === "function") callbacks.onGenerationMismatch(snap.rollbackReason);
+
+    _snapMem = { kvRef, day: todayStr, key: pointerTag, snap, expiresAt: Date.now() + 30000 };
+
+    if (cache && snap.consistent && snap.source === "active" && snap.generationId) {
+      try {
+        const resp = new Response(JSON.stringify(snap), { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=120" } });
+        const putP = cache.put(edgeReq, resp).catch(() => {});
+        if (ctx?.waitUntil) ctx.waitUntil(putP); else await putP;
+      } catch {}
+    }
+    return snap;
   })();
 
   if (reqBox) reqBox.promise = runResolution;
