@@ -2034,7 +2034,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   const prevPosterStateDoc = consistentSnap.posterState || null;
   const restoredEntries = mergeEpisodeProgressIntoPosterEntries(prunePosterStateEntries(prevPosterStateDoc?.entries || {}, now.getTime()), prevProgressDoc?.entries || {});
   _lastPosterStateSync = {
-    generationId: buildGenerationId(now), prevPointerDoc, prevMassDropGuardDoc, prevProgressDoc, prevPublishHealthDoc,
+    generationId: buildGenerationId(now), consistentSnap, prevPointerDoc, prevMassDropGuardDoc, prevProgressDoc, prevPublishHealthDoc,
     prevDoc: prevPosterStateDoc, recoverySource: consistentSnap.source, recoveryRollbackReason: consistentSnap.rollbackReason,
     entries: restoredEntries, historyEntries: (prevPosterHistoryDoc?.entries && typeof prevPosterHistoryDoc.entries === "object") ? { ...prevPosterHistoryDoc.entries } : {},
     reconciledSeriesMap: new Map(), changed: !prevPosterStateDoc, historyChanged: false, checkedCount: 0, sourceErrors: 0, regressionsBlocked: 0, rangeShrinksBlocked: 0

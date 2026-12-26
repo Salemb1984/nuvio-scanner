@@ -590,8 +590,12 @@ export function evaluateUnifiedPosterDecision(
     const epRegressed = Boolean(
       sameSeason && isEpisodeBadge(candMeta.kind) && prevHighestEp && cand.displayEpisode && cand.displayEpisode < prevHighestEp
     );
+    const genericDroppedActiveBadge = Boolean(
+      sameSeason && !isEpisodeBadge(candMeta.kind) && !isTerminalTransition && todayStr && prevAirDate && Boolean(prev.label) && (isEpisodeBadge(prevMeta.kind) || prev.isFullSeason) &&
+      !deriveTimeAwareEpisodePresentation((prev.displayEpisode || prevMeta.lastVerifiedEp) ? prev : { ...prev, rangeStart: prevRangeStart, rangeEnd: prevRangeEnd, lastVerifiedEp: prevHighestEp, airDate: prevAirDate }, todayStr).expired
+    );
 
-    if (seasonRegressed || epRegressed) {
+    if (seasonRegressed || epRegressed || genericDroppedActiveBadge) {
       const decision = seasonRegressed ? "preserved_season_regression" : "preserved_against_regression";
       const hasActivePrevLabel = Boolean(prev.label);
       const restoreBase = (prev.displayEpisode || prevMeta.lastVerifiedEp)

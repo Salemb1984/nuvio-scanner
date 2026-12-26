@@ -1,4 +1,4 @@
-# Nuvio Ultimate Cinematic Pro (v9.4.20)
+# Nuvio Ultimate Cinematic Pro (v9.4.21)
 
 المصدر الرسمي الموحّد لـ **Cloudflare Worker (`worker.js`)** و**الفاحص الخارجي (`scanner.mjs`)**.
 

@@ -16,7 +16,7 @@ import {
   appendPosterHistoryEvent
 } from "../src/shared/poster-state.mjs";
 
-test("v9.4.20: monotonic highestVerifiedEp survives generic 'اليوم' and 'مستمر' and blocks subsequent 5-6 regression", () => {
+test("v9.4.21: monotonic highestVerifiedEp survives generic 'اليوم' and 'مستمر' and blocks subsequent 5-6 regression", () => {
   const t0 = Date.parse("2026-12-24T20:00:00.000Z");
   const t1 = Date.parse("2026-12-25T06:00:00.000Z");
   const t2 = Date.parse("2026-12-25T08:00:00.000Z");
@@ -64,7 +64,7 @@ test("v9.4.20: monotonic highestVerifiedEp survives generic 'اليوم' and 'م
   assert.equal(sCorr.entry.highestVerifiedEp, 14);
 });
 
-test("v9.4.20: strict full-season detection rejects partial drops (17-18/30, 1-8/10, 1,2,4,5/5) and accepts complete 1..N", () => {
+test("v9.4.21: strict full-season detection rejects partial drops (17-18/30, 1-8/10, 1,2,4,5/5) and accepts complete 1..N", () => {
   const mkEps = (nums, date = "2026-12-25") => ({ episodes: nums.map((n) => ({ episode_number: n, air_date: date })) });
 
   const partial30 = getBatchInfoFromSeason(mkEps([17, 18]), "2026-12-25", 30);
@@ -81,7 +81,7 @@ test("v9.4.20: strict full-season detection rejects partial drops (17-18/30, 1-8
   assert.equal(getExpectedSeasonEpisodeCount({ seasons: [{ season_number: 1, episode_count: 30 }] }, 1), 30);
 });
 
-test("v9.4.20: corrupt today anchor below floor rejected, per-series verifiedAt, empty guard, 7d history, and future airDate", () => {
+test("v9.4.21: corrupt today anchor below floor rejected, per-series verifiedAt, empty guard, 7d history, and future airDate", () => {
   const details = {
     last_episode_to_air: { season_number: 1, episode_number: 16, air_date: "2026-12-24" },
     next_episode_to_air: { season_number: 1, episode_number: 5, air_date: "2026-12-25" }

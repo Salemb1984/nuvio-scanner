@@ -34,7 +34,7 @@ function makeSeriesSlot(slot, genId, day, nowIso, label, hash, airDate = label.s
   ];
 }
 
-test("v9.4.20 E2E #1 & #11: generation switch busts final catalog Edge cache immediately & two profiles stay 100% synced", async () => {
+test("v9.4.21 E2E #1 & #11: generation switch busts final catalog Edge cache immediately & two profiles stay 100% synced", async () => {
   resetSnapshotStoreCache();
   const prevCaches = globalThis.caches;
   globalThis.caches = makeMockCaches();
@@ -64,7 +64,7 @@ test("v9.4.20 E2E #1 & #11: generation switch busts final catalog Edge cache imm
   } finally { globalThis.caches = prevCaches; }
 });
 
-test("v9.4.20 E2E #2, #3 & #4: Riyadh midnight 23:59 -> 00:01 isolates cache, rolls 'اليوم' -> 'جديد', and excludes yesterday from tv-today", async () => {
+test("v9.4.21 E2E #2, #3 & #4: Riyadh midnight 23:59 -> 00:01 isolates cache, rolls 'اليوم' -> 'جديد', and excludes yesterday from tv-today", async () => {
   resetSnapshotStoreCache();
   const prevCaches = globalThis.caches, origDate = globalThis.Date;
   globalThis.caches = makeMockCaches();
@@ -97,7 +97,7 @@ test("v9.4.20 E2E #2, #3 & #4: Riyadh midnight 23:59 -> 00:01 isolates cache, ro
   } finally { globalThis.Date = origDate; globalThis.caches = prevCaches; }
 });
 
-test("v9.4.20 E2E #5, #6, #7, #8 & 365d hiatus: recovery protects healthy A, tracks partial/pointer failures, unavailable dual-corrupt, blocks Day 150 regression", async () => {
+test("v9.4.21 E2E #5, #6, #7, #8 & 365d hiatus: recovery protects healthy A, tracks partial/pointer failures, unavailable dual-corrupt, blocks Day 150 regression", async () => {
   const nowIso = new Date().toISOString(), day = riyadhDay();
   const genA = buildGenerationId(new Date(), "recA"), genB = buildGenerationId(new Date(), "recB");
   const slotB = getSnapshotSlotKeys("b");
@@ -126,7 +126,7 @@ test("v9.4.20 E2E #5, #6, #7, #8 & 365d hiatus: recovery protects healthy A, tra
   assert.equal(e150.entry.label, "مستمر"); assert.equal(e150.entry.episodeProgress.highestVerifiedEp, 16);
 });
 
-test("v9.4.20 E2E #9, #10 & #12: /debug/sync matches production kURL (/p11/), Home/Search/Details match on fallback, and 20-series catalog uses <=3 KV reads", async () => {
+test("v9.4.21 E2E #9, #10 & #12: /debug/sync matches production kURL (/p11/), Home/Search/Details match on fallback, and 20-series catalog uses <=3 KV reads", async () => {
   resetSnapshotStoreCache();
   const nowIso = new Date().toISOString(), day = riyadhDay();
   const genA = buildGenerationId(new Date(), "syncA"), genB = buildGenerationId(new Date(), "syncB");

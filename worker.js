@@ -1,11 +1,11 @@
-// Nuvio Ultimate Cinematic Pro 9.4.20 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.4.21 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
 import { handleScheduledCron, CRON_STATE_KV_KEY, buildCronStatusReport } from "./src/worker/cron-dispatcher.mjs";
 import { buildMergedSeriesCacheKey, computeMergedEpisodesCacheTtl, readMergedVideosEdgeCache, writeMergedVideosEdgeCache } from "./src/worker/series-cache.mjs";
 import { buildSeriesDiagnosticReport } from "./src/worker/series-debug.mjs";
-import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, getSnapshotSlotKeys, validateSnapshotPointer, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, deriveTimeAwareEpisodePresentation, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
+import { POSTER_STATE_KV_KEY, POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, getSnapshotSlotKeys, validateSnapshotPointer, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, applyUnifiedPosterStateToLive, deriveTimeAwareEpisodePresentation, computePosterFingerprint, validatePosterStateBundle } from "./src/shared/poster-state.mjs";
 import { createRequestScopedEnv, readActiveSnapshotPointer, readPosterStateFromSnapshot, readPrebuiltFromActiveSnapshot, resolveConsistentSnapshot } from "./src/worker/snapshot-store.mjs";
 import { PUBLISH_HEALTH_KV_KEY, classifyServingHealth } from "./src/shared/snapshot-sync.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
@@ -88,6 +88,10 @@ const telemetry = {
   snapshotFallbackCount: 0,
   generationMismatchCount: 0,
   lastRollbackReason: null,
+  itemCacheHits: 0,
+  itemCacheRevalidated: 0,
+  staleItemCount: 0,
+  posterHashMismatchCount: 0,
   recentEvents: []
 };
 function maybeResetTelemetry() {
@@ -383,10 +387,56 @@ function getItemCacheTtlByStatus(status, cfg) {
   return cfg.ttlDynamic;
 }
 
+function buildMetaCacheKey({ origin, version = ADDON_VERSION, generationId = "live", todayStr = releaseDay(new Date()), mediaType, contentId }) {
+  return new Request(origin + "/__meta-endpoint-v3/" + version + "/" + encodeURIComponent(String(generationId || "live")) + "/" + encodeURIComponent(String(todayStr || releaseDay(new Date()))) + "/" + mediaType + "/" + encodeURIComponent(contentId), { method: "GET" });
+}
+
+function rehydrateCachedStaticItem(cachedItemMeta, { isMovie, tmdbId, catalogSnap, catalogTodayStr, catalogGenTag, workerOrigin, env, isTodayCatalog }) {
+  const sm = cachedItemMeta?.staticMeta;
+  if (!sm) return null;
+  const base = cachedItemMeta.baseStatus || {};
+  const isSameGen = cachedItemMeta.cachedGenerationId === catalogGenTag;
+  const isSameDay = cachedItemMeta.cachedDay === catalogTodayStr;
+  let effLabel = base.label || null, effColor = base.pillColor || null, effSecondary = base.secondaryLabel || null, effHash = base.stateHash || null, revalidated = false;
+  if (!isMovie) {
+    const centralEntry = catalogSnap?.posterState?.entries?.[String(tmdbId)] || null;
+    if (centralEntry) {
+      if (centralEntry.label) {
+        const rolled = deriveTimeAwareEpisodePresentation(centralEntry, catalogTodayStr);
+        if (rolled.expired) {
+          effLabel = sm.statusText === "Returning Series" ? "مستمر" : null;
+          effColor = effLabel === "مستمر" ? "475569" : null; effSecondary = null;
+          effHash = effLabel ? computePosterFingerprint({ tmdbId, season: centralEntry.season || 1, label: effLabel, color: effColor, secondaryLabel: null }) : null;
+        } else {
+          const e = rolled.entry || centralEntry;
+          effLabel = e.label || null; effColor = e.color || null; effSecondary = e.secondaryLabel || null; effHash = e.stateHash || centralEntry.stateHash || null;
+        }
+      } else {
+        effLabel = sm.statusText === "Returning Series" ? "مستمر" : null;
+        effColor = effLabel === "مستمر" ? "475569" : null; effSecondary = null;
+        effHash = effLabel ? computePosterFingerprint({ tmdbId, season: centralEntry.season || 1, label: effLabel, color: effColor, secondaryLabel: null }) : null;
+      }
+      revalidated = true;
+    } else {
+      if ((cachedItemMeta.hadCentralEntry || cachedItemMeta.isDynamicEarly) && (!isSameGen || !isSameDay)) return null;
+      if (!isSameDay && effLabel) {
+        const rolled = deriveTimeAwareEpisodePresentation({ label: effLabel, color: effColor, airDate: base.airDate || cachedItemMeta.cachedDay, rangeStart: base.rangeStart, rangeEnd: base.rangeEnd, lastVerifiedEp: base.lastVerifiedEp, season: base.season, isFullSeason: Boolean(base.isFullSeason) }, catalogTodayStr);
+        if (rolled.expired) { effLabel = sm.statusText === "Returning Series" ? "مستمر" : null; effColor = effLabel === "مستمر" ? "475569" : null; effSecondary = null; effHash = null; revalidated = true; }
+        else if (rolled.timeShifted && rolled.entry) { effLabel = rolled.entry.label; effColor = rolled.entry.color; effHash = rolled.entry.stateHash || effHash; revalidated = true; }
+      }
+    }
+  } else {
+    if ((cachedItemMeta.isDynamicEarly || effLabel === "متوفر مبكراً" || effLabel === "جديد رقمي" || effLabel === "قريباً") && (!isSameGen || !isSameDay)) return null;
+  }
+  if (isTodayCatalog && (!effLabel || (!effLabel.startsWith("اليوم") && !effLabel.startsWith("الموسم كامل")))) return { dropFromToday: true, revalidated: true };
+  const posterUrl = sm.posterPath ? (effLabel ? buildCinematicTopBanner(workerOrigin, env, "https://image.tmdb.org/t/p/w500" + sm.posterPath, effLabel, effColor, effSecondary, effHash) : ("https://image.tmdb.org/t/p/w500" + sm.posterPath)) : null;
+  return { revalidated, meta: { id: sm.id, type: sm.type, name: sm.name, poster: posterUrl, imdbRating: sm.imdbRating, releaseInfo: sm.releaseInfo, description: [effLabel, effSecondary, sm.overview].filter(Boolean).join(" • ") } };
+}
+
 async function getCachedResolvedItem(cache, workerOrigin, mediaType, tmdbId) {
   if (!cache || !workerOrigin || !tmdbId) return null;
   try {
-    const req = new Request(`${workerOrigin}/__item-meta-v6/${ADDON_VERSION}/${mediaType}/${tmdbId}`);
+    const req = new Request(`${workerOrigin}/__item-meta-v7/${ADDON_VERSION}/${mediaType}/${tmdbId}`);
     const match = await cache.match(req);
     if (match) return await match.json();
   } catch (e) { warnOnce("cache-read"); }
@@ -396,7 +446,7 @@ async function getCachedResolvedItem(cache, workerOrigin, mediaType, tmdbId) {
 async function setCachedResolvedItem(cache, workerOrigin, mediaType, tmdbId, payload, ttlSeconds) {
   if (!cache || !workerOrigin || !tmdbId || !payload) return;
   try {
-    const req = new Request(`${workerOrigin}/__item-meta-v6/${ADDON_VERSION}/${mediaType}/${tmdbId}`);
+    const req = new Request(`${workerOrigin}/__item-meta-v7/${ADDON_VERSION}/${mediaType}/${tmdbId}`);
     const resp = new Response(JSON.stringify({...payload,expiresAt:Date.now()+ttlSeconds*1000}), {
       headers: {
         "Content-Type": "application/json",
@@ -411,7 +461,7 @@ async function getCachedPosterUrl(cache, workerOrigin, mediaType, cleanId, versi
   if (!cache || !workerOrigin || !cleanId) return null;
   try {
     const vKey = encodeURIComponent(versionParam || "default");
-    const req = new Request(`${workerOrigin}/__poster-cache-v4/${ADDON_VERSION}/${mediaType}/${encodeURIComponent(cleanId)}/${vKey}`);
+    const req = new Request(`${workerOrigin}/__poster-cache-v5/${ADDON_VERSION}/${mediaType}/${encodeURIComponent(cleanId)}/${vKey}`);
     const match = await cache.match(req);
     if (match) return await match.json();
   } catch (e) { warnOnce("cache-read"); }
@@ -422,7 +472,7 @@ async function setCachedPosterUrl(cache, workerOrigin, mediaType, cleanId, versi
   if (!cache || !workerOrigin || !cleanId || !posterUrl) return;
   try {
     const vKey = encodeURIComponent(versionParam || "default");
-    const req = new Request(`${workerOrigin}/__poster-cache-v4/${ADDON_VERSION}/${mediaType}/${encodeURIComponent(cleanId)}/${vKey}`);
+    const req = new Request(`${workerOrigin}/__poster-cache-v5/${ADDON_VERSION}/${mediaType}/${encodeURIComponent(cleanId)}/${vKey}`);
     const resp = new Response(JSON.stringify({ posterUrl, cachedAt: Date.now() }), {
       headers: {
         "Content-Type": "application/json",
@@ -1010,7 +1060,7 @@ const nuvioOriginal = {
         snapshot: { activeSlot: snapshotPointerDoc?.activeSlot || null, previousSlot: snapshotPointerDoc?.previousSlot || null, generationId: snapshotPointerDoc?.generationId || prebuiltDoc?.generationId || null, previousGenerationId: snapshotPointerDoc?.previousGenerationId || null, updatedAt: snapshotPointerDoc?.updatedAt || null, massDropGuard: massDropGuardDoc || null },
       prebuiltCatalogs: prebuiltSummary,
         awardsKv: awardsSummary,
-        persistentMetrics: { lastSuccessfulPublishAt: publishHealthDoc?.lastSuccessfulPublishAt || snapshotPointerDoc?.updatedAt || null, activeGenerationAgeSec: snapshotPointerDoc?.updatedAt && Number.isFinite(Date.parse(snapshotPointerDoc.updatedAt)) ? Math.max(0, Math.round((Date.now() - Date.parse(snapshotPointerDoc.updatedAt)) / 1000)) : null, servedGenerationId: snapshotPointerDoc?.generationId || prebuiltDoc?.generationId || null, partialWriteFailures: Number(publishHealthDoc?.partialWriteFailures || 0), pointerWriteFailures: Number(publishHealthDoc?.pointerWriteFailures || 0), consecutivePublishFailures: Number(publishHealthDoc?.consecutivePublishFailures || 0), lastRollbackReason: publishHealthDoc?.lastFailureReason || telemetry.lastRollbackReason || null, snapshotConsistency: Boolean(snapshotPointerDoc && prebuiltDoc && (!prebuiltDoc.generationId || prebuiltDoc.generationId === snapshotPointerDoc.generationId)), lastSuccessfulRecoveryAt: publishHealthDoc?.lastSuccessfulRecoveryAt || null, scannerHealthy: typeof scannerHeartbeat?.scannerHealthy === "boolean" ? scannerHeartbeat.scannerHealthy : Boolean(scannerHeartbeat?.healthy), publishHealthy: typeof scannerHeartbeat?.publishHealthy === "boolean" ? scannerHeartbeat.publishHealthy : Boolean(scannerHeartbeat?.prebuiltWritten), servingHealthy: statusServing.servingHealthy, servingState: statusServing.servingState, snapshotSource: statusSnap?.source || "none" },
+        persistentMetrics: { lastSuccessfulPublishAt: publishHealthDoc?.lastSuccessfulPublishAt || snapshotPointerDoc?.updatedAt || null, activeGenerationAgeSec: snapshotPointerDoc?.updatedAt && Number.isFinite(Date.parse(snapshotPointerDoc.updatedAt)) ? Math.max(0, Math.round((Date.now() - Date.parse(snapshotPointerDoc.updatedAt)) / 1000)) : null, servedGenerationId: snapshotPointerDoc?.generationId || prebuiltDoc?.generationId || null, partialWriteFailures: Number(publishHealthDoc?.partialWriteFailures || 0), pointerWriteFailures: Number(publishHealthDoc?.pointerWriteFailures || 0), consecutivePublishFailures: Number(publishHealthDoc?.consecutivePublishFailures || 0), lastRollbackReason: publishHealthDoc?.lastFailureReason || telemetry.lastRollbackReason || null, snapshotConsistency: Boolean(snapshotPointerDoc && prebuiltDoc && (!prebuiltDoc.generationId || prebuiltDoc.generationId === snapshotPointerDoc.generationId)), snapshotConsistent: Boolean(statusSnap?.consistent), responseConsistent: telemetry.staleItemCount === 0 && telemetry.posterHashMismatchCount === 0, staleItemCount: telemetry.staleItemCount, posterHashMismatchCount: telemetry.posterHashMismatchCount, itemCacheHits: telemetry.itemCacheHits, itemCacheRevalidated: telemetry.itemCacheRevalidated, lastSuccessfulRecoveryAt: publishHealthDoc?.lastSuccessfulRecoveryAt || null, scannerHealthy: typeof scannerHeartbeat?.scannerHealthy === "boolean" ? scannerHeartbeat.scannerHealthy : Boolean(scannerHeartbeat?.healthy), publishHealthy: typeof scannerHeartbeat?.publishHealthy === "boolean" ? scannerHeartbeat.publishHealthy : Boolean(scannerHeartbeat?.prebuiltWritten), servingHealthy: statusServing.servingHealthy, servingState: statusServing.servingState, snapshotSource: statusSnap?.source || "none" },
       workerMemoryMetrics: getTelemetrySnapshot(),
       diagnostics: getTelemetrySnapshot(),
         externalScanner: {
@@ -1087,7 +1137,7 @@ const nuvioOriginal = {
     headers["X-Nuvio-Slot"] = String(metaSnap?.slot || "live").toUpperCase();
     headers["X-Nuvio-Snapshot-Source"] = String(metaSnap?.source || "none");
     headers["X-Nuvio-Consistency"] = metaSnap?.consistent ? "verified" : "degraded";
-    const cleanMetaCacheKey = new Request(workerOrigin + "/__meta-endpoint-v3/" + ADDON_VERSION + "/" + encodeURIComponent(metaGenTag) + "/" + encodeURIComponent(metaTodayStr) + "/" + mediaType + "/" + encodeURIComponent(baseContentId), { method: "GET" });
+    const cleanMetaCacheKey = buildMetaCacheKey({ origin: workerOrigin, version: ADDON_VERSION, generationId: metaGenTag, todayStr: metaTodayStr, mediaType, contentId: baseContentId });
       const cachedMetaResp = await safeCacheMatch(cache, cleanMetaCacheKey);
       if (cachedMetaResp) {
         const isDyn = cachedMetaResp.headers.get("X-Nuvio-Dynamic") === "1";
@@ -1274,7 +1324,10 @@ const nuvioOriginal = {
         return new Response("Invalid id format", { status: 400 });
       }
 
-      const cachedPoster = await getCachedPosterUrl(cache, workerOrigin, cleanType, cleanId, versionParam);
+      const posterTodayStr = releaseDay(new Date());
+    const posterSnap = versionParam ? null : await resolveConsistentSnapshot(env, cache, ctx);
+    const effectivePosterVersion = versionParam ? String(versionParam) : ("gen:" + String(posterSnap?.generationId || "live") + ":" + posterTodayStr);
+    const cachedPoster = await getCachedPosterUrl(cache, workerOrigin, cleanType, cleanId, effectivePosterVersion);
       if (cachedPoster && cachedPoster.posterUrl) {
         return new Response(null, {
           status: 302,
@@ -1303,7 +1356,7 @@ const nuvioOriginal = {
 
       const posterTtl = Math.min(cfg.ttlDynamic, resolved.ttlSeconds);
       if (!resolved.degraded) ctx?.waitUntil?.(
-        setCachedPosterUrl(cache, workerOrigin, cleanType, cleanId, versionParam, resolved.posterUrl, posterTtl)
+        setCachedPosterUrl(cache, workerOrigin, cleanType, cleanId, effectivePosterVersion, resolved.posterUrl, posterTtl)
       );
 
       return new Response(null, {
@@ -1503,12 +1556,17 @@ const nuvioOriginal = {
         const cachedItemMeta = await getCachedResolvedItem(cache, workerOrigin, itemMediaType, item.id);
         if (cachedItemMeta) {
           if (cachedItemMeta.skip) { shortestItemTtl=Math.min(shortestItemTtl,Math.max(1,Math.floor((cachedItemMeta.expiresAt-Date.now())/1000)||1)); return null; }
-          if (cachedItemMeta.meta) {
-            if (cachedItemMeta.isDynamicEarly) hasDynamicEarlyCandidate = true;
-            // A cached item may be near expiry; keep its enclosing catalog short-lived.
-            shortestItemTtl = Math.min(shortestItemTtl, Math.max(1, Math.floor((cachedItemMeta.expiresAt - Date.now())/1000) || 1));
-            return cachedItemMeta.meta;
-          }
+          if (cachedItemMeta.staticMeta) {
+              telemetry.itemCacheHits += 1;
+              const rehydrated = rehydrateCachedStaticItem(cachedItemMeta, { isMovie, tmdbId: item.id, catalogSnap, catalogTodayStr, catalogGenTag, workerOrigin, env, isTodayCatalog });
+              if (rehydrated?.dropFromToday) return null;
+              if (rehydrated?.meta) {
+                if (rehydrated.revalidated) telemetry.itemCacheRevalidated += 1;
+                if (cachedItemMeta.isDynamicEarly) hasDynamicEarlyCandidate = true;
+                shortestItemTtl = Math.min(shortestItemTtl, Math.max(1, Math.floor((cachedItemMeta.expiresAt - Date.now()) / 1000) || 1));
+                return rehydrated.meta;
+              }
+            }
         }
 
         const endpointType = isMovie ? "movie" : "tv";
@@ -1592,7 +1650,12 @@ const nuvioOriginal = {
             workerOrigin,
             itemMediaType,
             item.id,
-            { meta: finalMeta, isDynamicEarly: isItemDynamic, expiresAt: Date.now()+itemTtl*1000 },
+            {
+                staticMeta: { id: contentId, type: itemMediaType, tmdbId: item.id, name: titleRes.title, posterPath: details.poster_path || item.poster_path || null, imdbRating, releaseInfo: year, overview: resolveArabicOrEnglishOverview(details, item.overview), statusText: details.status || null },
+                baseStatus: { label: status.label || null, pillColor: status.pillColor || status.textColor || null, secondaryLabel: status.secondaryLabel || null, stateHash: status.stateHash || null, airDate: status.airDate || null, season: status.season || null, rangeStart: status.rangeStart ?? null, rangeEnd: status.rangeEnd ?? null, lastVerifiedEp: status.lastVerifiedEp ?? null, isFullSeason: Boolean(status.isFullSeason || status.label === "الموسم كامل") },
+                hadCentralEntry: Boolean(!isMovie && catalogSnap?.posterState?.entries?.[String(item.id)]),
+                cachedGenerationId: catalogGenTag, cachedDay: catalogTodayStr, isDynamicEarly: isItemDynamic, expiresAt: Date.now() + itemTtl * 1000
+              },
             itemTtl
           )
         );
@@ -1691,9 +1754,8 @@ async function diagnoseItemStatus({ rawId, mediaType, apiKey, env, cache, worker
 
   const canonicalId = details.external_ids?.imdb_id || `tmdb:${tmdbId}`;
   const cachedItem = await getCachedResolvedItem(cache, workerOrigin, mediaType, tmdbId);
-  const cachedMeta = cache ? await cache.match(
-    new Request(`${workerOrigin}/__meta-endpoint-v3/${ADDON_VERSION}/${mediaType}/${encodeURIComponent(canonicalId)}`)
-  ) : null;
+  const dbgSnap = await resolveConsistentSnapshot(env, cache, null);
+  const cachedMeta = cache ? await cache.match(buildMetaCacheKey({ origin: workerOrigin, version: ADDON_VERSION, generationId: dbgSnap?.generationId || "live", todayStr: releaseDay(new Date()), mediaType, contentId: canonicalId })) : null;
   const snapshot = cachedMeta ? await cachedMeta.json().catch(() => null) : null;
   const expected = details.poster_path
     ? buildCinematicTopBanner(workerOrigin, env, 
