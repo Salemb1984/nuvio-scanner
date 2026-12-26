@@ -151,20 +151,55 @@ function buildStaleKey(origin, kind, parts, params = {}) {
   for (const [k, v] of Object.entries(params)) if (v) u.searchParams.set(k, String(v));
   return new Request(u.toString(), { method: "GET" });
 }
-// A copy saved on a previous day must not keep claiming "اليوم".
-function dropExpiredTodayBadge(item) {
-  const [label, ...rest] = String(item?.description || "").split(" • ");
-  if (!label.startsWith("اليوم")) return item;
-  return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.join(" • ") };
+// How long an outage may be bridged: what changes within the day is useless a day later,
+// while a finished work looks the same next week.
+const LAST_GOOD_SHORT_SEC = 6 * 3600;
+const LAST_GOOD_DEFAULT_SEC = 86400;
+const LAST_GOOD_FINISHED_SEC = 7 * 86400;
+const FINISHED_LABELS = new Set(["منتهي", "ملغى", "متوفر", "كلاسيكي", "أوسكار", "جوائز كبرى"]);
+const badgeLabelOf = (item) => String(item?.description || "").split(" • ")[0];
+function lastGoodLifetimeSec(items, isShortLived) {
+  if (isShortLived) return LAST_GOOD_SHORT_SEC;
+  return items.length > 0 && items.every((item) => FINISHED_LABELS.has(badgeLabelOf(item))) ? LAST_GOOD_FINISHED_SEC : LAST_GOOD_DEFAULT_SEC;
 }
-function storeGood(ctx, cache, key, lastGoodKey, body, headers, ttl) {
+// Day-month texts that have arrived since the copy was saved: "قادم 28 ديسمبر" is wrong on the 28th.
+function datesReachedSince(savedDay, todayStr = releaseDay()) {
+  const dates = [];
+  const day = new Date(`${savedDay}T00:00:00Z`);
+  if (Number.isNaN(day.getTime())) return dates;
+  while (dates.length < 8) {
+    day.setUTCDate(day.getUTCDate() + 1);
+    const iso = day.toISOString().slice(0, 10);
+    if (iso > todayStr) break;
+    dates.push(formatArabicDayMonth(iso));
+  }
+  return dates;
+}
+// A copy saved on a previous day must not keep claiming "اليوم" or announce a date that has come.
+function dropExpiredTimeBadge(item, savedDay) {
+  const [label, ...rest] = String(item?.description || "").split(" • ");
+  if (label.startsWith("اليوم") || label === "الموسم كامل") return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.join(" • ") };
+  const reached = datesReachedSince(savedDay);
+  const isPast = (text) => /قريباً|قادم/.test(text) && reached.some((d) => ` ${text} `.includes(` ${d} `));
+  if (isPast(label)) return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.join(" • ") };
+  if (label === "مستمر" && rest.length && isPast(rest[0])) return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.slice(1).join(" • ") };
+  return item;
+}
+function storeGood(ctx, cache, key, lastGoodKey, body, headers, ttl, lifetimeSec) {
   cacheLater(ctx, cache, key, new Response(body, {headers}));
   // Bounded last-good snapshot. Never extend it on a failed refresh.
   const h = new Headers(headers);
-  h.set("Cache-Control", `public, max-age=${Math.max(ttl + 300, 86400)}`);
+  h.set("Cache-Control", `public, max-age=${lifetimeSec}`);
   h.set("X-Nuvio-Snapshot-At", String(Date.now()));
+  h.set("X-Nuvio-Lifetime", String(lifetimeSec));
   h.set("X-Nuvio-Day", releaseDay());
   cacheLater(ctx, cache, lastGoodKey, new Response(body, {headers:h}));
+}
+async function readLastGood(cache, lastGoodKey) {
+  const copy = await safeCacheMatch(cache, lastGoodKey);
+  if (!copy) return null;
+  const ageSec = (Date.now() - Number(copy.headers.get("X-Nuvio-Snapshot-At"))) / 1000;
+  return ageSec <= Number(copy.headers.get("X-Nuvio-Lifetime") || LAST_GOOD_DEFAULT_SEC) ? copy : null;
 }
 function isEarlyPosterUrl(posterUrl) {
   if (typeof posterUrl !== "string") return false;
@@ -174,8 +209,9 @@ function isEarlyPosterUrl(posterUrl) {
 }
 async function degradedCatalog(cache, lastGoodKey, headers, partial = [], { isTodayCatalog = false } = {}) {
   recordTelemetry("catalogDegraded", lastGoodKey?.url || "catalog");
-  let stale = await safeCacheMatch(cache, lastGoodKey);
-  const isOtherDay = Boolean(stale) && stale.headers.get("X-Nuvio-Day") !== releaseDay();
+  let stale = await readLastGood(cache, lastGoodKey);
+  const savedDay = stale?.headers.get("X-Nuvio-Day");
+  const isOtherDay = Boolean(stale) && savedDay !== releaseDay();
   // Yesterday's "Today" list is wrong as a whole, not just outdated.
   if (isOtherDay && isTodayCatalog) stale = null;
   let metas = partial;
@@ -184,7 +220,7 @@ async function degradedCatalog(cache, lastGoodKey, headers, partial = [], { isTo
     try {
       const doc = await stale.json();
       if (Array.isArray(doc.metas) && doc.metas.length >= partial.length) {
-        metas = isOtherDay ? doc.metas.map(dropExpiredTodayBadge) : doc.metas;
+        metas = isOtherDay ? doc.metas.map((m) => dropExpiredTimeBadge(m, savedDay)) : doc.metas;
         state = "STALE";
       }
     } catch { warnOnce("stale-json"); }
@@ -1243,11 +1279,12 @@ const nuvioOriginal = {
 
       if (!details || !details.id) {
         if (health.failed) {
-          const stale = await safeCacheMatch(cache, metaLastGoodKey);
+          const stale = await readLastGood(cache, metaLastGoodKey);
           if (stale) try {
             const doc = await stale.json();
             if (doc.meta) {
-              if (stale.headers.get("X-Nuvio-Day") !== metaTodayStr) doc.meta = dropExpiredTodayBadge(doc.meta);
+              const savedDay = stale.headers.get("X-Nuvio-Day");
+              if (savedDay !== metaTodayStr) doc.meta = dropExpiredTimeBadge(doc.meta, savedDay);
               if (isEarlyPosterUrl(doc.meta.poster)) {
                 doc.meta.poster = kURL(doc.meta.poster,"plain","",{});
                 doc.meta.description = ["بيانات غير محدثة — تعذر التحقق",doc.meta.description].filter(Boolean).join(" • ");
@@ -1369,7 +1406,7 @@ const nuvioOriginal = {
         "X-Nuvio-Dynamic": isDynamicMeta ? "1" : "0"
       };
       const resp = new Response(body, { headers: cacheHeaders });
-      if (!statusFailed && !partialDegraded) storeGood(ctx, cache, cleanMetaCacheKey, metaLastGoodKey, body, cacheHeaders, metaTtl);
+      if (!statusFailed && !partialDegraded) storeGood(ctx, cache, cleanMetaCacheKey, metaLastGoodKey, body, cacheHeaders, metaTtl, lastGoodLifetimeSec([metaObj], isEarlyPosterUrl(directPosterUrl)));
       else if (!statusFailed) {
         cacheLater(ctx, cache, cleanMetaCacheKey, new Response(body, { headers: cacheHeaders }));
         if (videosHealth.failed) resp.headers.set("X-Nuvio-Degraded", "partial");
@@ -1557,7 +1594,7 @@ const nuvioOriginal = {
         "X-Nuvio-Consistency": catalogSnap?.consistent ? "verified" : "degraded"
           };
           const response = new Response(responseJsonBody, { headers: cacheHeaders });
-          storeGood(ctx, cache, cacheKey, lastGoodKey, responseJsonBody, cacheHeaders, edgeMaxAge);
+          storeGood(ctx, cache, cacheKey, lastGoodKey, responseJsonBody, cacheHeaders, edgeMaxAge, lastGoodLifetimeSec(metas, isEarlyCatalog || catalogId === "tv-today"));
           rememberNextPage(metas.length);
           return clientResponse(response, isDynamicCatalog, false);
         }
@@ -1585,7 +1622,7 @@ const nuvioOriginal = {
           "X-Nuvio-Source": "live-kv"
         };
         const response = new Response(responseJsonBody, { headers: cacheHeaders });
-        storeGood(ctx, cache, cacheKey, lastGoodKey, responseJsonBody, cacheHeaders, 180);
+        storeGood(ctx, cache, cacheKey, lastGoodKey, responseJsonBody, cacheHeaders, 180, lastGoodLifetimeSec(earlyMetas, true));
         return clientResponse(response, true, false);
       }
 
@@ -1812,7 +1849,7 @@ const nuvioOriginal = {
       const response = new Response(responseJsonBody, { headers: cacheHeaders });
 
       if (partialDegraded) cacheLater(ctx, cache, cacheKey, new Response(responseJsonBody, { headers: cacheHeaders }));
-      else storeGood(ctx, cache, cacheKey, lastGoodKey, responseJsonBody, cacheHeaders, cacheMaxAge);
+      else storeGood(ctx, cache, cacheKey, lastGoodKey, responseJsonBody, cacheHeaders, cacheMaxAge, lastGoodLifetimeSec(metas, isTodayCatalog));
       rememberNextPage(metas.length);
       return clientResponse(response, isDynamicCatalog, false);
     }
