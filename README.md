@@ -1,4 +1,4 @@
-# Nuvio Ultimate Cinematic Pro (v9.4.23)
+# Nuvio Ultimate Cinematic Pro (v9.4.24)
 
 المصدر الرسمي الموحّد لـ **Cloudflare Worker (`worker.js`)** و**الفاحص الخارجي (`scanner.mjs`)**.
 
@@ -8,6 +8,7 @@
 * `src/shared/constants.mjs` — الثوابت المشتركة (الإصدارات، مفاتيح KV، الفلاتر).
 * `src/shared/calendar.mjs` — التقويم اليومي بتوقيت الرياض (UTC+3)، تقويم الأفلام، والوصف العربي.
 * `src/shared/kv-schema.mjs` — التحقق الصريح من سلامة بيانات KV عند القراءة.
+* `src/worker/episode-ledger.mjs` — سجل الحلقات المكتشفة بعد آخر نشر، لتوحيد رقم الحلقة بين الرئيسية والبحث والتفاصيل.
 * `src/poster-engine.mjs` — محرّك البوسترات المحلي المعزول (SVG للتلفزيون + JPEG للآيباد).
 * `scripts/aio-check.mjs` — أداة الفحص اليدوي المستوردة مباشرة من `scanner.mjs`.
 * `tests/` — اختبارات آلية مدمجة (`node --test`) بدون مكتبات خارجية.
