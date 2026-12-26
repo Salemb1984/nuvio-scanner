@@ -905,6 +905,7 @@ function clientResponse(response, isDynamic, hit) {
 // Each answer therefore stores "after N items comes TMDB page P"; without that record
 // (another data center, evicted cache) rounding up may repeat a page but never skips one.
 const TMDB_PAGE_SIZE = 20;
+const CATALOG_CURSOR_TTL_SEC = 2 * 3600; // one browsing session
 function buildCatalogCursorKey(workerOrigin, mediaType, catalogId, listParams, skip) {
   return buildStaleKey(workerOrigin, "cursor", [mediaType, catalogId, skip], listParams);
 }
@@ -920,7 +921,7 @@ async function resolveCatalogPage(cache, workerOrigin, mediaType, catalogId, lis
 function rememberCatalogPage(ctx, cache, workerOrigin, mediaType, catalogId, listParams, skip, count, page) {
   if (!cache || !(count > 0)) return;
   cacheLater(ctx, cache, buildCatalogCursorKey(workerOrigin, mediaType, catalogId, listParams, skip + count),
-    new Response(String(page + 1), { headers: { "Content-Type": "text/plain", "Cache-Control": "public, max-age=86400" } }));
+    new Response(String(page + 1), { headers: { "Content-Type": "text/plain", "Cache-Control": `public, max-age=${CATALOG_CURSOR_TTL_SEC}` } }));
 }
 
 // Awards requests are deduplicated within a catalog request, not across isolates/requests.

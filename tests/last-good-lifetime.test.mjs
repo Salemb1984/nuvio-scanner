@@ -50,3 +50,15 @@ test("backup copies: a date that has passed is not announced as upcoming, a late
     });
   }
 });
+
+test("the next-page cursor lives two hours and its key does not depend on the snapshot", async () => {
+  await withSeries(async (w) => {
+    w.air(1, [20]);
+    w.publish("a", "genA", { label: "جديد ح18", ep: 18 });
+    await w.get(SEARCH);
+    const [[url, { res }], ...others] = [...w.store].filter(([key]) => key.includes("/__last-good-v1/cursor/"));
+    assert.equal(others.length, 0);
+    assert.equal(res.headers.get("Cache-Control"), "public, max-age=7200");
+    assert.doesNotMatch(url, /genA/);
+  });
+});
