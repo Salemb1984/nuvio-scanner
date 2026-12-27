@@ -10,7 +10,7 @@ import { createRequestScopedEnv, readActiveSnapshotPointer, readPosterStateFromS
 import { PUBLISH_HEALTH_KV_KEY, classifyServingHealth } from "./src/shared/snapshot-sync.mjs";
 import { LEDGER_TITLES_HEADER, readEpisodeLedger, applyEpisodeLedger, detectEpisodeDiscovery, recordEpisodeDiscoveries, describeLedgerTitles, isBehindLedger } from "./src/worker/episode-ledger.mjs";
 import { createSubrequestBudget, countCacheCalls, canAfford } from "./src/worker/subrequest-budget.mjs";
-import { buildAppExtras, resolveRuntimeMinutes, topCast } from "./src/worker/title-details.mjs";
+import { buildAppExtras, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
 import { buildListItemsKey, readListItems, buildListItemsResponse } from "./src/worker/list-items-cache.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
@@ -1400,9 +1400,7 @@ const nuvioOriginal = {
       const releasedIso = dateStr ? `${dateStr}T00:00:00.000Z` : undefined;
       const genres = Array.isArray(details.genres) ? details.genres.map((g) => g.name).filter(Boolean) : [];
       const cast = topCast(details).map((c) => c.name);
-      const director = Array.isArray(details.credits?.crew)
-        ? details.credits.crew.filter((c) => c.job === "Director").slice(0, 2).map((c) => c.name)
-        : [];
+      const director = topDirectors(details).map((c) => c.name);
       const runtimeMins = resolveRuntimeMinutes(details, isMovie);
 
       const metaObj = {
@@ -1421,6 +1419,7 @@ const nuvioOriginal = {
         genres,
         cast,
         director,
+        ...resolveCountryAndLanguage(details),
         trailers: extractTrailers(details),
         links: buildMetaLinks(mediaType, resolvedImdbId, imdbRating, genres, cast, director),
         ...(isMovie

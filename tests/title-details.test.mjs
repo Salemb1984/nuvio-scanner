@@ -185,3 +185,27 @@ test("/status counts the posters that were redrawn in full and those that could 
     assert.match(after.note, /نسخة الخادم/);
   });
 });
+
+test("a title page sends up to 15 actors with photos, while links and the standard cast stay at 6", async () => {
+  const cast = Array.from({ length: 20 }, (_, i) => person(i + 1, "Actor " + (i + 1), "Role " + (i + 1), `/a${i + 1}.jpg`));
+  const { meta } = await getMovie({ details: { credits: { cast } } });
+  assert.equal(meta.app_extras.cast.length, 15);
+  assert.equal(meta.app_extras.cast[14].photo, "https://image.tmdb.org/t/p/w185/a15.jpg");
+  assert.equal(meta.cast.length, 6);
+  assert.equal(meta.links.filter((l) => l.category === "Cast").length, 6);
+});
+
+test("directors come with a photo and an id, once each and under the same name as the standard field", async () => {
+  const director = (id, name, profile_path) => ({ id, name, job: "Director", profile_path });
+  const { meta } = await getMovie({ details: { credits: { cast: [], crew: [director(8, "Fay Hill", "/fay.jpg"), { id: 8, name: "Fay Hill", job: "Writer" }, director(8, "Fay Hill", "/fay.jpg"), director(9, "Gus Kay", null)] } } });
+  assert.deepEqual(meta.app_extras.directors, [{ name: "Fay Hill", photo: "https://image.tmdb.org/t/p/w185/fay.jpg", tmdbId: 8 }, { name: "Gus Kay", tmdbId: 9 }]);
+  assert.deepEqual(meta.director, ["Fay Hill", "Gus Kay"]);
+});
+
+test("country and language are sent in Arabic, and left out when TMDB has none", async () => {
+  const both = (meta) => [meta.country, meta.language];
+  assert.deepEqual(both((await getMovie({ details: { origin_country: ["US", "GB", "FR"], original_language: "en" } })).meta), ["الولايات المتحدة، المملكة المتحدة", "الإنجليزية"]);
+  assert.deepEqual(both((await getMovie({ details: { origin_country: [], production_countries: [{ iso_3166_1: "JP" }], original_language: "ja" } })).meta), ["اليابان", "اليابانية"]);
+  assert.deepEqual(both((await getMovie({ details: { original_language: "xx" } })).meta), [undefined, undefined]);
+  assert.deepEqual(both((await getMovie({ details: { origin_country: ["not a code"], original_language: "cn" } })).meta), ["not a code", "الكَنْتُونية"]);
+});
