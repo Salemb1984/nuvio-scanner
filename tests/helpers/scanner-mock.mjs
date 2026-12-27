@@ -10,6 +10,11 @@ const storedAwards = {
 };
 // "aio-hang": AIOStreams accepts every request and never answers, as it did on 2026-12-26.
 const hang = scenario === "aio-hang";
+// Node's timers can fire a moment early: a request then ends while its phase has a little time left.
+if (hang) {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  AbortSignal.timeout = (ms) => timeout(Math.max(1, ms - 3));
+}
 const inDays = (n) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Riyadh" }).format(new Date(Date.now() + n * 86400000));
 const LOCK = hang ? "movie:200001" : null;
 const show = (id, extra = {}) => ({
