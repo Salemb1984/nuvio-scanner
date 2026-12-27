@@ -161,6 +161,22 @@ function rememberNegative(kind, id, fingerprint, now, delay, discovered = true) 
   scanSchedule.set(key, { fingerprint, checkedAt: now, nextAt: now + delay,
     seenAt: discovered ? now : (prev?.seenAt ?? now) });
 }
+// A search removes a title from the schedule before the answer is known, so the due times are copied first.
+const dueSince = new Map(), scannedTitles = new Set();
+function rememberDueTitles(now) {
+  dueSince.clear();
+  scannedTitles.clear();
+  for (const [key, row] of scanSchedule) if (row.nextAt <= now) dueSince.set(key, row.nextAt);
+}
+// A title that got no usable answer: its locks stay as they are, and it still counts as overdue.
+function deferTitle(kind, id) {
+  stats[kind === "movie" ? "moviesDeferred" : "seriesDeferred"]++;
+  scannedTitles.delete(scheduleId(kind, id));
+}
+function oldestDeferredAgeSec(now) {
+  const waiting = [...dueSince].filter(([key]) => !scannedTitles.has(key)).map(([, since]) => since);
+  return waiting.length ? Math.round((now - Math.min(...waiting)) / 1000) : 0;
+}
 function touchDiscovery(kind,id,now) {
   const row = scanSchedule.get(scheduleId(kind,id));
   if (row) row.seenAt = now;
@@ -254,6 +270,9 @@ const stats = {
   seriesMissHeld: 0,
   processingErrors: 0,
   scanCutShort: 0,
+  // Seconds per phase, and how long the oldest due title that got no answer has been waiting.
+  phaseSec: {},
+  oldestDeferredAge: 0,
   seriesLockedEarly: 0,
   seriesUnchanged: 0,
   aioRequests: 0,
@@ -439,10 +458,14 @@ async function mapWithConcurrency(items, limit, fn, shouldStop = () => false) {
 }
 
 // Searches until `deadlineMs`; whatever is left is counted and waits for the next run.
-async function scanUntil(deadlineMs, ids, fn) {
+async function scanUntil(deadlineMs, kind, ids, fn) {
   let started = 0;
   scanDeadlineMs = deadlineMs;
-  await mapWithConcurrency(ids, CONCURRENCY, (id) => { started++; return fn(id); }, () => scanTimeLeftMs() <= 0);
+  await mapWithConcurrency(ids, CONCURRENCY, (id) => {
+    started++;
+    scannedTitles.add(scheduleId(kind, id));
+    return fn(id);
+  }, () => scanTimeLeftMs() <= 0);
   scanDeadlineMs = Infinity;
   stats.scanCutShort += ids.length - started;
 }
@@ -1205,7 +1228,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
     `https://api.themoviedb.org/3/movie/${idStr}?api_key=${ENV.TMDB_API_KEY}&language=en-US&append_to_response=release_dates,external_ids,alternative_titles,translations`
   );
   if (!details || !details.id || String(details.id) !== idStr) {
-    stats.moviesDeferred++;
+    deferTitle("movie", idStr);
     return;
   }
 
@@ -1266,7 +1289,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
 
   const { fetchOk, streams, reason } = await fetchAioStreams("movie", imdbId);
   if (!fetchOk) {
-    stats.moviesDeferred++;
+    deferTitle("movie", idStr);
     console.warn(`[HOLD MOVIE] ${imdbId} ${reason}`);
     return;
   }
@@ -1282,7 +1305,7 @@ async function processMovie(tmdbId, existingLockMap, priorityHintSet, now, today
 
   if (!result.passed) {
     if (streams.some((row) => TRANSIENT_STREAM_ERROR_REGEX.test(extractStreamText(row)))) {
-      stats.moviesDeferred++;
+      deferTitle("movie", idStr);
       console.warn(`[HOLD MOVIE] ${imdbId} PARTIAL_RESPONSE`);
       return;
     }
@@ -1405,7 +1428,7 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
     `https://api.themoviedb.org/3/tv/${tvId}?api_key=${ENV.TMDB_API_KEY}&language=en-US&append_to_response=external_ids,alternative_titles,translations`
   );
   if (!details || !details.id || String(details.id) !== String(tvId)) {
-    stats.seriesDeferred++;
+    deferTitle("series", tvId);
     return;
   }
 
@@ -1547,7 +1570,7 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
     const response = await fetchAioStreams("series", `${imdbId}:${activeSeason}:${n}`);
     if (!response.fetchOk) {
       console.warn(`[HOLD] ${imdbId} S${activeSeason}E${n} ${response.reason}`);
-      stats.seriesDeferred++;
+      deferTitle("series", tvId);
       return;
     }
 
@@ -1566,7 +1589,7 @@ async function processSeries(tvId, existingLockMap, lockedSeriesKeysByTvId, now,
       if (DEBUG_LOGS) console.log(`[CHECK] ${imdbId} S${activeSeason}E${n} MATCH | ${sampleName}`);
     } else {
       if (reasons.INVALID_ROW || response.streams.some(row => TRANSIENT_STREAM_ERROR_REGEX.test(extractStreamText(row)))) {
-        stats.seriesDeferred++;
+        deferTitle("series", tvId);
         return;
       }
       consecutiveMisses++;
@@ -2332,6 +2355,12 @@ async function main() {
   const startMs = Date.now();
   const now = new Date();
   const todayStr = releaseDay(now);
+  let phaseStartMs = startMs;
+  const endPhase = (name) => {
+    const endMs = Date.now();
+    stats.phaseSec[name] = Math.round((endMs - phaseStartMs) / 100) / 10;
+    phaseStartMs = endMs;
+  };
 
   console.log(`=== Nuvio Scanner v${SCANNER_VERSION} (Hysteresis 2/3 | strict-v12 / seq-v13) ===`);
 
@@ -2376,6 +2405,8 @@ async function main() {
   try { loadSchedule(await kvGetJson(SCHEDULE_KEY,true),now.getTime()); }
   catch { scanSchedule.clear(); scheduleWritable = false; stats.scheduleReadErrors++; console.warn("[SCHEDULE] read failed; full scan without saved cooldowns"); }
 
+  rememberDueTitles(now.getTime());
+
   liveActiveMovieLocks.clear();
   liveActiveSeriesLocks.clear();
   await mapWithConcurrency(lockKeys, 8, async (fullKey) => {
@@ -2409,6 +2440,7 @@ async function main() {
   });
 
   if (stats.processingErrors) throw new Error("Existing lock read failed; aborting to preserve locks");
+  endPhase("locks");
   if (aioAvailable) {
     const { movieIds, seriesIds, rotatingAsian } = await fetchTmdbCandidates(todayStr);
 
@@ -2438,18 +2470,23 @@ async function main() {
       `[QUEUE] Movies: ${scanMovieIds.length} (hints:${priority.length}/${hints.length}) | Series: ${scanSeriesIds.length} | AsianSlot: ${rotatingAsian} | RotatingPage: ${stats.discoveryPage} | Concurrency: ${CONCURRENCY}x`
     );
 
+    endPhase("discovery");
     const budgetMs = resolveScanBudgetMs(process.env.SCAN_BUDGET_MS);
-    await scanUntil(startMs + budgetMs * MOVIE_SCAN_SHARE, scanMovieIds, (id) =>
+    await scanUntil(startMs + budgetMs * MOVIE_SCAN_SHARE, "movie", scanMovieIds, (id) =>
       processMovie(id, existingLockMap, priorityHintSet, now, todayStr, discoveredMovies.has(id) || priorityHintSet.has(id))
     );
+    endPhase("movies");
 
-    await scanUntil(startMs + budgetMs, scanSeriesIds, (id) =>
+    await scanUntil(startMs + budgetMs, "series", scanSeriesIds, (id) =>
       processSeries(id, existingLockMap, lockedSeriesKeysByTvId, now, todayStr, discoveredSeries.has(id))
     );
+    endPhase("series");
     if (stats.scanCutShort) {
       console.log(`::warning::AIOStreams is slow: ${stats.scanCutShort} titles were left for the next run (timeouts: ${stats.aioTimeouts}). Catalogs are still published.`);
     }
   }
+
+  stats.oldestDeferredAge = oldestDeferredAgeSec(now.getTime());
 
   console.log(`--- ACTIVE LOCKED SERIES (${activeSeriesReport.length}) ---`);
   for (const s of activeSeriesReport) {
@@ -2470,7 +2507,7 @@ async function main() {
       awardsDb,
       now,
       todayStr
-    );
+    ).finally(() => endPhase("catalogs"));
     const catalogNames = Object.keys(prebuiltBundle.catalogs || {});
     stats.prebuiltCatalogs = catalogNames.length;
     stats.prebuiltItems = catalogNames.reduce((acc, k) => acc + (prebuiltBundle.catalogs[k]?.length || 0), 0);
@@ -2524,6 +2561,7 @@ async function main() {
     } catch { stats.scheduleWriteErrors++; console.warn("[SCHEDULE] write failed"); }
   }
   console.log(`[EFFICIENCY] home-release skipped=${stats.moviesSkippedHomeRelease} | negative cooldown skipped=${stats.moviesSkippedNegative+stats.seriesSkippedNegative} | retired digital locks=${stats.digitalLocksRetired} | schedule entries=${stats.scheduleEntries} | prebuilt=${stats.prebuiltCatalogs}(${stats.prebuiltItems}) | discovery failures=${stats.discoveryFailures}`);
+  endPhase("publish");
   stats.finishedAt = new Date().toISOString();
   stats.durationSec = Math.round((Date.now() - startMs) / 1000);
 

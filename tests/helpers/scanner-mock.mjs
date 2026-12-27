@@ -40,6 +40,12 @@ globalThis.fetch = async (input, init = {}) => {
     if (LOCK && key.endsWith(LOCK)) {
       return json({ status: "active", confirmHits: 2, missStreak: 2, label: "نسخة مبكرة", filterVer: "strict-v12", isNewDigital: false, imdbId: "tt200001", title: "Film 200001", updatedAt: new Date().toISOString() });
     }
+    if (key.includes("schedule") && (hang || scenario === "due-title")) {
+      // Due since five hours: a title each scenario asks about ("aio-hang" gets no answer).
+      const nextAt = Date.now() - 5 * 3600000;
+      const row = { fingerprint: "old", checkedAt: nextAt - 3600000, nextAt, seenAt: nextAt - 3600000 };
+      return json({ schema: 1, entries: [[hang ? "movie:200001" : "movie:100002", row]] });
+    }
     if (scenario === "awards-partial" && key.includes(":awards:")) return json(storedAwards);
     return json({}, 404);
   }
