@@ -353,12 +353,29 @@ function kTables(data,p,end,tables,encode){
       }
       code*=2;
     }
-    tables[id]={lut,base,stop};
+    tables[id]={lut,base,stop,standard:!encode&&kIsStandardTable(data,start-1,p)};
   }
+}
+// True when the table at data[from..to) is one of the four the encoder below writes (KDHT).
+function kIsStandardTable(data,from,to){
+  for(let s=0;s<KDHT.length;){
+    let size=17;
+    for(let i=1;i<=16;i++)size+=KDHT[s+i];
+    if(KDHT[s]===data[from]){
+      if(size!==to-from)return false;
+      for(let i=1;i<size;i++)if(KDHT[s+i]!==data[from+i])return false;
+      return true;
+    }
+    s+=size;
+  }
+  return false;
 }
 const KENC=[];
 kTables(KDHT,0,KDHT.length,KENC,true);
-function kRead(data){
+// The badge covers only the top rows. With badgeRowsOnly, a poster whose remaining bits can be copied
+// unchanged (baseline, one scan, standard tables: about 79% of TMDB posters) is decoded just past the
+// badge, and frame.rest says where copying starts. Any other poster is decoded in full, as before.
+function kRead(data,badgeRowsOnly=false){
   let p=2,restart=0,frame=null,scans=0;
   const huff=[],quant=[];
   const word=i=>(data[i]<<8)|data[i+1];
@@ -411,6 +428,14 @@ function kRead(data){
       kRequire(start<=last&&last<=63&&lo<=13&&(!hi||hi===lo+1));
       kRequire(frame.progressive?(start===0?last===0:count===1):(!start&&last===63&&!hi&&!lo));
       if(!start&&!hi)for(const c of list)c.dcSet=true;
+      const rows=Math.ceil(kBadgeHeight(frame.w)/(8*frame.B));
+      if(badgeRowsOnly&&!frame.progressive&&!restart&&count===3&&rows<frame.ny&&
+        list.every((c,i)=>c===frame.parts[i]&&quant[c.qi]&&c.dc===huff[i?1:0]&&c.ac===huff[i?17:16]&&c.dc?.standard&&c.ac?.standard)){
+        // One extra unit: its DC value is stored relative to the last one under the badge.
+        frame.rest=kScan(data,p,frame,list,0,start,last,hi,lo,rows*frame.nx+1);
+        for(const c of frame.parts)c.q=quant[c.qi];
+        return frame;
+      }
       p=kScan(data,p,frame,list,restart,start,last,hi,lo);
       continue;
     } else kRequire(tag>=224&&tag<=239||tag===254);
@@ -418,7 +443,7 @@ function kRead(data){
   }
   throw new Error('Truncated poster');
 }
-function kScan(src,p,f,list,interval,start,last,hi,lo){
+function kScan(src,p,f,list,interval,start,last,hi,lo,limit=0){
   let bits=0,left=0,eob=0;
   const step=1<<lo;
   function fill(n){
@@ -495,7 +520,7 @@ function kScan(src,p,f,list,interval,start,last,hi,lo){
     }
     if(eob)eob--;
   }
-  const single=list.length===1,c0=list[0],count=single?c0.cols*c0.rows:f.nx*f.ny;
+  const single=list.length===1,c0=list[0],count=limit||(single?c0.cols*c0.rows:f.nx*f.ny);
   for(const c of list)c.pred=0;
   for(let i=0;i<count;i++){
     if(interval&&i&&i%interval===0){
@@ -514,11 +539,12 @@ function kScan(src,p,f,list,interval,start,last,hi,lo){
       }
     }
   }
+  if(limit)return {src,p,bits,left,count};
   kRequire(left<8&&src[p]===255);
   return p;
 }
 function kWrite(f){
-  const out=new Uint8Array(1048576);
+  const rest=f.rest,out=new Uint8Array(rest?rest.src.length+65536:1048576);
   let p=0,bits=0,left=0;
   function put(b){out[p++]=b;}
   function word(v){put(v>>8);put(v);}
@@ -548,7 +574,26 @@ function kWrite(f){
     push(code>>>5,code&31);
     if(n)push(v<0?v+(1<<n)-1:v,n);
   }
-  for(let my=0;my<f.ny;my++)for(let mx=0;mx<f.nx;mx++)for(let i=0;i<parts.length;i++){
+  const total=rest?rest.count:f.nx*f.ny;
+  // Everything after the badge rows, bit for bit, shifted to the new position.
+  function copyRest(){
+    const src=rest.src,end=src.length-2;
+    if(rest.left)push(rest.bits&((1<<rest.left)-1),rest.left);
+    const shift=left,mask=(1<<shift)-1;
+    let q=rest.p,acc=bits&mask;
+    while(q<end){
+      const b=src[q++];
+      if(b===255)kRequire(src[q++]===0);
+      acc=(acc<<8)|b;
+      const x=(acc>>>shift)&255;
+      out[p++]=x;if(x===255)out[p++]=0;
+      acc&=mask;
+    }
+    // A scan ends with one-bits as padding. If only those are left over, they are not needed.
+    bits=acc;left=acc===mask?0:shift;
+  }
+  for(let m=0;m<total;m++)for(let i=0;i<parts.length;i++){
+    const my=m/f.nx|0,mx=m%f.nx;
     const c=parts[i],d=c.coef,ac=KENC[i?17:16].lut,dc=KENC[i?1:0].lut;
     for(let y=0;y<c.b;y++)for(let x=0;x<c.a;x++){
       const off=((my*c.b+y)*c.stride+mx*c.a+x)*64;
@@ -563,6 +608,7 @@ function kWrite(f){
       if(zeros)emit(ac,0,0);
     }
   }
+  if(rest)copyRest();
   if(left)push((1<<(8-left))-1,8-left);
   word(65497);kRequire(p<=out.length);
   return out.subarray(0,p);
@@ -603,9 +649,10 @@ function kLabel(text){
   const s=Math.min(.025,282/x,34/(b-t)),width=Math.max(84,Math.ceil(x*s)+28);
   return {items,s,width,tx:325-(width+x*s)/2,ty:38-(t+b)*s/2};
 }
+const kBadgeHeight=w=>Math.ceil(72*w/340);
 function kOverlay(label,color,w){
   const scale=w/340,ratio=scale*label.s*40;
-  const left=Math.floor((325-label.width-7)*scale),stride=w-left,h=Math.ceil(72*scale);
+  const left=Math.floor((325-label.width-7)*scale),stride=w-left,h=kBadgeHeight(w);
   const ink=new Uint8Array(stride*h);
   for(const {key,x} of label.items){
     const g=kGlyph(key);
@@ -694,9 +741,12 @@ function kPaint(frame,label,color){
   }
 }
 function kFlatten(bytes,label,color){
-  const frame=kRead(bytes);
-  kPaint(frame,label,color);
-  return kWrite(frame);
+  const draw=badgeRowsOnly=>{
+    const frame=kRead(bytes,badgeRowsOnly);
+    kPaint(frame,label,color);
+    return kWrite(frame);
+  };
+  try{return draw(true);}catch{return draw(false);}
 }
 
 /*
