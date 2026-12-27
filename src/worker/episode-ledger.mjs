@@ -6,6 +6,8 @@ import { deriveTimeAwareEpisodePresentation, extractEpisodeMetaFromLabel, getHig
 import { isTodayCatalogLabel } from "../shared/calendar.mjs";
 
 export const LEDGER_TTL_SEC = 3 * 3600;
+// A confirmation renews an entry only when it is at least this old, so that visits do not each write.
+const LEDGER_RENEW_AFTER_SEC = 3600;
 export const LEDGER_TITLES_HEADER = "X-Nuvio-Titles";
 const MAX_LEDGER_ENTRIES = 200;
 const EARLY_COLOR = "f43f5e";
@@ -23,11 +25,13 @@ function isAhead(d, season, ep) {
   return d.ep > ep;
 }
 
+const isRenewal = (d, known) => versionOf(d) === versionOf(known) && d.recordedAt > known.recordedAt;
+
 function mergeLedgers(lists, nowMs) {
   const merged = {};
   for (const entries of lists) {
     for (const [id, d] of Object.entries(entries || {})) {
-      if (isFresh(d, nowMs) && (!merged[id] || isAhead(d, merged[id].season, merged[id].ep))) merged[id] = d;
+      if (isFresh(d, nowMs) && (!merged[id] || isAhead(d, merged[id].season, merged[id].ep) || isRenewal(d, merged[id]))) merged[id] = d;
     }
   }
   const kept = Object.entries(merged).sort((a, b) => b[1].recordedAt - a[1].recordedAt).slice(0, MAX_LEDGER_ENTRIES);
@@ -76,7 +80,10 @@ export function detectEpisodeDiscovery(status, details, snap, nowMs = Date.now()
 
   const contentId = details.external_ids?.imdb_id || `tmdb:${details.id}`;
   const published = publishedProgress(snap, details.id, contentId);
-  const record = { tmdbId: Number(details.id), contentId, season, ep, recordedAt: nowMs };
+  // When TMDB lists fewer episodes than the ledger, the status repeats the ledger's own number. That
+  // is no confirmation: renewing on it would keep a number the source has corrected alive for good.
+  const isConfirmed = !/^(preserved|adopted)_/.test(status.unifiedDecision || "");
+  const record = { tmdbId: Number(details.id), contentId, season, ep, isConfirmed, recordedAt: nowMs };
   if (!published || published.isEarly || !isAhead(record, published.season, published.ep)) return null;
 
   const at = new Date(nowMs).toISOString();
@@ -93,9 +100,12 @@ export function detectEpisodeDiscovery(status, details, snap, nowMs = Date.now()
   return record;
 }
 
-// Adds discoveries to `ledger` and stores them; nothing is written when none of them is new.
+// Adds discoveries to `ledger` and stores them; nothing is written when none of them is new or renews
+// an old entry. The one read and one write are part of CATALOG_CLOSING_CALLS.
 export function recordEpisodeDiscoveries({ env, cache, ctx, origin, ledger, discoveries, nowMs = Date.now() }) {
-  const fresh = discoveries.filter((d) => d && (!ledger[d.tmdbId] || isAhead(d, ledger[d.tmdbId].season, ledger[d.tmdbId].ep)));
+  const isWorthStoring = (d, known) => !known || isAhead(d, known.season, known.ep) ||
+    (d.isConfirmed && isRenewal(d, known) && nowMs - known.recordedAt >= LEDGER_RENEW_AFTER_SEC * 1000);
+  const fresh = discoveries.filter((d) => d && isWorthStoring(d, ledger[d.tmdbId]));
   if (!fresh.length || !env?.EARLY_KV || !cache || !origin) return ledger;
   const added = Object.fromEntries(fresh.map((d) => [d.tmdbId, d]));
   _memory.set(env.EARLY_KV, mergeLedgers([_memory.get(env.EARLY_KV), added], nowMs));

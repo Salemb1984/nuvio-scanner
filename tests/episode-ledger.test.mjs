@@ -97,6 +97,55 @@ test("a discovery expires after three hours", async () => {
   });
 });
 
+const LEDGER_KEY = "https://w.dev/__episode-ledger-v1", HOUR = 3600000;
+const publish18 = (w, slot) => w.publish(slot, "gen" + w.now, { label: "جديد ح18", ep: 18 });
+
+test("a discovery confirmed again after two hours lasts three hours from that confirmation", async () => {
+  await withSeries(async (w) => {
+    publish18(w, "a");
+    w.air(1, [20]);
+    await w.get(search("abc"));
+    w.advance(2 * HOUR);
+    publish18(w, "b");
+    await w.get(search("abc"));
+    w.advance(2 * HOUR);
+    publish18(w, "a");
+    assert.equal(await w.label(HOME), "اليوم ح20");
+    w.advance(HOUR + 1000);
+    publish18(w, "b");
+    assert.equal(await w.label(HOME), "جديد ح18");
+  });
+});
+
+test("a number the source has corrected is not kept alive by the ledger itself", async () => {
+  await withSeries(async (w) => {
+    publish18(w, "a");
+    w.air(1, [20]);
+    await w.get(search("abc"));
+    w.air(1, [18], riyadhDay(w.now - DAY));
+    w.advance(2 * HOUR);
+    publish18(w, "b");
+    await w.get(search("abc"));
+    await w.get(META);
+    w.advance(HOUR + 1000);
+    publish18(w, "a");
+    assert.equal(await w.label(HOME), "جديد ح18");
+  });
+});
+
+test("confirming within the first hour writes nothing", async () => {
+  await withSeries(async (w) => {
+    publish18(w, "a");
+    w.air(1, [20]);
+    await w.get(search("abc"));
+    const stored = w.store.get(LEDGER_KEY);
+    w.advance(HOUR / 2);
+    await w.get(search("other"));
+    await w.get(META);
+    assert.equal(w.store.get(LEDGER_KEY), stored);
+  });
+});
+
 test("incomplete season data and early-release badges never touch home", async () => {
   await withSeries(async (w) => {
     w.publish("a", "genA", { label: "جديد ح18", ep: 18 });
