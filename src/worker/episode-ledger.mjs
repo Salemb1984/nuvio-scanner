@@ -101,12 +101,17 @@ export function detectEpisodeDiscovery(status, details, snap, nowMs = Date.now()
 }
 
 // Adds discoveries to `ledger` and stores them; nothing is written when none of them is new or renews
-// an old entry. The one read and one write are part of CATALOG_CLOSING_CALLS.
-export function recordEpisodeDiscoveries({ env, cache, ctx, origin, ledger, discoveries, nowMs = Date.now() }) {
-  const isWorthStoring = (d, known) => !known || isAhead(d, known.season, known.ep) ||
+// an old entry. The one read and one write are part of CATALOG_CLOSING_CALLS. Each new episode logs
+// one line, so that the daily number per data center can be counted.
+export function recordEpisodeDiscoveries({ env, cache, ctx, origin, ledger, discoveries, colo, nowMs = Date.now() }) {
+  const isNew = (d, known) => !known || isAhead(d, known.season, known.ep);
+  const isWorthStoring = (d, known) => isNew(d, known) ||
     (d.isConfirmed && isRenewal(d, known) && nowMs - known.recordedAt >= LEDGER_RENEW_AFTER_SEC * 1000);
   const fresh = discoveries.filter((d) => d && isWorthStoring(d, ledger[d.tmdbId]));
   if (!fresh.length || !env?.EARLY_KV || !cache || !origin) return ledger;
+  for (const d of fresh) {
+    if (isNew(d, ledger[d.tmdbId])) console.log(`[Nuvio] episode-discovered colo=${colo || "unknown"} id=${d.contentId} S${d.season}E${d.ep}`);
+  }
   const added = Object.fromEntries(fresh.map((d) => [d.tmdbId, d]));
   _memory.set(env.EARLY_KV, mergeLedgers([_memory.get(env.EARLY_KV), added], nowMs));
   ctx?.waitUntil?.((async () => {

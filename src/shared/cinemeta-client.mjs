@@ -57,23 +57,35 @@ export function normalizeCinemetaVideos(rawVideos, imdbId) {
   return normalized;
 }
 
-export async function fetchCinemetaSeriesVideos(imdbId, cacheTtl = 900, fetchImpl = fetch, timeoutMs = 2500) {
+const normalizeImdbRating = (value) => {
+  const rating = Number(value);
+  return rating > 0 && rating <= 10 ? rating.toFixed(1) : null;
+};
+
+// The episodes and the IMDb rating from one request. null means that Cinemeta did not answer;
+// `imdbRating: null` means that it answered and has no rating.
+export async function fetchCinemetaDocument(imdbId, { mediaType = "series", cacheTtl = 900, fetchImpl = fetch, timeoutMs = 2500 } = {}) {
   if (!imdbId || !/^tt\d{1,12}$/i.test(imdbId)) return null;
   try {
     const res = await fetchImpl(
-      `https://v3-cinemeta.strem.io/meta/series/${encodeURIComponent(imdbId)}.json`,
+      `https://v3-cinemeta.strem.io/meta/${mediaType}/${encodeURIComponent(imdbId)}.json`,
       {
         signal: AbortSignal.timeout(timeoutMs),
         cf: { cacheTtl, cacheEverything: true }
       }
     );
+    if (res?.status === 404) return { videos: [], imdbRating: null };
     if (!res?.ok) return null;
     const data = await res.json();
-    const videos = normalizeCinemetaVideos(data?.meta?.videos, imdbId);
-    return videos.length > 0 ? videos : null;
+    return { videos: normalizeCinemetaVideos(data?.meta?.videos, imdbId), imdbRating: normalizeImdbRating(data?.meta?.imdbRating) };
   } catch {
     return null;
   }
+}
+
+export async function fetchCinemetaSeriesVideos(imdbId, cacheTtl = 900, fetchImpl = fetch, timeoutMs = 2500) {
+  const doc = await fetchCinemetaDocument(imdbId, { cacheTtl, fetchImpl, timeoutMs });
+  return doc?.videos.length ? doc.videos : null;
 }
 
 export function filterPhantomFutureEpisodes(videos, details, todayStr) {

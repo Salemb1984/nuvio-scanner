@@ -741,12 +741,19 @@ function kPaint(frame,label,color){
   }
 }
 function kFlatten(bytes,label,color){
+  let isFull;
   const draw=badgeRowsOnly=>{
     const frame=kRead(bytes,badgeRowsOnly);
+    isFull=!frame.rest;
     kPaint(frame,label,color);
     return kWrite(frame);
   };
-  try{return draw(true);}catch{return draw(false);}
+  try{
+    let data;
+    try{data=draw(true);}catch{data=draw(false);}
+    if(isFull)recordTelemetry("jpegFullRedraw");
+    return data;
+  }catch(error){recordTelemetry("jpegDrawFailed");throw error;}
 }
 
 /*
