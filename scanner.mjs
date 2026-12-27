@@ -312,14 +312,14 @@ let aioCooldownUntilMs = 0;
 let scanDeadlineMs = Infinity;
 const scanTimeLeftMs = () => scanDeadlineMs - Date.now();
 
+// No wait may outlast the phase: the movies would use up the time of the series.
+const waitWithinPhase = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Math.min(ms, scanTimeLeftMs()))));
+
 function waitForAioSlot() {
   const task = aioPacerChain.then(async () => {
     const now = Date.now();
-    const cooldownWait = Math.max(0, aioCooldownUntilMs - now);
-    if (cooldownWait > 0) {
-      await new Promise((r) => setTimeout(r, cooldownWait));
-    }
-    await new Promise((r) => setTimeout(r, AIO_MIN_GAP_MS));
+    if (aioCooldownUntilMs > now) await waitWithinPhase(aioCooldownUntilMs - now);
+    await waitWithinPhase(AIO_MIN_GAP_MS);
   });
   aioPacerChain = task.catch(() => {});
   return task;
