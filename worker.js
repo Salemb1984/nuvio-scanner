@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.4.26 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.5.0 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -664,7 +664,8 @@ async function getSeasonEarlyLockDirect(env, tvId, season, health = null) {
   return await getLockedEarlyStatus(env, `tv:${tvId}:s${season}:range`, health);
 }
 
-// Returns { videos, imdbRating } (the rating may be a promise). The rating comes from the Cinemeta document that holds the episodes;
+// Returns { videos, imdbRating }; the rating may be a promise. It comes from the Cinemeta document
+// that holds the episodes:
 // undefined means that Cinemeta did not answer, and null that it has no rating.
 async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnapshot, health = null) {
   const imdbId = baseContentId?.startsWith("tt")
@@ -2082,7 +2083,7 @@ function getSeasonEpisodeCount(details, seasonNumber) {
 // Best Picture winners and all Oscar winners. Every page needs both lists in full, to drop repeated
 // films and to sort the whole catalog, so they are read once a day and kept as one document.
 const OSCAR_LIST_IDS = [28, 3679];
-const OSCAR_LIST_MAX_PAGES = 6; // 5 each in December 2026; more would not fit the subrequest limit
+const OSCAR_LIST_MAX_PAGES = 6; // at most 5 in December 2026; more would not fit the subrequest limit
 const OSCAR_FILMS_TTL_SEC = 86400;
 async function loadOscarFilms(apiKey, cache, ctx, workerOrigin, health) {
   const filmsKey = new Request(`${workerOrigin}/__oscar-films-v1`, { method: "GET" });
