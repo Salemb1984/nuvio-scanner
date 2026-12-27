@@ -1,4 +1,4 @@
-# Nuvio Ultimate Cinematic Pro (v9.5.0)
+# Nuvio Ultimate Cinematic Pro (v9.5.1)
 
 المصدر الرسمي الموحّد لـ **Cloudflare Worker (`worker.js`)** و**الفاحص الخارجي (`scanner.mjs`)**.
 
@@ -10,7 +10,8 @@
 * `src/shared/kv-schema.mjs` — التحقق الصريح من سلامة بيانات KV عند القراءة.
 * `src/worker/episode-ledger.mjs` — سجل الحلقات المكتشفة بعد آخر نشر، لتوحيد رقم الحلقة بين الرئيسية والبحث والتفاصيل.
 * `src/worker/subrequest-budget.mjs` — عدّاد طلبات Cloudflare لكل قائمة (حد الخطة المجانية 50).
-* `src/worker/title-details.mjs` — حقول صفحة التفاصيل الإضافية: الممثلون وصورهم، والصانع، والتصنيف العمري، ومدة الحلقة.
+* `src/worker/title-details.mjs` — حقول صفحة التفاصيل الإضافية: الممثلون وصورهم، والمخرج، والصانع، والبلد واللغة، والتصنيف العمري، ومدة الحلقة.
+* `src/worker/person-search.mjs` — البحث باسم الممثل أو المخرج: مطابقة الاسم بالعربية والإنجليزية، واختيار الأعمال، وصفحة الشخص.
 * `src/worker/list-items-cache.mjs` — ملف واحد محفوظ لأعمال كل صفحة في القوائم.
 * `src/poster-engine.mjs` — محرّك البوسترات المحلي المعزول (SVG للتلفزيون + JPEG للآيباد).
 * `scripts/aio-check.mjs` — أداة الفحص اليدوي المستوردة مباشرة من `scanner.mjs`.

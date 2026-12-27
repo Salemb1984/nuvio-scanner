@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.5.0 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.5.1 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -10,7 +10,8 @@ import { createRequestScopedEnv, readActiveSnapshotPointer, readPosterStateFromS
 import { PUBLISH_HEALTH_KV_KEY, classifyServingHealth } from "./src/shared/snapshot-sync.mjs";
 import { LEDGER_TITLES_HEADER, readEpisodeLedger, applyEpisodeLedger, detectEpisodeDiscovery, recordEpisodeDiscoveries, describeLedgerTitles, isBehindLedger } from "./src/worker/episode-ledger.mjs";
 import { createSubrequestBudget, countCacheCalls, canAfford } from "./src/worker/subrequest-budget.mjs";
-import { buildAppExtras, resolveRuntimeMinutes, topCast } from "./src/worker/title-details.mjs";
+import { buildPersonMeta, describeDepartment, findPeople, isArabicText, selectWorks, tidyQuery } from "./src/worker/person-search.mjs";
+import { buildAppExtras, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
 import { buildListItemsKey, readListItems, buildListItemsResponse } from "./src/worker/list-items-cache.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
@@ -294,6 +295,31 @@ const CATALOGS = [
     type: "series",
     id: "tv-search",
     name: "Search",
+    extra: [
+      { name: "search", isRequired: true },
+      { name: "skip", isRequired: false }
+    ]
+  },
+  // For search only: a required `search` keeps them off Home. Empty rows are hidden by the apps.
+  {
+    type: "person",
+    id: "people-search",
+    name: "People",
+    extra: [{ name: "search", isRequired: true }]
+  },
+  {
+    type: "movie",
+    id: "mov-person-search",
+    name: "Person's Works",
+    extra: [
+      { name: "search", isRequired: true },
+      { name: "skip", isRequired: false }
+    ]
+  },
+  {
+    type: "series",
+    id: "tv-person-search",
+    name: "Person's Works",
     extra: [
       { name: "search", isRequired: true },
       { name: "skip", isRequired: false }
@@ -1230,16 +1256,16 @@ const nuvioOriginal = {
         version: ADDON_VERSION,
         name: "Nuvio Ultimate Cinematic Pro",
         description: `v${ADDON_VERSION} Ultimate Cinematic Catalog & Early Releases (TMDB + Local Posters)`,
-        idPrefixes: ["tt", "tmdb:"],
+        idPrefixes: ["tt", "tmdb:", "person:"],
         resources: [
           "catalog",
           {
             name: "meta",
-            types: ["movie", "series"],
-            idPrefixes: ["tt", "tmdb:"]
+            types: ["movie", "series", "person"],
+            idPrefixes: ["tt", "tmdb:", "person:"]
           }
         ],
-        types: ["movie", "series"],
+        types: ["movie", "series", "person"],
         catalogs: CATALOGS_WITH_EXTRAS
       };
       return new Response(JSON.stringify(manifest), {
@@ -1259,6 +1285,12 @@ const nuvioOriginal = {
       const mediaType = safeDecode(rawPathSegments[2] || "");
       const rawIdSeg = (rawPathSegments[3] || "").replace(/\.json$/i, "");
       const cleanId = safeDecode(rawIdSeg).trim();
+
+      if (mediaType === "person") {
+        const personId = cleanId.match(PERSON_ID)?.[1];
+        if (!personId) return new Response(JSON.stringify({ meta: null }), { headers });
+        return servePersonMeta(personId, { apiKey, cache: typeof caches !== "undefined" ? caches.default : null, ctx, workerOrigin, headers });
+      }
 
       if (!["movie", "series"].includes(mediaType) || ! /^(?:tt\d{1,12}|tmdb:\d{1,12})(?::\d{1,5}:\d{1,5})?$/.test(cleanId)) {
         return new Response(JSON.stringify({ meta: null }), { headers });
@@ -1400,9 +1432,7 @@ const nuvioOriginal = {
       const releasedIso = dateStr ? `${dateStr}T00:00:00.000Z` : undefined;
       const genres = Array.isArray(details.genres) ? details.genres.map((g) => g.name).filter(Boolean) : [];
       const cast = topCast(details).map((c) => c.name);
-      const director = Array.isArray(details.credits?.crew)
-        ? details.credits.crew.filter((c) => c.job === "Director").slice(0, 2).map((c) => c.name)
-        : [];
+      const director = topDirectors(details).map((c) => c.name);
       const runtimeMins = resolveRuntimeMinutes(details, isMovie);
 
       const metaObj = {
@@ -1421,6 +1451,7 @@ const nuvioOriginal = {
         genres,
         cast,
         director,
+        ...resolveCountryAndLanguage(details),
         trailers: extractTrailers(details),
         links: buildMetaLinks(mediaType, resolvedImdbId, imdbRating, genres, cast, director),
         ...(isMovie
@@ -1481,6 +1512,13 @@ const nuvioOriginal = {
 
       const cleanType = mediaType === "series" ? "series" : "movie";
       const cleanId = rawId.trim().slice(0, 64);
+      const personId = cleanId.match(PERSON_ID)?.[1];
+      if (personId) {
+        const photoUrl = await resolvePersonPhoto(personId, { apiKey, cache, ctx, workerOrigin });
+        return photoUrl
+          ? new Response(null, { status: 302, headers: { "Location": photoUrl } })
+          : new Response("Poster not found", { status: 404, headers: { "Cache-Control": "no-store" } });
+      }
       if (!/^(?:tt\d+|tmdb:\d+|\d+)$/.test(cleanId)) {
         return new Response("Invalid id format", { status: 400 });
       }
@@ -1573,6 +1611,14 @@ const nuvioOriginal = {
       }
 
       const cache = countCacheCalls(typeof caches !== "undefined" ? caches.default : null, budget);
+      if (catalogId === "people-search") {
+        const { people } = skip > 0 ? { people: [] } : await loadPersonSearch(searchQuery, { apiKey, cache, ctx, workerOrigin, health });
+        const isUnanswered = health.failed && !people.length;
+        return new Response(JSON.stringify({ metas: people.map(renderPersonCard), cacheMaxAge: isUnanswered ? 0 : 3600 }), {
+          status: isUnanswered ? 503 : 200,
+          headers: { ...headers, "Cache-Control": "no-store", "X-Nuvio-Count": String(people.length), "X-Nuvio-Version": ADDON_VERSION }
+        });
+      }
       const listParams = { genre: extraFilter, search: searchQuery.trim() };
       const page = await resolveCatalogPage(cache, workerOrigin, mediaType, catalogId, listParams, skip);
       if (page > 500) return new Response(JSON.stringify({ metas: [] }), { headers });
@@ -1691,6 +1737,14 @@ const nuvioOriginal = {
         const oscarRaw = await fetchOscarCatalogItems(apiKey, extraFilter, page, { cache, ctx, workerOrigin, health });
         if (health.failed && oscarRaw.length === 0) return degraded();
         taggedItems = oscarRaw.map((it) => ({ ...it, _resolvedType: "movie" }));
+      } else if (catalogId === "mov-person-search" || catalogId === "tv-person-search") {
+        const { works } = await loadPersonSearch(searchQuery, { apiKey, cache, ctx, workerOrigin, health });
+        const pageWorks = (works?.[mediaType] || []).slice((page - 1) * TMDB_PAGE_SIZE, page * TMDB_PAGE_SIZE);
+        if (!pageWorks.length) {
+          if (health.failed) return degraded();
+          return new Response(JSON.stringify({ metas: [], cacheMaxAge: 3600 }), { headers: { ...headers, "Cache-Control": "no-store", "X-Nuvio-Count": "0", "X-Nuvio-Version": ADDON_VERSION } });
+        }
+        taggedItems = pageWorks.map((it) => ({ ...it, _resolvedType: mediaType }));
       } else {
         const tmdbUrl = buildTmdbUrl(mediaType, catalogId, extraFilter, searchQuery, page, apiKey);
         const listCacheTtl = isTodayCatalog ? 300 : 1800;
@@ -2079,6 +2133,76 @@ function getSeasonEpisodeCount(details, seasonNumber) {
   return target && target.episode_count > 0 ? Number(target.episode_count) : null;
 }
 
+
+const PERSON_ID = /^person:(\d{1,12})$/;
+const PERSON_TTL_SEC = 86400;
+const PERSON_NOT_FOUND_TTL_SEC = 6 * 3600;
+// The people a query means, and the works of the first one. The three lists of a search share this
+// document: they arrive together, again after every pause in typing.
+async function loadPersonSearch(searchQuery, { apiKey, cache, ctx, workerOrigin, health }) {
+  const query = tidyQuery(searchQuery);
+  const key = new Request(`${workerOrigin}/__person-search-v1/${encodeURIComponent(query)}`, { method: "GET" });
+  const saved = await safeCacheMatch(cache, key);
+  if (saved) try { return await saved.json(); } catch { warnOnce("person-search-json"); }
+
+  const fetchTmdb = (path, params = "") => fetchTmdbJsonSafe(`https://api.themoviedb.org/3/${path}?api_key=${apiKey}${params}`, 3600, 4500, 1, health);
+  // The answer carries names in the script of the query, so that they can be compared with it.
+  const language = isArabicText(query) ? "ar-SA" : "en-US";
+  const people = await findPeople(query, {
+    search: (text) => fetchTmdb("search/person", `&language=${language}&include_adult=false&query=${encodeURIComponent(text)}`),
+    loadNames: (id) => fetchTmdb(`person/${id}`, "&append_to_response=translations")
+  });
+  const credits = people.length ? await fetchTmdb(`person/${people[0].id}/combined_credits`, "&language=en-US") : null;
+  const works = credits ? selectWorks(credits, isExcludedWork) : null;
+  const doc = { people, works };
+  if (!health.failed) cacheLater(ctx, cache, key, new Response(JSON.stringify(doc), {
+    headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${people.length ? PERSON_TTL_SEC : PERSON_NOT_FOUND_TTL_SEC}` }
+  }));
+  return doc;
+}
+
+// The exclusions that a list item already shows; the others need its details, as in every list.
+const isExcludedWork = (work) =>
+  EXCLUDED_INDIAN_LANGS.has(work.original_language) || Boolean(work.origin_country?.includes("IN")) ||
+  (work.media_type === "tv" && Boolean(work.genre_ids?.some((id) => EXCLUDED_TV_GENRES.has(id))));
+
+const personPhotoUrl = (profilePath) => `https://image.tmdb.org/t/p/w342${profilePath}`;
+const renderPersonCard = ({ id, name, profilePath, department, knownFor }) => ({
+  id: `person:${id}`,
+  type: "person",
+  name,
+  poster: personPhotoUrl(profilePath),
+  description: [describeDepartment(department), knownFor.join("، ")].filter(Boolean).join(" • ")
+});
+
+async function servePersonMeta(personId, { apiKey, cache, ctx, workerOrigin, headers }) {
+  const key = new Request(`${workerOrigin}/__person-meta-v1/${ADDON_VERSION}/${personId}`, { method: "GET" });
+  const saved = await safeCacheMatch(cache, key);
+  if (saved) return clientResponse(saved, false, true);
+  const lastGoodKey = buildStaleKey(workerOrigin, "meta", ["person", personId]);
+  const health = { failed: false };
+  const details = await fetchTmdbJsonSafe(`https://api.themoviedb.org/3/person/${personId}?api_key=${apiKey}&language=en-US&append_to_response=translations`, 3600, 4500, 1, health);
+  if (!details?.id || !details.name) {
+    const stale = await readLastGood(cache, lastGoodKey);
+    return new Response(stale ? stale.body : JSON.stringify({ meta: null }), {
+      status: stale ? 200 : 503, headers: { ...headers, "Cache-Control": "no-store", "X-Nuvio-Cache": stale ? "STALE" : "MISS", "X-Nuvio-Version": ADDON_VERSION }
+    });
+  }
+  const body = JSON.stringify({ meta: buildPersonMeta(details), cacheMaxAge: 3600, staleRevalidate: 300, staleError: 86400 });
+  const cacheHeaders = { ...headers, "Cache-Control": `public, max-age=${PERSON_TTL_SEC}`, "X-Nuvio-Dynamic": "0" };
+  storeGood(ctx, cache, key, lastGoodKey, body, cacheHeaders, PERSON_TTL_SEC, LAST_GOOD_FINISHED_SEC);
+  return clientResponse(new Response(body, { headers: cacheHeaders }), false, false);
+}
+
+async function resolvePersonPhoto(personId, { apiKey, cache, ctx, workerOrigin }) {
+  const saved = await getCachedPosterUrl(cache, workerOrigin, "person", personId, "photo");
+  if (saved?.posterUrl) return saved.posterUrl;
+  const person = await fetchTmdbJsonSafe(`https://api.themoviedb.org/3/person/${personId}?api_key=${apiKey}`, 3600, 4500, 1);
+  if (!person?.profile_path) return null;
+  const photoUrl = personPhotoUrl(person.profile_path);
+  ctx?.waitUntil?.(setCachedPosterUrl(cache, workerOrigin, "person", personId, "photo", photoUrl, PERSON_TTL_SEC));
+  return photoUrl;
+}
 
 // Best Picture winners and all Oscar winners. Every page needs both lists in full, to drop repeated
 // films and to sort the whole catalog, so they are read once a day and kept as one document.
