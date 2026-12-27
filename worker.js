@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.4.26 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.5.0 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -10,6 +10,7 @@ import { createRequestScopedEnv, readActiveSnapshotPointer, readPosterStateFromS
 import { PUBLISH_HEALTH_KV_KEY, classifyServingHealth } from "./src/shared/snapshot-sync.mjs";
 import { LEDGER_TITLES_HEADER, readEpisodeLedger, applyEpisodeLedger, detectEpisodeDiscovery, recordEpisodeDiscoveries, describeLedgerTitles, isBehindLedger } from "./src/worker/episode-ledger.mjs";
 import { createSubrequestBudget, countCacheCalls, canAfford } from "./src/worker/subrequest-budget.mjs";
+import { buildAppExtras, resolveRuntimeMinutes, topCast } from "./src/worker/title-details.mjs";
 import { buildListItemsKey, readListItems, buildListItemsResponse } from "./src/worker/list-items-cache.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
@@ -31,7 +32,7 @@ import {
   EXCLUDED_TODAY_TV_GENRES,
   GUARANTEED_OSCAR_IDS
 } from "./src/shared/constants.mjs";
-import { fetchCinemetaSeriesVideos, isCinemetaVideoListComplete, filterPhantomFutureEpisodes, applyEarlyEpisodeMarks } from "./src/shared/cinemeta-client.mjs";
+import { fetchCinemetaDocument, fetchCinemetaSeriesVideos, isCinemetaVideoListComplete, filterPhantomFutureEpisodes, applyEarlyEpisodeMarks } from "./src/shared/cinemeta-client.mjs";
 import { shouldRescueEpisodesWithTvMaze, fetchTvMazeSeriesVideos } from "./src/shared/tvmaze-client.mjs";
 import { mergeTvMazeRescueVideos, findActiveSeasonNeedingSupplement } from "./src/shared/episode-resolver.mjs";
 import { CINEMETA_SNAPSHOT_KEY, shouldFetchCinemetaForSeriesBadge, buildCinemetaSeriesOverlay } from "./src/shared/cinemeta-series.mjs";
@@ -82,6 +83,8 @@ const telemetry = {
   jpegRescuedW185: 0,
   jpegOriginalFallback: 0,
   jpegRedirectFallback: 0,
+  jpegFullRedraw: 0,
+  jpegDrawFailed: 0,
   catalogPrebuiltHits: 0,
   catalogLiveHits: 0,
   catalogDegraded: 0,
@@ -569,6 +572,13 @@ async function fetchCinemetaMetaFallback(mediaType, imdbId) {
   }
 }
 
+const RATING_RETRY_TTL_SEC = 600;
+// The rating alone, with a short limit: the page is complete without it.
+async function lookUpImdbRating(mediaType, imdbId) {
+  if (!imdbId?.startsWith("tt")) return null;
+  return (await fetchCinemetaDocument(imdbId, { mediaType, cacheTtl: 3600, timeoutMs: 1500 }))?.imdbRating;
+}
+
 async function resolveGlobalEnglishOrArabicTitle(details, fallbackItem = null, isMovie = true, health = null) {
   const candidates = [];
   const origLang = (details?.original_language || fallbackItem?.original_language || "").toLowerCase();
@@ -654,6 +664,9 @@ async function getSeasonEarlyLockDirect(env, tvId, season, health = null) {
   return await getLockedEarlyStatus(env, `tv:${tvId}:s${season}:range`, health);
 }
 
+// Returns { videos, imdbRating }; the rating may be a promise. It comes from the Cinemeta document
+// that holds the episodes:
+// undefined means that Cinemeta did not answer, and null that it has no rating.
 async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnapshot, health = null) {
   const imdbId = baseContentId?.startsWith("tt")
     ? baseContentId
@@ -670,14 +683,20 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
     if (cachedMerged.activeSeasonData?.season_number) {
       seasonSnapshot?.set(cachedMerged.activeSeasonData.season_number, cachedMerged.activeSeasonData);
     }
-    return cachedMerged.videos;
+    return {
+      videos: cachedMerged.videos,
+      imdbRating: cachedMerged.imdbRating === undefined ? lookUpImdbRating("series", imdbId) : cachedMerged.imdbRating
+    };
   }
 
   let videos = null;
   let supplementedSeasonData = null;
   let usedCinemeta = false;
+  let imdbRating = imdbId ? undefined : null;
   if (imdbId) {
-    const cinemetaVideos = await fetchCinemetaSeriesVideos(imdbId, cacheTtl);
+    const cinemetaDoc = await fetchCinemetaDocument(imdbId, { cacheTtl });
+    const cinemetaVideos = cinemetaDoc?.videos;
+    imdbRating = cinemetaDoc?.imdbRating;
     if (isCinemetaVideoListComplete(cinemetaVideos, details)) {
       const sanitized = filterPhantomFutureEpisodes(cinemetaVideos, details, todayStr);
       seasonSnapshot?.set(CINEMETA_SNAPSHOT_KEY, sanitized);
@@ -757,16 +776,16 @@ async function buildSeriesVideosList(details, baseContentId, apiKey, seasonSnaps
       });
       if (merged.rescued) {
         seasonSnapshot?.set(CINEMETA_SNAPSHOT_KEY, merged.videos);
-        return merged.videos;
+        return { videos: merged.videos, imdbRating };
       }
     }
   }
 
   if (Array.isArray(videos) && videos.length > 0 && edgeCache && edgeCacheKey) {
     const mergedTtl = computeMergedEpisodesCacheTtl(videos, details, todayStr);
-    await writeMergedVideosEdgeCache(edgeCache, edgeCacheKey, { videos, usedCinemeta, activeSeasonData: supplementedSeasonData }, mergedTtl);
+    await writeMergedVideosEdgeCache(edgeCache, edgeCacheKey, { videos, usedCinemeta, activeSeasonData: supplementedSeasonData, imdbRating }, mergedTtl);
   }
-  return videos;
+  return { videos, imdbRating };
 }
 
 async function buildTmdbSeriesVideosList(details, baseContentId, apiKey, seasonSnapshot, health = null) {
@@ -1159,6 +1178,7 @@ const nuvioOriginal = {
           }
         : { available: false, fallbackGuaranteedCount: GUARANTEED_OSCAR_IDS.size };
 
+      const episodeLedger = await readEpisodeLedger(env, cache, workerOrigin);
       maybeResetTelemetry();
       const statusReport = {
         addon: "Nuvio Ultimate Cinematic Pro",
@@ -1182,6 +1202,14 @@ const nuvioOriginal = {
       prebuiltCatalogs: prebuiltSummary,
         awardsKv: awardsSummary,
         persistentMetrics: { lastSuccessfulPublishAt: publishHealthDoc?.lastSuccessfulPublishAt || snapshotPointerDoc?.updatedAt || null, activeGenerationAgeSec: snapshotPointerDoc?.updatedAt && Number.isFinite(Date.parse(snapshotPointerDoc.updatedAt)) ? Math.max(0, Math.round((Date.now() - Date.parse(snapshotPointerDoc.updatedAt)) / 1000)) : null, servedGenerationId: snapshotPointerDoc?.generationId || prebuiltDoc?.generationId || null, partialWriteFailures: Number(publishHealthDoc?.partialWriteFailures || 0), pointerWriteFailures: Number(publishHealthDoc?.pointerWriteFailures || 0), consecutivePublishFailures: Number(publishHealthDoc?.consecutivePublishFailures || 0), lastRollbackReason: publishHealthDoc?.lastFailureReason || telemetry.lastRollbackReason || null, snapshotConsistency: Boolean(snapshotPointerDoc && prebuiltDoc && (!prebuiltDoc.generationId || prebuiltDoc.generationId === snapshotPointerDoc.generationId)), snapshotConsistent: Boolean(statusSnap?.consistent), responseConsistent: telemetry.itemPosterChecks ? telemetry.posterHashMismatchCount === 0 : null, responseConsistencyScope: "cached_item_poster_url_hash", itemPosterChecks: telemetry.itemPosterChecks, staleItemCount: telemetry.staleItemCount, posterHashMismatchCount: telemetry.posterHashMismatchCount, itemCacheHits: telemetry.itemCacheHits, itemCacheRevalidated: telemetry.itemCacheRevalidated, lastSuccessfulRecoveryAt: publishHealthDoc?.lastSuccessfulRecoveryAt || null, scannerHealthy: typeof scannerHeartbeat?.scannerHealthy === "boolean" ? scannerHeartbeat.scannerHealthy : Boolean(scannerHeartbeat?.healthy), publishHealthy: typeof scannerHeartbeat?.publishHealthy === "boolean" ? scannerHeartbeat.publishHealthy : Boolean(scannerHeartbeat?.prebuiltWritten), servingHealthy: statusServing.servingHealthy, servingState: statusServing.servingState, snapshotSource: statusSnap?.source || "none" },
+      thisWorkerInstance: {
+        note: "أرقام نسخة الخادم التي ردّت على هذا الطلب وحدها منذ windowStartedAt، وتُصفّر كل ساعة. سجل الحلقات يخص مركز البيانات الحالي.",
+        windowStartedAt: new Date(telemetryStartedAt).toISOString(),
+        dataCenter: request.cf?.colo || null,
+        episodeLedgerSize: Object.keys(episodeLedger).length,
+        jpegFullRedraw: telemetry.jpegFullRedraw,
+        jpegDrawFailed: telemetry.jpegDrawFailed
+      },
       workerMemoryMetrics: getTelemetrySnapshot(),
       diagnostics: getTelemetrySnapshot(),
         externalScanner: {
@@ -1266,6 +1294,9 @@ const nuvioOriginal = {
         return clientResponse(cachedMetaResp, isDyn, true);
       }
 
+      // Asked together with TMDB, so that a movie page rarely waits for it.
+      let ratingLookup = isMovie ? lookUpImdbRating(mediaType, baseContentId) : null;
+
       if (!tmdbId && baseContentId.startsWith("tt")) {
         const findData = await fetchTmdbJsonSafe(
           `https://api.themoviedb.org/3/find/${encodeURIComponent(baseContentId)}?api_key=${apiKey}&external_source=imdb_id`,
@@ -1277,7 +1308,7 @@ const nuvioOriginal = {
       if (tmdbId && /^\d+$/.test(tmdbId)) {
         const metaAppend = isMovie
           ? "release_dates,external_ids,credits,images,videos,keywords,translations"
-          : "external_ids,credits,images,videos,keywords,translations";
+          : "external_ids,credits,images,videos,keywords,translations,content_ratings";
         details = await fetchTmdbJsonSafe(
           `https://api.themoviedb.org/3/${endpointType}/${tmdbId}?api_key=${apiKey}&language=en-US&append_to_response=${metaAppend}&include_image_language=en,null`,
           isMovie ? 3600 : 1800, 6500, 1, health
@@ -1322,18 +1353,22 @@ const nuvioOriginal = {
       const seasonSnapshot = new Map();
       const videosHealth = { failed: false };
       const statusHealth = { failed: false };
-      const [videos, awardsDb] = await Promise.all([
-        !isMovie ? buildSeriesVideosList(details, effectiveContentId, apiKey, seasonSnapshot, videosHealth) : Promise.resolve([]),
+      if (isMovie && !baseContentId.startsWith("tt")) ratingLookup = lookUpImdbRating(mediaType, resolvedImdbId);
+      const [{ videos, imdbRating: seriesRating }, awardsDb] = await Promise.all([
+        !isMovie ? buildSeriesVideosList(details, effectiveContentId, apiKey, seasonSnapshot, videosHealth) : Promise.resolve({ videos: [] }),
         isMovie ? getTmdbAwardsDatabase(apiKey, cache, ctx, workerOrigin, env, health) : Promise.resolve(null)
       ]);
 
-      const status = isMovie
-        ? await determineMovieStatusAndAwards(details, awardsDb, env, statusHealth)
-        : await determineSeriesStatus(details, apiKey, env, seasonSnapshot, statusHealth, metaSnap?.posterState);
+      const [status, imdbRating] = await Promise.all([
+        isMovie
+          ? determineMovieStatusAndAwards(details, awardsDb, env, statusHealth)
+          : determineSeriesStatus(details, apiKey, env, seasonSnapshot, statusHealth, metaSnap?.posterState),
+        isMovie ? ratingLookup : seriesRating
+      ]);
 
       const statusFailed = Boolean(health.failed || statusHealth.failed);
       const metaDiscoveries = isMovie || statusFailed ? [] : [detectEpisodeDiscovery(status, details, metaPublished)];
-      const metaSeenLedger = recordEpisodeDiscoveries({ env, cache, ctx, origin: workerOrigin, ledger: metaLedger, discoveries: metaDiscoveries });
+      const metaSeenLedger = recordEpisodeDiscoveries({ env, cache, ctx, origin: workerOrigin, ledger: metaLedger, discoveries: metaDiscoveries, colo: request.cf?.colo });
       const partialDegraded = Boolean(videosHealth.failed || health.awardsDegraded || statusHealth.failed);
 
       if (isMovie && Boolean(status?.needsMovieCheck)) {
@@ -1363,15 +1398,12 @@ const nuvioOriginal = {
       const dateStr = isMovie ? details.release_date : details.first_air_date;
       const year = dateStr ? dateStr.split("-")[0] : "";
       const releasedIso = dateStr ? `${dateStr}T00:00:00.000Z` : undefined;
-      const imdbRating = details.vote_average > 0 ? details.vote_average.toFixed(1) : undefined;
       const genres = Array.isArray(details.genres) ? details.genres.map((g) => g.name).filter(Boolean) : [];
-      const cast = Array.isArray(details.credits?.cast) ? details.credits.cast.slice(0, 6).map((c) => c.name).filter(Boolean) : [];
+      const cast = topCast(details).map((c) => c.name);
       const director = Array.isArray(details.credits?.crew)
         ? details.credits.crew.filter((c) => c.job === "Director").slice(0, 2).map((c) => c.name)
         : [];
-      const runtimeMins = isMovie
-        ? (Number(details.runtime) > 0 ? Number(details.runtime) : null)
-        : (Array.isArray(details.episode_run_time) && Number(details.episode_run_time[0]) > 0 ? Number(details.episode_run_time[0]) : null);
+      const runtimeMins = resolveRuntimeMinutes(details, isMovie);
 
       const metaObj = {
         id: baseContentId,
@@ -1385,24 +1417,26 @@ const nuvioOriginal = {
         releaseInfo: year,
         released: releasedIso,
         runtime: runtimeMins ? `${runtimeMins} min` : undefined,
-        imdbRating,
+        imdbRating: imdbRating || undefined,
         genres,
         cast,
         director,
         trailers: extractTrailers(details),
         links: buildMetaLinks(mediaType, resolvedImdbId, imdbRating, genres, cast, director),
         ...(isMovie
-          ? { behaviorHints: { defaultVideoId: effectiveContentId } }
-          : { videos, app_extras: { seasonPosters: buildSeasonPosters(details, videos) } })
+          ? { app_extras: buildAppExtras(details), behaviorHints: { defaultVideoId: effectiveContentId } }
+          : { videos, app_extras: { ...buildAppExtras(details), seasonPosters: buildSeasonPosters(details, videos) } })
       };
 
       const isEndedSeries = !isMovie && (details.status === "Ended" || details.status === "Canceled");
       const isDynamicMeta = Boolean(status?.isDynamicEarly || status?.needsMovieCheck || statusFailed || partialDegraded);
-      const metaTtl = isDynamicMeta
+      const settledMetaTtl = isDynamicMeta
         ? Math.min(cfg.ttlDynamic, 300)
         : isEndedSeries
           ? 86400
           : (!isMovie && (details.status === "Returning Series" || details.in_production) ? 900 : 3600);
+      // Cinemeta did not answer: the page is good, but ask for the rating again soon.
+      const metaTtl = imdbRating === undefined ? Math.min(settledMetaTtl, RATING_RETRY_TTL_SEC) : settledMetaTtl;
 
       const metaJsonCacheMaxAge = isDynamicMeta ? 0 : metaTtl;
       const body = JSON.stringify({ meta: metaObj, cacheMaxAge: metaJsonCacheMaxAge, staleRevalidate: 300, staleError: 86400 });
@@ -1654,7 +1688,7 @@ const nuvioOriginal = {
       let taggedItems = [];
 
       if (catalogId === "mov-oscar") {
-        const oscarRaw = await fetchOscarCatalogItems(apiKey, extraFilter || "Popular", page, health);
+        const oscarRaw = await fetchOscarCatalogItems(apiKey, extraFilter, page, { cache, ctx, workerOrigin, health });
         if (health.failed && oscarRaw.length === 0) return degraded();
         taggedItems = oscarRaw.map((it) => ({ ...it, _resolvedType: "movie" }));
       } else {
@@ -1846,7 +1880,7 @@ const nuvioOriginal = {
         metaById.set(item.id, finalMeta);
       }, mapperHealth);
 
-      const seenLedger = recordEpisodeDiscoveries({ env, cache, ctx, origin: workerOrigin, ledger: catalogLedger, discoveries });
+      const seenLedger = recordEpisodeDiscoveries({ env, cache, ctx, origin: workerOrigin, ledger: catalogLedger, discoveries, colo: request.cf?.colo });
       if ([resolvedItems, neededSeasons, foundNames].some((found) => Object.keys(found).length)) {
         const merge = (saved, found) => Object.fromEntries(items.map(({ id }) => [id, found[id] ?? saved[id]]).filter(([, value]) => value));
         cacheLater(ctx, cache, listItemsKey, buildListItemsResponse({
@@ -2046,38 +2080,51 @@ function getSeasonEpisodeCount(details, seasonNumber) {
 }
 
 
-async function fetchOscarCatalogItems(apiKey, sortMode, page, health = null) {
-  try {
-    const [data1, data2] = await Promise.all([
-      fetchTmdbJsonSafe(`https://api.themoviedb.org/3/list/28?api_key=${apiKey}&language=en-US&page=${page}`, 3600, 4500, 1, health),
-      fetchTmdbJsonSafe(`https://api.themoviedb.org/3/list/3679?api_key=${apiKey}&language=en-US&page=${page}`, 3600, 4500, 1, health)
-    ]);
+// Best Picture winners and all Oscar winners. Every page needs both lists in full, to drop repeated
+// films and to sort the whole catalog, so they are read once a day and kept as one document.
+const OSCAR_LIST_IDS = [28, 3679];
+const OSCAR_LIST_MAX_PAGES = 6; // at most 5 in December 2026; more would not fit the subrequest limit
+const OSCAR_FILMS_TTL_SEC = 86400;
+async function loadOscarFilms(apiKey, cache, ctx, workerOrigin, health) {
+  const filmsKey = new Request(`${workerOrigin}/__oscar-films-v1`, { method: "GET" });
+  const saved = await safeCacheMatch(cache, filmsKey);
+  if (saved) try { return await saved.json(); } catch { warnOnce("oscar-films-json"); }
 
-    if (!Array.isArray(data1?.items) && !Array.isArray(data2?.items)) fault(health,"oscar-list-data");
-    const seen = new Set();
-    const combined = [];
-    for (const item of [...(data1?.items || []), ...(data2?.items || [])]) {
-      if (item && item.id && !seen.has(item.id) && !EXCLUDED_INDIAN_LANGS.has(item.original_language)) {
-        seen.add(item.id);
-        combined.push(item);
-      }
-    }
+  const fetchPage = ({ listId, page }) =>
+    fetchTmdbJsonSafe(`https://api.themoviedb.org/3/list/${listId}?api_key=${apiKey}&language=en-US&page=${page}`, 3600, 4500, 1, health);
+  const firstPages = await Promise.all(OSCAR_LIST_IDS.map((listId) => fetchPage({ listId, page: 1 })));
+  const otherPages = OSCAR_LIST_IDS.flatMap((listId, i) => {
+    const pageCount = Number(firstPages[i]?.total_pages) || 1;
+    if (pageCount > OSCAR_LIST_MAX_PAGES) warnOnce("oscar-list-cut");
+    return Array.from({ length: Math.min(pageCount, OSCAR_LIST_MAX_PAGES) - 1 }, (_, k) => ({ listId, page: k + 2 }));
+  });
+  const pages = [...firstPages, ...(await mapWithConcurrencyLimit(otherPages, 6, fetchPage, health))];
 
-    if (sortMode === "Top Rated") {
-      combined.sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0));
-    } else if (sortMode === "New Releases") {
-      combined.sort((a, b) => (b.release_date || "").localeCompare(a.release_date || ""));
-    } else if (sortMode === "Coming Soon") {
-      combined.sort((a, b) => (a.release_date || "9999-12-31").localeCompare(b.release_date || "9999-12-31"));
-    } else {
-      combined.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
-    }
-
-    return combined.slice(0, 20);
-  } catch (e) {
-    fault(health,"oscar-list");
-    return [];
+  const films = new Map();
+  for (const film of pages.flatMap((page) => (Array.isArray(page?.items) ? page.items : []))) {
+    if (!film?.id || !film.poster_path || films.has(film.id) || EXCLUDED_INDIAN_LANGS.has(film.original_language)) continue;
+    const { id, title, original_title, original_language, poster_path, release_date, vote_average, vote_count, popularity, overview } = film;
+    films.set(id, { id, title, original_title, original_language, poster_path, release_date, vote_average, vote_count, popularity, overview });
   }
+  const list = [...films.values()];
+  if (!pages.every((page) => Array.isArray(page?.items))) fault(health, "oscar-list-data");
+  else if (list.length) cacheLater(ctx, cache, filmsKey, new Response(JSON.stringify(list), {
+    headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${OSCAR_FILMS_TTL_SEC}` }
+  }));
+  return list;
+}
+
+const OSCAR_SORTS = {
+  "Popular": (a, b) => (b.popularity || 0) - (a.popularity || 0),
+  "Top Rated": (a, b) => (b.vote_average || 0) - (a.vote_average || 0),
+  "New Releases": (a, b) => (b.release_date || "").localeCompare(a.release_date || ""),
+  "Coming Soon": (a, b) => (a.release_date || "9999-12-31").localeCompare(b.release_date || "9999-12-31")
+};
+async function fetchOscarCatalogItems(apiKey, sortMode, page, { cache, ctx, workerOrigin, health }) {
+  const films = await loadOscarFilms(apiKey, cache, ctx, workerOrigin, health);
+  const compare = OSCAR_SORTS[sortMode] || OSCAR_SORTS["Popular"];
+  // The id settles ties, so that no film moves to another page between two requests.
+  return films.sort((a, b) => compare(a, b) || a.id - b.id).slice((page - 1) * TMDB_PAGE_SIZE, page * TMDB_PAGE_SIZE);
 }
 
 async function getTmdbAwardsDatabase(apiKey, cache, ctx, workerOrigin, env = null, health = null) {

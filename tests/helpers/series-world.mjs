@@ -38,7 +38,8 @@ export async function withSeries(fn) {
     },
     async get(path) {
       const pending = [];
-      const res = await worker.fetch(new Request("https://w.dev" + path), env, { waitUntil(p) { pending.push(p); } });
+      const request = Object.defineProperty(new Request("https://w.dev" + path), "cf", { value: { colo: "MRS" } });
+      const res = await worker.fetch(request, env, { waitUntil(p) { pending.push(p); } });
       const body = await res.json();
       await Promise.allSettled(pending);
       return { headers: res.headers, body, item: body.meta || body.metas?.[0] };
@@ -52,7 +53,7 @@ export async function withSeries(fn) {
     },
     async label(path) { return (await w.get(path)).item?.description?.split(" • ")[0] ?? null; }
   };
-  const env = { TMDB_API_KEY: "k", EARLY_KV: { async get(k) { return kv.has(k) ? structuredClone(kv.get(k)) : null; }, async put() { w.kvPuts++; } } };
+  const env = { TMDB_API_KEY: "k", STATUS_KEY: "s", EARLY_KV: { async get(k) { return kv.has(k) ? structuredClone(kv.get(k)) : null; }, async put() { w.kvPuts++; } } };
   globalThis.caches = { default: {
     async match(req) {
       const hit = store.get(req.url);
@@ -70,6 +71,7 @@ export async function withSeries(fn) {
     if (url.includes("image.tmdb.org")) return new Response(POSTER_JPEG, { headers: { "Content-Type": "image/jpeg" } });
     if (/\/(search|trending|discover)\//.test(url)) return json({ results: [{ id: ID, name: "Test Drama", poster_path: "/poster123.jpg", original_language: "en", genre_ids: [18], vote_average: 8, first_air_date: "2025-01-01", overview: "overview text" }] });
     if (url.includes("/season/")) return w.seasonDown ? json({}, 503) : json({ season_number: w.live.season, episodes: w.live.episodes.map((n) => ({ episode_number: n, air_date: w.live.day })) });
+    if (url.includes("cinemeta") && w.cinemeta) return w.cinemeta === "down" ? json({}, 503) : json({ meta: w.cinemeta });
     if (url.includes("/find/")) return json({ tv_results: [{ id: ID }] });
     if (url.includes(`/tv/${ID}`)) return json({
       id: ID, name: "Test Drama", status: "Returning Series", poster_path: "/poster123.jpg", original_language: "en", vote_average: 8, genres: [],
