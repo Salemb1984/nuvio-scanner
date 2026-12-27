@@ -131,6 +131,11 @@ const MAX_BACKLOG_PER_TYPE = 20;
 const HALF_HOUR_MS = 30 * 60000;
 // Movies are searched first and may use this share of the time, so series always get a turn.
 const MOVIE_SCAN_SHARE = 0.55;
+// SCAN_BUDGET_MS may only shorten the search: a longer one would run into GitHub's own limit.
+function resolveScanBudgetMs(raw) {
+  const ms = Number(raw);
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, SCAN_BUDGET_MS) : SCAN_BUDGET_MS;
+}
 // One bounded KV document; only complete negative observations may defer a scan.
 const scanSchedule = new Map();
 let scheduleWritable = true;
@@ -2433,7 +2438,7 @@ async function main() {
       `[QUEUE] Movies: ${scanMovieIds.length} (hints:${priority.length}/${hints.length}) | Series: ${scanSeriesIds.length} | AsianSlot: ${rotatingAsian} | RotatingPage: ${stats.discoveryPage} | Concurrency: ${CONCURRENCY}x`
     );
 
-    const budgetMs = Number(process.env.SCAN_BUDGET_MS) || SCAN_BUDGET_MS;
+    const budgetMs = resolveScanBudgetMs(process.env.SCAN_BUDGET_MS);
     await scanUntil(startMs + budgetMs * MOVIE_SCAN_SHARE, scanMovieIds, (id) =>
       processMovie(id, existingLockMap, priorityHintSet, now, todayStr, discoveredMovies.has(id) || priorityHintSet.has(id))
     );
@@ -2553,7 +2558,7 @@ export {
   processMovie,
   processSeries,
   fetchAioStreams,
-  rotationPage, negativeDelayMs, loadSchedule, schedulePayload, shouldSkipNegative, dueBacklog,
+  resolveScanBudgetMs, rotationPage, negativeDelayMs, loadSchedule, schedulePayload, shouldSkipNegative, dueBacklog,
   syncAwardsToKv, buildPrebuiltCatalogsBundle,
   stats,
   main

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { execFile } from "node:child_process";
 import { SCAN_BUDGET_MS } from "../src/shared/constants.mjs";
+import { resolveScanBudgetMs } from "../scanner.mjs";
 
 // GitHub kills the job at its limit, and publishing is the last step. On 2026-12-26 AIOStreams
 // stopped answering, so three runs in a row were killed and nothing was published.
@@ -36,4 +37,10 @@ test("a hanging AIOStreams cannot stop the catalogs from being published", async
 test("the scan budget leaves room to publish before GitHub stops the job", () => {
   const minutes = Number(fs.readFileSync(".github/workflows/scanner.yml", "utf8").match(/timeout-minutes: (\d+)/)[1]);
   assert.ok(SCAN_BUDGET_MS <= (minutes - 5) * 60000);
+});
+
+test("an unusable SCAN_BUDGET_MS falls back to the default, and none can exceed it", () => {
+  for (const bad of [undefined, "", "abc", "-5000", "0", "Infinity", "NaN"]) assert.equal(resolveScanBudgetMs(bad), SCAN_BUDGET_MS, String(bad));
+  assert.equal(resolveScanBudgetMs("99999999"), SCAN_BUDGET_MS);
+  assert.equal(resolveScanBudgetMs("3000"), 3000);
 });
