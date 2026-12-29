@@ -184,6 +184,7 @@ const SEASONS = { one: "موسم واحد", two: "موسمان", few: "مواس�
 const EPISODES = { one: "حلقة واحدة", two: "حلقتان", few: "حلقات", many: "حلقة", hundred: "حلقة" };
 const WEEKDAYS = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
 const NEXT_EPISODE = "القادمة: ";
+const TODAY_EPISODE = "اليوم: ";
 
 // "الحلقة 17", "الحلقتان 17 و18", "الحلقات 17 إلى 20" or "الحلقات 17 و19 و20".
 function nameEpisodes(numbers) {
@@ -199,7 +200,13 @@ function countEpisodes(aired, total) {
   return `صدرت ${countArabic(aired, EPISODES)} من ${total === 2 ? "حلقتين" : total}`;
 }
 
-// The last line of a series: what comes out next, and how many seasons and episodes the page lists.
+// Whether "اليوم ح17-18" on the poster already names these episodes.
+function isOnTodayBadge(badge, numbers) {
+  const [, from, to = from] = /^اليوم ح(\d+)(?:-(\d+))?/.exec(badge || "") || [];
+  return numbers.every((number) => number >= Number(from) && number <= Number(to));
+}
+
+// The last line of a series: what comes out later today and next, and how many seasons and episodes the page lists.
 // `badge` is what the poster says; "موسم 2 قريباً 7 يناير" already announces the first episode.
 export function describeEpisodes(videos, badge, nowMs = Date.now()) {
   const regular = (Array.isArray(videos) ? videos : []).filter((v) => v?.season > 0)
@@ -211,24 +218,34 @@ export function describeEpisodes(videos, badge, nowMs = Date.now()) {
   const lastAired = times.findLastIndex((at) => at <= nowMs);
   const aired = times.filter((at, i) => at <= nowMs || (Number.isNaN(at) && i < lastAired)).length;
 
+  // The first season among these episodes, and their numbers.
+  const group = (isIncluded) => {
+    const found = regular.filter((_, i) => isIncluded(times[i])), season = found[0]?.season;
+    return { season, numbers: found.filter((v) => v.season === season).map((v) => v.episode) };
+  };
+  const tonight = group((at) => at > nowMs && at < tomorrow);
+  // No hour is given: many sources know only the day.
+  const todayPart = tonight.numbers.length && !isOnTodayBadge(badge, tonight.numbers)
+    ? `${TODAY_EPISODE}الموسم ${tonight.season} ${nameEpisodes(tonight.numbers)}` : "";
+
   const nextAt = Math.min(...times.filter((at) => at >= tomorrow));
-  let announcement = "";
+  let nextPart = "";
   if (Number.isFinite(nextAt)) {
     const day = releaseDay(nextAt), date = formatArabicDayMonth(day);
-    const sameDay = regular.filter((_, i) => times[i] >= tomorrow && releaseDay(times[i]) === day);
-    const { season } = sameDay[0], numbers = sameDay.filter((v) => v.season === season).map((v) => v.episode);
+    const { season, numbers } = group((at) => at >= tomorrow && releaseDay(at) === day);
     if (!(numbers[0] === 1 && badge === `موسم ${season} قريباً ${date}`)) {
       const weekday = WEEKDAYS[new Date(`${day}T00:00:00Z`).getUTCDay()], year = day.slice(0, 4);
-      announcement = `${NEXT_EPISODE}الموسم ${season} ${nameEpisodes(numbers)}، ${weekday} ${date}${year === today.slice(0, 4) ? "" : ` ${year}`}`;
+      nextPart = `${NEXT_EPISODE}الموسم ${season} ${nameEpisodes(numbers)}، ${weekday} ${date}${year === today.slice(0, 4) ? "" : ` ${year}`}`;
     }
   }
-  return [announcement, countArabic(new Set(regular.map((v) => v.season)).size, SEASONS), countEpisodes(aired, regular.length)].filter(Boolean).join(" • ");
+  return [todayPart, nextPart, countArabic(new Set(regular.map((v) => v.season)).size, SEASONS), countEpisodes(aired, regular.length)].filter(Boolean).join(" • ");
 }
 
 // For a line saved on an earlier day. `isPast(text)` tells whether a text names a day that has come.
 // More episodes may be out since then, so only their total is kept.
 export function dropPastEpisode(line, isPast) {
   const parts = line.split(" • ");
+  if (parts[0].startsWith(TODAY_EPISODE + "الموسم ")) parts.shift();
   if (parts[0].startsWith(NEXT_EPISODE) && isPast(parts[0])) parts.shift();
   return parts.map((part) => {
     const total = part.match(/^صدرت (?:حلقة واحدة|حلقتان|\d+) من (\d+|حلقتين)/)?.[1];

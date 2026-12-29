@@ -392,7 +392,7 @@ test("the next episode is not repeated when the badge announces it, and Arabic c
   assert.equal(line(premiere), "القادمة: الموسم 2 الحلقة 1، الخميس 7 يناير • موسمان • صدرت 10 من 11 حلقة");
   assert.equal(line(premiere, "موسم 2 قريباً 7 يناير"), "موسمان • صدرت 10 من 11 حلقة");
   assert.equal(line(premiere, "موسم 2 قريباً 8 يناير"), "القادمة: الموسم 2 الحلقة 1، الخميس 7 يناير • موسمان • صدرت 10 من 11 حلقة");
-  assert.equal(line([{ season: 1, episode: 1, released: "2027-01-01T20:59:00Z" }]), "موسم واحد • حلقة واحدة", "still today in Riyadh");
+  assert.equal(line([{ season: 1, episode: 1, released: "2027-01-01T20:59:00Z" }]), "اليوم: الموسم 1 الحلقة 1 • موسم واحد • حلقة واحدة", "still today in Riyadh");
   assert.match(line([{ season: 1, episode: 1, released: "2027-01-01T21:00:00Z" }]), /، السبت 2 يناير • /);
   assert.equal(line([{ season: 1, episode: 1 }]), "موسم واحد • حلقة واحدة");
   assert.equal(line(list(3, 1)), "3 مواسم • 3 حلقات");
@@ -445,6 +445,29 @@ test("a series that is still coming out says how many episodes are out", () => {
   assert.equal(count(batch(1, 1, 4), batch(1, 5, 1, "2026-12-01"), batch(1, 6, 5)), "صدرت 5 من 10 حلقات", "without a date: out if a later one is");
   assert.equal(count(batch(1, 5, 1, "2026-12-01"), batch(1, 6, 5), batch(1, 1, 4)), "صدرت 5 من 10 حلقات", "whatever the order of the list");
   assert.equal(count(batch(1, 1, 10)), "10 حلقات");
+});
+
+test("an episode of this evening is announced until its time comes", () => {
+  const now = "2026-12-29T10:00:00Z"; // 1 pm in Riyadh
+  const aired = batch(1, 1, 16, "2026-12-01"), later = batch(1, 18, 1, "2027-01-01");
+  const tonight = (...numbers) => numbers.map((episode, i) => ({ season: 1, episode, released: `2026-12-29T${16 + i}:00:00Z` }));
+  const full = "اليوم: الموسم 1 الحلقة 17 • القادمة: الموسم 1 الحلقة 18، الجمعة 1 يناير 2027 • موسم واحد • صدرت 16 من 18 حلقة";
+  const show = [...aired, ...tonight(17), ...later];
+  assert.equal(lineAt(now, show), full);
+  assert.equal(lineAt(now, show, "اليوم"), full, "the badge names no episode");
+  assert.equal(lineAt(now, show, "اليوم ح16"), full, "the badge names another one");
+  for (const badge of ["اليوم ح17", "اليوم ح16-17"]) assert.equal(lineAt(now, show, badge), full.split(" • ").slice(1).join(" • "), badge);
+  assert.equal(lineAt("2026-12-29T16:00:00Z", show), "القادمة: الموسم 1 الحلقة 18، الجمعة 1 يناير 2027 • موسم واحد • صدرت 17 من 18 حلقة", "it is out");
+  assert.equal(lineAt(now, [...aired, ...tonight(17, 18)]), "اليوم: الموسم 1 الحلقتان 17 و18 • موسم واحد • صدرت 16 من 18 حلقة", "nothing follows");
+  assert.equal(lineAt(now, [...aired, ...tonight(17, 18)], "اليوم ح17"), "اليوم: الموسم 1 الحلقتان 17 و18 • موسم واحد • صدرت 16 من 18 حلقة", "the badge names only one of them");
+  assert.equal(lineAt("2026-12-28T21:30:00Z", [...aired, ...batch(1, 17, 1, "2026-12-29")]), "اليوم: الموسم 1 الحلقة 17 • موسم واحد • صدرت 16 من 17 حلقة", "past midnight in Riyadh, a source that gives only the day");
+  assert.equal(lineAt("2026-12-29T20:30:00Z", [...aired, { season: 1, episode: 17, released: "2026-12-29T21:30:00Z" }]).split("،")[0], "القادمة: الموسم 1 الحلقة 17", "tomorrow in Riyadh");
+
+  const reached = (text) => text.includes("1 يناير");
+  assert.equal(dropPastEpisode(full, () => false), "القادمة: الموسم 1 الحلقة 18، الجمعة 1 يناير 2027 • موسم واحد • 18 حلقة");
+  assert.equal(dropPastEpisode(full, reached), "موسم واحد • 18 حلقة");
+  assert.equal(dropPastEpisode("اليوم: الموسم 1 الحلقتان 17 و18 • موسم واحد • صدرت 16 من 18 حلقة", () => false), "موسم واحد • 18 حلقة");
+  assert.equal(dropPastEpisode("اليوم: بداية جديدة • حكاية", () => false), "اليوم: بداية جديدة • حكاية", "a line of the overview is left alone");
 });
 
 test("a page saved on an earlier day keeps neither a date that has come nor a count that has changed", async () => {

@@ -94,5 +94,5 @@ test("a failed image falls back to TMDB and is not kept", async () => {
 // Drawn posters survive releases, so a changed drawing must say so.
 test("POSTER_ART_VERSION is raised whenever the drawing changes", () => {
   const digest = createHash("sha256").update(badge("جديد ح3-5", "ea580c")).update(kFlatten(new Uint8Array(POSTER_JPEG), kLabel("جديد ح3-5"), "ea580c")).digest("hex").slice(0, 16);
-  assert.deepEqual({ version: POSTER_ART_VERSION, digest }, { version: "1", digest: "8a90d1bccc08943a" }, "raise POSTER_ART_VERSION and update this digest");
+  assert.deepEqual({ version: POSTER_ART_VERSION, digest }, { version: "2", digest: "10bc0ef8abb9774c" }, "raise POSTER_ART_VERSION and update this digest");
 });

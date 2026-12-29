@@ -189,6 +189,31 @@ test("without the saved correction a later page decides by the first one, and ag
   });
 });
 
+test("once TMDB answers the query itself, every page forgets the saved correction", async () => {
+  for (const [query, corrected, title] of [["batmn", "Batman", "Batmn"], ["لعبه العروش", "لعبة العروش", "Thrones"]]) {
+    const learned = series(500, 45, title);
+    const world = { tmdb: { [corrected]: series(100, 60, "Batman"), learned }, cinemeta: { batmn: ["Batman"] } };
+    await withSearch(world, async (w) => {
+      assert.deepEqual((await readPages(w, query)).ids, series(100, 60, "").map((item) => item.id), "corrected at first");
+      const saved = [...w.store].filter(([key]) => key.includes("__title-correction"));
+      assert.equal(saved.length, 1);
+      w.store.clear();
+      w.store.set(...saved[0]);
+      w.tmdb[query] = learned;
+      const { ids, pages } = await readPages(w, query);
+      assert.deepEqual(ids, learned.map((item) => item.id), query);
+      assert.deepEqual(pages.map((page) => page.calls), [1, 2, 3].map((n) => [`tmdb:${query}:${n}`]));
+    });
+  }
+});
+
+test("a correct search reads the saved correction once, and writes none", async () => {
+  await withSearch({ tmdb: { batman: series(100, 5, "Batman") } }, async (w) => {
+    await w.search("batman");
+    assert.equal([...w.store.keys()].filter((key) => key.includes("__title-correction")).length, 0);
+  });
+});
+
 test("a query that nothing corrects keeps TMDB's own pages, and an outage on a later page is still one", async () => {
   await withSearch({ tmdb: { "zzqqx": series(500, 25, "Alias") } }, async (w) => {
     const { ids } = await readPages(w, "zzqqx");
@@ -262,14 +287,27 @@ test("a request that crashes is logged without the text of the search", async ()
   console.error = (line) => lines.push(String(line));
   try {
     const crash = { get TMDB_API_KEY() { throw new Error("boom"); } };
-    for (const path of ["search=private%20words.json", "search=private%20words&skip=20.json", "search%3Dprivate%20words.json"]) {
+    for (const path of ["search=private%20words.json", "search=private%20words&skip=20.json", "search%3Dprivate%20words.json", "search=safe/private%20words.json", "search=safe&private%20words.json"]) {
       const res = await worker.fetch(new Request(`https://w.dev/catalog/movie/mov-search/${path}`), crash, {});
       assert.equal(res.status, 503);
     }
   } finally { console.error = prev; }
-  assert.equal(lines.length, 3);
+  assert.equal(lines.length, 5);
   for (const line of lines) {
     assert.doesNotMatch(line, /private|words/);
     assert.match(line, /\/catalog\/movie\/mov-search\/search/, "the rest of the path still helps");
   }
+});
+
+test("/status reports a search that failed without its text", async () => {
+  await withSearch({ tmdb: { "private words": down, "كلمات خاصة": down } }, async (w) => {
+    for (const query of ["private words", "كلمات خاصة"]) assert.equal((await w.search(query)).status, 503);
+    const env = { STATUS_KEY: "s", TMDB_API_KEY: "k", EARLY_KV: { async get() { return null; }, async put() {} } };
+    const res = await worker.fetch(new Request("https://w.dev/status", { headers: { "X-Status-Key": "s" } }), env, { waitUntil() {} });
+    const body = await res.text();
+    assert.equal(res.status, 200);
+    assert.doesNotMatch(decodeURIComponent(body.replace(/%(?![0-9a-f]{2})/gi, "")), /private|words|كلمات|خاصة/);
+    const notes = JSON.parse(body).diagnostics.recentEvents.filter((event) => event.metric === "catalogDegraded").map((event) => event.note);
+    assert.ok(notes.length >= 2 && notes.slice(-2).every((note) => note.includes("/mov-search/")), "which list failed still shows");
+  });
 });
