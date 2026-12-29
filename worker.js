@@ -10,7 +10,9 @@ import { createRequestScopedEnv, readActiveSnapshotPointer, readPosterStateFromS
 import { PUBLISH_HEALTH_KV_KEY, classifyServingHealth } from "./src/shared/snapshot-sync.mjs";
 import { LEDGER_TITLES_HEADER, readEpisodeLedger, applyEpisodeLedger, detectEpisodeDiscovery, recordEpisodeDiscoveries, describeLedgerTitles, isBehindLedger } from "./src/worker/episode-ledger.mjs";
 import { createSubrequestBudget, countCacheCalls, canAfford } from "./src/worker/subrequest-budget.mjs";
-import { buildPersonMeta, describeDepartment, findPeople, isArabicText, selectWorks, tidyQuery } from "./src/worker/person-search.mjs";
+import { buildPersonMeta, describeDepartment, findPeople, selectWorks } from "./src/worker/person-search.mjs";
+import { isArabicText, tidyQuery } from "./src/shared/search-text.mjs";
+import { searchTitles, suggestTitles } from "./src/worker/title-search.mjs";
 import { UNRELEASED_STATUS, adaptMetaForMobile, buildAppExtras, describeEpisodes, describeMoney, dropPastEpisode, extractTrailers, resolveMovieStatus, topWriters, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
 import { buildListItemsKey, readListItems, buildListItemsResponse } from "./src/worker/list-items-cache.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
@@ -1737,7 +1739,7 @@ const nuvioOriginal = {
         return awardsDbPromise;
       };
 
-      let taggedItems = [];
+      let taggedItems = [], isSearchIncomplete = false;
 
       if (catalogId === "mov-oscar") {
         const oscarRaw = await fetchOscarCatalogItems(apiKey, extraFilter, page, { cache, ctx, workerOrigin, health });
@@ -1752,9 +1754,11 @@ const nuvioOriginal = {
         }
         taggedItems = pageWorks.map((it) => ({ ...it, _resolvedType: mediaType }));
       } else {
-        const tmdbUrl = buildTmdbUrl(mediaType, catalogId, extraFilter, searchQuery, page, apiKey);
         const listCacheTtl = isTodayCatalog ? 300 : 1800;
-        const listData = await fetchTmdbJsonSafe(tmdbUrl, listCacheTtl, 4500, 1, health);
+        const listData = searchQuery && catalogId.endsWith("-search")
+          ? await loadTitleSearch(searchQuery, page, { mediaType, catalogId, genre: extraFilter, apiKey, cache, ctx, workerOrigin, health })
+          : await fetchTmdbJsonSafe(buildTmdbUrl(mediaType, catalogId, extraFilter, searchQuery, page, apiKey), listCacheTtl, 4500, 1, health);
+        isSearchIncomplete = Boolean(listData?.isIncomplete);
         if (!Array.isArray(listData?.results)) { fault(health,"catalog-data"); return degraded(); }
         taggedItems = listData.results.map((it) => ({ ...it, _resolvedType: mediaType }));
       }
@@ -1962,6 +1966,7 @@ const nuvioOriginal = {
         shortestItemTtl = Math.min(shortestItemTtl, DEFERRED_PAGE_TTL_SEC);
         telemetry.catalogDeferredItems += deferredItemsCount;
       }
+      if (isSearchIncomplete) shortestItemTtl = Math.min(shortestItemTtl, INCOMPLETE_SEARCH_TTL_SEC);
       const isDynamicCatalog = hasDynamicEarlyCandidate || partialDegraded || deferredItemsCount > 0 || isTodayCatalog;
       const cacheMaxAge = Math.max(1, Math.min(shortestItemTtl, isDynamicCatalog ? cfg.ttlDynamic : 21600));
       const jsonCacheMaxAge = isTodayCatalog ? 0 : (isDynamicCatalog ? Math.min(cacheMaxAge, 300) : Math.min(cacheMaxAge, 3600));
@@ -1983,7 +1988,7 @@ const nuvioOriginal = {
       };
       const response = new Response(responseJsonBody, { headers: cacheHeaders });
 
-      if (partialDegraded || deferredItemsCount > 0) cacheLater(ctx, cache, cacheKey, new Response(responseJsonBody, { headers: cacheHeaders }));
+      if (partialDegraded || deferredItemsCount > 0 || isSearchIncomplete) cacheLater(ctx, cache, cacheKey, new Response(responseJsonBody, { headers: cacheHeaders }));
       else storeGood(ctx, cache, cacheKey, lastGoodKey, responseJsonBody, cacheHeaders, cacheMaxAge, lastGoodLifetimeSec(metas, isTodayCatalog));
       rememberNextPage(metas.length);
       return clientResponse(response, isDynamicCatalog, false);
@@ -2166,6 +2171,26 @@ async function loadPersonSearch(searchQuery, { apiKey, cache, ctx, workerOrigin,
     headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${people.length ? PERSON_TTL_SEC : PERSON_NOT_FOUND_TTL_SEC}` }
   }));
   return doc;
+}
+
+const TITLE_CORRECTION_TTL_SEC = 86400;
+const INCOMPLETE_SEARCH_TTL_SEC = 600; // a source did not answer: ask it again soon
+
+// A page of a search by title. The correction of a query is saved once for all of its pages.
+async function loadTitleSearch(searchQuery, page, { mediaType, catalogId, genre, apiKey, cache, ctx, workerOrigin, health }) {
+  const query = searchQuery.trim();
+  const key = new Request(`${workerOrigin}/__title-correction-v1/${mediaType}/${encodeURIComponent(query.toLowerCase())}`, { method: "GET" });
+  return searchTitles(query, page, {
+    // A failed correction leaves the search as TMDB answered it, so it does not count as a fault.
+    search: (text, tmdbPage, { isOptional = false } = {}) => fetchTmdbJsonSafe(
+      buildTmdbUrl(mediaType, catalogId, genre, text, tmdbPage, apiKey), 1800,
+      isOptional ? 2500 : 4500, isOptional ? 0 : 1, isOptional ? { failed: false, budget: health.budget } : health),
+    suggest: (text) => suggestTitles(text, mediaType, health.budget),
+    load: async () => (await safeCacheMatch(cache, key))?.json().catch(() => null),
+    save: (correction) => cacheLater(ctx, cache, key, new Response(JSON.stringify(correction), {
+      headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${correction.isIncomplete ? INCOMPLETE_SEARCH_TTL_SEC : TITLE_CORRECTION_TTL_SEC}` }
+    }))
+  });
 }
 
 // The exclusions that a list item already shows; the others need its details, as in every list.

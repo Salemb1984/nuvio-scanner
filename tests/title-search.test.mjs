@@ -1,0 +1,208 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import worker from "../worker.js";
+import { editDistance, titleSpellings } from "../src/shared/search-text.mjs";
+import { closestText, matchesTitle } from "../src/worker/title-search.mjs";
+import { resetSnapshotStoreCache } from "../src/worker/snapshot-store.mjs";
+
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const down = () => json({}, 503);
+const work = (id, title, extra = {}) => ({ id, title, name: title, poster_path: "/p.jpg", original_language: "en", genre_ids: [18], popularity: 10, vote_average: 8, release_date: "2014-01-01", first_air_date: "2014-01-01", overview: "Story.", ...extra });
+
+// `tmdb` maps a query to its results, `cinemeta` and `tvmaze` to the titles they suggest.
+async function withSearch({ tmdb = {}, cinemeta = {}, tvmaze = {} }, fn) {
+  const prev = { fetch: globalThis.fetch, caches: globalThis.caches };
+  const store = new Map(), byId = new Map(Object.values(tmdb).flat().map((item) => [item.id, item]));
+  const world = { calls: [], tmdb, cinemeta, tvmaze, store };
+  let used = 0;
+  globalThis.caches = { default: {
+    async match(req) { used++; return store.get(req.url)?.clone(); },
+    async put(req, res) { used++; store.set(req.url, res.clone()); }
+  } };
+  globalThis.fetch = async (input) => {
+    used++;
+    const url = new URL(String(input)), { hostname, pathname, searchParams } = url;
+    if (hostname === "v3-cinemeta.strem.io" && pathname.startsWith("/catalog/")) {
+      const text = decodeURIComponent(pathname.match(/search=(.*)\.json$/)[1]);
+      world.calls.push("cinemeta:" + text);
+      return typeof world.cinemeta === "function" ? world.cinemeta() : json({ metas: (world.cinemeta[text] || []).map((name) => ({ name })) });
+    }
+    if (hostname === "api.tvmaze.com") {
+      const text = searchParams.get("q");
+      world.calls.push("tvmaze:" + text);
+      return typeof world.tvmaze === "function" ? world.tvmaze() : json((world.tvmaze[text] || []).map((name) => ({ show: { name } })));
+    }
+    if (pathname.startsWith("/3/search/")) {
+      const text = searchParams.get("query"), page = Number(searchParams.get("page"));
+      world.calls.push(`tmdb:${text}:${page}`);
+      const all = world.tmdb[text] || [];
+      if (typeof all === "function") return all();
+      return json({ page, results: all.slice((page - 1) * 20, page * 20), total_pages: Math.ceil(all.length / 20) });
+    }
+    const id = Number(pathname.match(/\/(?:movie|tv)\/(\d+)/)?.[1]);
+    if (id) return json({ ...byId.get(id), status: "Released", genres: [], seasons: [], external_ids: { imdb_id: "tt" + id }, release_dates: { results: [] } });
+    return json({}, 404);
+  };
+  const env = { TMDB_API_KEY: "k", EARLY_KV: { async get() { return null; }, async put() { throw new Error("no KV writes"); } } };
+  world.search = async (text, { type = "movie", skip = 0 } = {}) => {
+    world.calls.length = 0; used = 0;
+    const pending = [];
+    const path = `/catalog/${type}/${type === "movie" ? "mov" : "tv"}-search/search=${encodeURIComponent(text)}${skip ? `&skip=${skip}` : ""}.json`;
+    const res = await worker.fetch(new Request("https://w.dev" + path), env, { waitUntil(p) { pending.push(p); } });
+    const { metas } = await res.json();
+    for (let i = 0; i < pending.length; i++) await pending[i];
+    return { names: metas.map((m) => m.name), ids: metas.map((m) => Number(m.id.slice(2))), calls: [...world.calls], used, status: res.status, degraded: res.headers.get("X-Nuvio-Degraded"), cacheControl: res.headers.get("Cache-Control") };
+  };
+  resetSnapshotStoreCache();
+  try { return await fn(world); } finally { globalThis.fetch = prev.fetch; globalThis.caches = prev.caches; resetSnapshotStoreCache(); }
+}
+
+test("a search that matches a title asks nothing else and keeps TMDB's order", async () => {
+  const tmdb = { "dark kni": [work(1, "Batman: The Dark Knight Returns"), work(2, "The Dark Knight")], "fast and furious": [work(3, "Fast & Furious")], "la casa de papel": [work(4, "Money Heist", { original_name: "La casa de papel" })], "بين النجوم": [work(5, "Interstellar")] };
+  await withSearch({ tmdb }, async (w) => {
+    assert.deepEqual((await w.search("dark kni")).names, ["Batman: The Dark Knight Returns", "The Dark Knight"]);
+    for (const query of Object.keys(tmdb)) {
+      w.store.clear();
+      const { calls } = await w.search(query, { type: query.startsWith("la") ? "series" : "movie" });
+      assert.deepEqual(calls, [`tmdb:${query}:1`]);
+    }
+  });
+});
+
+test("a typing error is corrected by the closest title that Cinemeta suggests", async () => {
+  await withSearch({
+    tmdb: { "Interstellar": [work(1, "Interstellar"), work(2, "Interstellar Wars"), work(3, "Unrelated")], "Interstelar": [work(4, "Interstelar", { popularity: 0.1 })] },
+    cinemeta: { intersteler: ["Interstellar", "Interstella 5555", "Interstelar"] }
+  }, async (w) => {
+    const { names, calls } = await w.search("intersteler");
+    assert.deepEqual(names, ["Interstellar", "Interstellar Wars", "Interstelar"], "the famous one first, and nothing unrelated");
+    assert.deepEqual(calls, ["tmdb:intersteler:1", "cinemeta:intersteler", "tmdb:Interstellar:1", "tmdb:Interstelar:1"]);
+  });
+});
+
+test("for a series TVMaze is asked too, and the more popular of two corrections comes first", async () => {
+  await withSearch({
+    tmdb: { "Breaking Bed": [work(1, "Breaking Bed", { popularity: 0.2 })], "Breaking Bad": [work(2, "Breaking Bad", { popularity: 200 })] },
+    cinemeta: { "braking bed": ["Breaking Bed"] }, tvmaze: { "braking bed": ["Breaking Bad"] }
+  }, async (w) => {
+    assert.deepEqual((await w.search("braking bed", { type: "series" })).names, ["Breaking Bad", "Breaking Bed"]);
+  });
+});
+
+test("TMDB's own results stay after the corrected ones, once each, and nothing far from the query is added", async () => {
+  await withSearch({
+    tmdb: { "jokerr": [work(9, "Return of the Joker"), work(1, "Joker")], "joker": [work(1, "Joker"), work(2, "Joker: Folie à Deux")], "obscure thing": [work(8, "Some Alias")] },
+    cinemeta: { jokerr: ["Joker: Folie à Deux"], "obscure thing": ["Stranger Things"], obscure: ["The Obscure"] }
+  }, async (w) => {
+    assert.deepEqual((await w.search("jokerr")).names, ["Joker", "Joker: Folie à Deux", "Return of the Joker"]);
+    assert.deepEqual((await w.search("obscure thing")).names, ["Some Alias"]);
+  });
+});
+
+test("when a misspelled word hides the others, the longest word finds the title", async () => {
+  await withSearch({ tmdb: { "The Godfather": [work(1, "The Godfather")] }, cinemeta: { godfather: ["The Godfather", "Tokyo Godfathers"] } }, async (w) => {
+    const { names, calls } = await w.search("teh godfather");
+    assert.deepEqual(names, ["The Godfather"]);
+    assert.ok(calls.includes("cinemeta:godfather"));
+  });
+});
+
+test("an Arabic title is found in its other spellings, and the search stops at the first that has results", async () => {
+  await withSearch({ tmdb: { "لعبة العروش": [work(1, "Game of Thrones")], "أوبنهايمر": [work(2, "Oppenheimer")], "إوبنهايمر": [work(3, "Wrong")], "الفيل الأزرق": [work(4, "The Blue Elephant")], "على كف عفريت": [work(5, "Beauty and the Dogs")] } }, async (w) => {
+    assert.deepEqual((await w.search("لعبه العروش", { type: "series" })).names, ["Game of Thrones"]);
+    const { names, calls } = await w.search("اوبنهايمر");
+    assert.deepEqual(names, ["Oppenheimer"]);
+    assert.deepEqual(calls, ["tmdb:اوبنهايمر:1", "tmdb:أوبنهايمر:1"]);
+    assert.deepEqual((await w.search("الفيل الازرق")).names, ["The Blue Elephant"]);
+    assert.deepEqual((await w.search("علي كف عفريت")).names, ["Beauty and the Dogs"]);
+    assert.ok((await w.search("كلام لا يوجد له فيلم")).calls.every((call) => call.startsWith("tmdb:")), "other sources are for Latin text");
+  });
+});
+
+test("vowel marks are sent as typed, because TMDB has titles that are found only with them", async () => {
+  await withSearch({ tmdb: { "لعبة الحبّار": [work(1, "Squid Game")], "حراس المجرة": [work(2, "Guardians of the Galaxy")] } }, async (w) => {
+    assert.deepEqual((await w.search("لعبة الحبّار", { type: "series" })).names, ["Squid Game"]);
+    assert.deepEqual((await w.search("حُراس المجرة")).names, ["Guardians of the Galaxy"]);
+  });
+});
+
+test("fewer than four letters are never corrected, because the apps search while the user types", async () => {
+  await withSearch({ cinemeta: { xyz: ["Xyzz"] } }, async (w) => {
+    assert.deepEqual((await w.search("xyz")).calls, ["tmdb:xyz:1"]);
+    assert.deepEqual((await w.search("لعب")).calls, ["tmdb:لعب:1"]);
+  });
+});
+
+test("the pages of a corrected search agree: no title is repeated or lost, and the sources are asked once", async () => {
+  const batman = Array.from({ length: 45 }, (_, i) => work(100 + i, `Batman ${i}`));
+  await withSearch({ tmdb: { "batmn": [work(1, "Alias One"), work(110, "Batman 10")], "Batman": batman }, cinemeta: { batmn: ["Batman"] } }, async (w) => {
+    const ids = [];
+    for (let page = 0; page < 6; page++) {
+      const { ids: found, calls } = await w.search("batmn", { skip: ids.length });
+      if (page) assert.ok(calls.every((call) => call.startsWith("tmdb:")), calls.join());
+      if (!found.length) break;
+      ids.push(...found);
+    }
+    assert.equal(ids.length, 46);
+    assert.equal(new Set(ids).size, 46);
+    assert.deepEqual(ids.slice(0, 20), batman.slice(0, 20).map((item) => item.id));
+  });
+});
+
+test("a later page of a correct search is not mistaken for a typing error", async () => {
+  const tmdb = { matrix: [...Array.from({ length: 20 }, (_, i) => work(1 + i, `Matrix ${i}`)), work(50, "Alias")] };
+  await withSearch({ tmdb, cinemeta: { matrix: ["Matrix"] } }, async (w) => {
+    await w.search("matrix");
+    const { names, calls } = await w.search("matrix", { skip: 20 });
+    assert.deepEqual(names, ["Alias"]);
+    assert.ok(!calls.some((call) => call.startsWith("cinemeta")));
+  });
+});
+
+test("with Cinemeta and TVMaze down the search answers as TMDB did, and asks them again soon", async () => {
+  await withSearch({ tmdb: { "strnger things": [work(9, "Some Alias")], "Stranger Things": [work(1, "Stranger Things")] }, cinemeta: down, tvmaze: () => { throw new Error("timeout"); } }, async (w) => {
+    const first = await w.search("strnger things", { type: "series" });
+    assert.deepEqual([first.status, first.degraded, first.names], [200, null, ["Some Alias"]]);
+    for (const [url, res] of w.store) if (/__title-correction|__catalog-cache/.test(url)) assert.ok(Number(res.headers.get("Cache-Control").match(/max-age=(\d+)/)[1]) <= 600, url);
+    w.store.clear();
+    w.tvmaze = { "strnger things": ["Stranger Things"] };
+    assert.deepEqual((await w.search("strnger things", { type: "series" })).names, ["Stranger Things", "Some Alias"], "one source is enough");
+    w.store.clear();
+    w.tmdb["Stranger Things"] = down;
+    const last = await w.search("strnger things", { type: "series" });
+    assert.deepEqual([last.status, last.degraded, last.names], [200, null, ["Some Alias"]]);
+    // TMDB itself failing on the query is an outage, as before.
+    w.store.clear();
+    w.tmdb["strnger things"] = down;
+    assert.equal((await w.search("strnger things", { type: "series" })).status, 503);
+  });
+});
+
+test("the costliest corrected search stays within the subrequest limit", async () => {
+  const many = (from, title) => Array.from({ length: 20 }, (_, i) => work(from + i, `${title} ${i}`));
+  await withSearch({ tmdb: { "brakng bedd": [], "Breaking Bed": many(100, "Breaking Bed"), "Breaking Bad": many(200, "Breaking Bad") }, cinemeta: { brakng: ["Breaking Bed"] }, tvmaze: { brakng: ["Breaking Bad"] } }, async (w) => {
+    const { names, used } = await w.search("brakng bedd", { type: "series" });
+    assert.equal(names.length, 20);
+    assert.ok(used <= 45, `${used} calls`);
+  });
+  await withSearch({ tmdb: { "إلإ إلإ": [] } }, async (w) => {
+    const { calls } = await w.search("اوراق اشجار اخيره");
+    assert.ok(calls.length <= 6, calls.join(" | "));
+  });
+});
+
+test("letters, words and spellings are compared as people type them", () => {
+  assert.equal(editDistance("gmae", "game"), 1);
+  assert.equal(editDistance("avatr", "avatar"), 1);
+  assert.equal(editDistance("", "abc"), 3);
+  assert.equal(closestText("wensday", "Wednesday").distance, 2);
+  assert.equal(closestText("godfahter", "The Godfather").text, "The Godfather");
+  assert.equal(closestText("wensday", "The Wendy Williams Show"), null);
+  assert.ok(matchesTitle("spiderman no", { title: "Spider-Man: No Way Home" }));
+  assert.ok(!matchesTitle("batmn", { title: "Batman" }));
+  assert.equal(titleSpellings("لعبه العروش")[0], "لعبة العروش");
+  assert.equal(titleSpellings("الفيل الازرق")[0], "الفيل الأزرق");
+  assert.ok(titleSpellings("ليالى الحلميه").includes("ليالي الحلمية"));
+  assert.ok(titleSpellings("الاختيار الاول").includes("الاختيار الأول"), "\"اختيار\" has no hamza");
+  assert.deepEqual(titleSpellings("batman"), []);
+});
