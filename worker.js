@@ -490,6 +490,8 @@ function buildMetaCacheKey({ origin, version = ADDON_VERSION, generationId = "li
   return new Request(origin + "/__meta-endpoint-v3/" + version + "/" + encodeURIComponent(String(generationId || "live")) + "/" + encodeURIComponent(String(todayStr || releaseDay(new Date()))) + "/" + mediaType + "/" + encodeURIComponent(contentId), { method: "GET" });
 }
 
+const toBackground = (backdropPath) => (backdropPath ? `https://image.tmdb.org/t/p/w1280${backdropPath}` : undefined);
+
 function rehydrateCachedStaticItem(cachedItemMeta, { isMovie, tmdbId, catalogSnap, catalogTodayStr, catalogGenTag, workerOrigin, env, isTodayCatalog }) {
   const sm = cachedItemMeta?.staticMeta;
   if (!sm) return null;
@@ -543,7 +545,7 @@ function rehydrateCachedStaticItem(cachedItemMeta, { isMovie, tmdbId, catalogSna
   // Prefer the published central hash, so the check compares two independent values.
   const centralNow = isMovie ? null : catalogSnap?.posterState?.entries?.[String(tmdbId)];
   const expectedHash = !effLabel ? null : (centralNow?.stateHash && centralNow.label === effLabel && (centralNow.secondaryLabel || null) === (effSecondary || null) ? centralNow.stateHash : effHash);
-  return { revalidated, expectedHash, expectedLabel: effLabel, todayRank: Number(sm.todayRank || 0), meta: { id: sm.id, type: sm.type, name: sm.name, poster: posterUrl, imdbRating: sm.imdbRating, releaseInfo: sm.releaseInfo, description: [effLabel, effSecondary, sm.overview].filter(Boolean).join(" • ") } };
+  return { revalidated, expectedHash, expectedLabel: effLabel, todayRank: Number(sm.todayRank || 0), meta: { id: sm.id, type: sm.type, name: sm.name, poster: posterUrl, background: toBackground(sm.backdropPath), imdbRating: sm.imdbRating, releaseInfo: sm.releaseInfo, description: [effLabel, effSecondary, sm.overview].filter(Boolean).join(" • ") } };
 }
 
 async function getCachedPosterUrl(cache, workerOrigin, mediaType, cleanId, versionParam = "") {
@@ -1439,7 +1441,7 @@ const nuvioOriginal = {
         type: mediaType,
         name: finalTitle,
         poster: directPosterUrl,
-        background: details.backdrop_path ? `https://image.tmdb.org/t/p/w1280${details.backdrop_path}` : undefined,
+        background: toBackground(details.backdrop_path),
         logo: extractBestLogoUrl(details),
         description: isMovie ? [overview, describeMoney(details)].filter(Boolean).join("\n") : overview,
         releaseInfo: year || undefined,
@@ -1910,6 +1912,7 @@ const nuvioOriginal = {
           type: itemMediaType,
           name: title,
           poster: posterUrl,
+          background: toBackground(details.backdrop_path),
           imdbRating,
           releaseInfo: year,
           description: [status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details, item.overview)].filter(Boolean).join(" • ")
@@ -1920,7 +1923,7 @@ const nuvioOriginal = {
           : getItemCacheTtlByStatus(status, cfg);
         shortestItemTtl = Math.min(shortestItemTtl, itemTtl);
         if (!itemHealth.failed && !itemHealth.deferred && !awardsDb?.degraded) saveItem(item, {
-          staticMeta: { id: contentId, type: itemMediaType, tmdbId: item.id, name: title, posterPath: posterPath || null, imdbRating, releaseInfo: year, overview: resolveArabicOrEnglishOverview(details, item.overview), statusText: details.status || null, todayRank: isMovie ? 0 : getTodayCatalogRank(details) },
+          staticMeta: { id: contentId, type: itemMediaType, tmdbId: item.id, name: title, posterPath: posterPath || null, backdropPath: details.backdrop_path || null, imdbRating, releaseInfo: year, overview: resolveArabicOrEnglishOverview(details, item.overview), statusText: details.status || null, todayRank: isMovie ? 0 : getTodayCatalogRank(details) },
           baseStatus: { label: status.label || null, pillColor: status.pillColor || status.textColor || null, secondaryLabel: status.secondaryLabel || null, stateHash: status.stateHash || null, airDate: status.airDate || null, season: status.season || null, rangeStart: status.rangeStart ?? null, rangeEnd: status.rangeEnd ?? null, lastVerifiedEp: status.lastVerifiedEp ?? null, isFullSeason: Boolean(status.isFullSeason || status.label === "الموسم كامل") },
           centralHash: isMovie ? null : catalogSnap?.posterState?.entries?.[String(item.id)]?.stateHash || null,
           hadCentralEntry: Boolean(!isMovie && catalogSnap?.posterState?.entries?.[String(item.id)]),
@@ -2340,6 +2343,7 @@ function renderPrebuiltMeta(row, workerOrigin, env, bundleDay = null, todayStr =
     type: row.type,
     name: row.name,
     poster: posterUrl,
+    background: toBackground(row.backdropPath),
     imdbRating: row.imdbRating || undefined,
     releaseInfo: row.releaseInfo || "",
     description: [effLabel, row.secondaryLabel, row.overview].filter(Boolean).join(" • ")
@@ -2419,6 +2423,7 @@ async function buildEarlyCatalogLiveFallback(mediaType, apiKey, env, cache, work
       type: mediaType,
       name: title,
       poster: posterUrl,
+      background: toBackground(details.backdrop_path),
       imdbRating,
       releaseInfo: year,
       description: [status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details)].filter(Boolean).join(" • ")

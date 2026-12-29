@@ -18,7 +18,7 @@ if (hang) {
 const inDays = (n) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Riyadh" }).format(new Date(Date.now() + n * 86400000));
 const LOCK = hang ? "movie:200001" : null;
 const show = (id, extra = {}) => ({
-  id, name: "Show " + id, title: "Film " + id, status: "Ended", poster_path: "/poster" + id + ".jpg", original_language: "en",
+  id, name: "Show " + id, title: "Film " + id, status: "Ended", poster_path: "/poster" + id + ".jpg", ...(id % 2 ? { backdrop_path: "/backdrop" + id + ".jpg" } : {}), original_language: "en",
   release_date: "2010-01-01", first_air_date: "2010-01-01", last_air_date: "2010-02-01", vote_average: 7,
   external_ids: { imdb_id: "tt" + id }, release_dates: { results: [] }, seasons: [], genres: [], ...extra
 });
