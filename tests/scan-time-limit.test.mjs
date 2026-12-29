@@ -48,6 +48,11 @@ test("a finished scan reports no overdue title, and the measurements cost no ext
   assert.equal(hb.oldestDeferredAge, 0);
   assert.deepEqual(Object.keys(hb.phaseSec), PHASES);
   assert.equal(run.puts.filter((p) => p.key.includes("heartbeat")).length, 1);
+
+  const rows = run.last("prebuilt").catalogs["movie:mov-trending"];
+  const backdrops = Object.fromEntries(rows.map((row) => [row.id, row.backdropPath]));
+  assert.equal(backdrops.tt100001, "/backdrop100001.jpg");
+  assert.ok("tt100002" in backdrops && backdrops.tt100002 === undefined, "a title without a backdrop has no field");
   assert.equal(run.puts.length, hb.kvWrites + 1, "every write is a known one; the heartbeat cannot count itself");
 });
 

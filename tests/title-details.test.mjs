@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import worker from "../worker.js";
 import { resetSnapshotStoreCache } from "../src/worker/snapshot-store.mjs";
+import { describeEpisodes } from "../src/worker/title-details.mjs";
 import { withSeries, META, HOME, TT, search, riyadhDay, DAY } from "./helpers/series-world.mjs";
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -332,4 +333,84 @@ test("a saved page shown after its day has passed drops the outdated badge and s
     assert.ok(!("status" in meta));
     assert.equal(meta.description, "التكلفة: 5 مليون دولار");
   } finally { globalThis.Date = RealDate; }
+});
+
+const at = (iso) => `${iso}T00:00:00.000Z`;
+const cinemetaVideos = (...list) => ({ name: "Test Drama", videos: list.map(([season, episode, released]) => ({ season, episode, name: `E${episode}`, released: at(released) })) });
+
+test("a series ends with its next episode and its number of seasons and episodes, taken from its episode list", async () => {
+  await withSeries(async (w) => {
+    const day = (offset) => riyadhDay(w.now + offset * DAY);
+    const dayMonth = (iso) => `${Number(iso.slice(8))} ${["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"][Number(iso.slice(5, 7)) - 1]}`;
+    const weekday = (iso) => ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"][new Date(at(iso)).getUTCDay()];
+    w.air(2, [4], day(-6));
+    w.seasons = [{ season_number: 1, episode_count: 2 }, { season_number: 2, episode_count: 6 }];
+    w.cinemeta = cinemetaVideos([0, 1, day(2)], [1, 1, day(-300)], [1, 2, day(-293)], [2, 1, day(-27)], [2, 2, day(-20)], [2, 3, day(-13)], [2, 4, day(-6)], [2, 5, day(0)], [2, 6, day(5)], [2, 7, day(12)]);
+    const { item } = await w.get(META);
+    assert.equal(item.description.split("\n").at(-1), `القادمة: الموسم 2 الحلقة 6، ${weekday(day(5))} ${dayMonth(day(5))} • موسمان • 9 حلقات`);
+    assert.ok(item.videos.some((v) => v.season === 2 && v.episode === 6), "the same number as in the list");
+    assert.doesNotMatch((await w.get(search("test"))).item.description, /القادمة|موسمان/, "lists stay as they are");
+
+  });
+});
+
+test("a saved page shown on a later day announces only an episode that is still ahead", async () => {
+  for (const [offset, lastLine] of [[1, /^موسم واحد • حلقتان$/], [3, /^القادمة: الموسم 1 الحلقة 2، .* • موسم واحد • حلقتان$/]]) {
+    await withSeries(async (w) => {
+      const day = (n) => riyadhDay(w.now + n * DAY);
+      w.air(1, [1], day(-6));
+      w.seasons = [{ season_number: 1, episode_count: 2 }];
+      w.cinemeta = cinemetaVideos([1, 1, day(-6)], [1, 2, day(offset)]);
+      assert.match((await w.get(META)).item.description, /\nالقادمة: الموسم 1 الحلقة 2، /);
+      w.advance(20 * 3600_000); w.down = true;
+      const { item, headers } = await w.get(META);
+      assert.equal(headers.get("X-Nuvio-Cache"), "STALE");
+      assert.match(item.description.split("\n").at(-1), lastLine);
+    });
+  }
+});
+
+test("a finished series has no next episode, and missing seasons are not counted", async () => {
+  await withSeries(async (w) => {
+    w.air(1, [18, 19], riyadhDay(w.now - 400 * DAY));
+    w.details = { status: "Ended", overview: "Story." };
+    w.cinemeta = cinemetaVideos([1, 1, "2020-01-01"], [1, 2, "2020-01-08"]);
+    w.seasons = [{ season_number: 1, episode_count: 2 }];
+    assert.equal((await w.get(META)).item.description, "منتهي • Story.\nموسم واحد • حلقتان");
+    w.store.clear();
+    w.cinemeta = null;
+    w.seasonDown = true;
+    assert.doesNotMatch((await w.get(META)).item.description, /\n|القادمة|موسم واحد/);
+  });
+});
+
+test("the next episode is not repeated when the badge announces it, and Arabic counts agree with their number", () => {
+  const list = (seasons, each, released = at("2020-01-01")) => Array.from({ length: seasons * each }, (_, i) => ({ season: 1 + Math.floor(i / each), episode: 1 + (i % each), released }));
+  const line = (videos, badge = "مستمر") => describeEpisodes(videos, badge, "2027-01-01");
+  const premiere = [...list(1, 10), { season: 2, episode: 1, released: at("2027-01-07") }];
+  assert.equal(line(premiere), "القادمة: الموسم 2 الحلقة 1، الخميس 7 يناير • موسمان • 11 حلقة");
+  assert.equal(line(premiere, "موسم 2 قريباً 7 يناير"), "موسمان • 11 حلقة");
+  assert.equal(line(premiere, "موسم 2 قريباً 8 يناير"), "القادمة: الموسم 2 الحلقة 1، الخميس 7 يناير • موسمان • 11 حلقة");
+  assert.equal(line([{ season: 1, episode: 1, released: "2027-01-01T20:59:00Z" }]), "موسم واحد • حلقة واحدة", "still today in Riyadh");
+  assert.match(line([{ season: 1, episode: 1, released: "2027-01-01T21:00:00Z" }]), /، السبت 2 يناير • /);
+  assert.equal(line([{ season: 1, episode: 1 }]), "موسم واحد • حلقة واحدة");
+  assert.equal(line(list(3, 1)), "3 مواسم • 3 حلقات");
+  assert.equal(line(list(11, 10)), "11 موسمًا • 110 حلقات");
+  assert.equal(line(list(100, 1)), "100 موسم • 100 حلقة");
+  assert.equal(line([{ season: 0, episode: 1, released: at("2027-02-01") }]), "");
+  assert.equal(line(undefined), "");
+});
+
+test("genres are in Arabic for the mobile app only, and an unknown one stays as it is", async () => {
+  const { tv, mobile } = await getOnBoth({ genres: [{ id: 28, name: "Action" }, { id: 878, name: "Science Fiction" }, { id: 1, name: "Newgenre" }] });
+  assert.deepEqual(tv.genres, ["Action", "Science Fiction", "Newgenre"]);
+  assert.deepEqual(mobile.genres, ["أكشن", "خيال علمي", "Newgenre"]);
+  assert.deepEqual(mobile.links, tv.links);
+});
+
+test("TV spots are left out of the trailers, unless there is nothing else", async () => {
+  const spot = (key, name, type = "Trailer") => ({ key, name, type, official: true, site: "YouTube", published_at: at("2020-01-01") });
+  const names = async (...results) => (await getMovie({ details: { videos: { results } } })).meta.trailers.map((t) => t.source);
+  assert.deepEqual(await names(spot("a", "TV Spot #1"), spot("b", "Official Trailer"), spot("c", "IMAX® TV Spot", "Teaser"), spot("d", "Spotlight Trailer")), ["b", "d"]);
+  assert.deepEqual(await names(spot("a", "TV Spot #1"), spot("c", "Final TV-Spot")), ["a", "c"]);
 });

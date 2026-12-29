@@ -1,51 +1,16 @@
 // Search by the name of an actor, director, writer or series creator.
 // TMDB finds people by their translated names and aliases, but it also returns obscure people for a
 // film title, and it does not unify Arabic spelling. This module decides which results are meant.
+import { foldName, isArabicText, matchName, spellingVariants } from "../shared/search-text.mjs";
 
 const PEOPLE_LIMIT = 10;
 const ALIAS_CHECKS = 2;
-const SPELLING_LIMIT = 5;
 const MIN_QUERY_LETTERS = 3;
 const GUEST_EPISODES = 2;
 
 // TMDB popularity in December 2026: Tom Hanks 13, Scorsese 7, Mona Zaki 1.4, Sulafa Memar 0.4, and
 // namesakes of films ("Harry Potter", "Jack Ryan", "Matrix") up to 0.6, with "Oppenheimer" at 3.6.
 const MIN_FAME = { oneWord: 5, wholeOneWordName: 1, unfinished: 2, latinName: 0.5, arabicName: 0.2 };
-
-const ARABIC = /[\u0600-\u06FF]/;
-export const isArabicText = (text) => ARABIC.test(text);
-
-// Spelling differences that do not make another name: case, accents, hamza forms, vowel marks,
-// tatweel, final ta marbuta and alef maqsura, letters borrowed for p, v, g and ch, and "عبد ال".
-export function foldName(text) {
-  return String(text || "").normalize("NFD").replace(/\p{M}|\u0640|ء/gu, "").toLowerCase()
-    .replace(/ٱ/g, "ا").replace(/[ىی]/g, "ي").replace(/ة/g, "ه").replace(/ک/g, "ك")
-    .replace(/پ/g, "ب").replace(/ڤ/g, "ف").replace(/[گڨ]/g, "ك").replace(/چ/g, "ج")
-    .replace(/['’.]/g, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim()
-    .replace(/(^| )عبد ال/g, "$1عبدال");
-}
-
-// Vowel marks and tatweel are never part of a TMDB name, so they are not sent.
-export const tidyQuery = (query) => String(query || "").replace(/[\u064B-\u0652\u0670\u0640]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
-
-// Every word of the query must be a word of the name; the last one may still be unfinished,
-// because the apps search while the user types.
-export function matchName(query, name) {
-  const wanted = foldName(query).split(" ").filter(Boolean), words = foldName(name).split(" ").filter(Boolean);
-  if (!wanted.length || !words.length) return null;
-  if (wanted.join("") === words.join("")) return "whole";
-  let isUnfinished = false;
-  for (const [i, word] of wanted.entries()) {
-    let at = words.indexOf(word);
-    if (at < 0 && i === wanted.length - 1) {
-      at = words.findIndex((w) => w.startsWith(word));
-      isUnfinished = true;
-    }
-    if (at < 0) return null;
-    words.splice(at, 1);
-  }
-  return isUnfinished ? "unfinished" : "words";
-}
 
 function isFamousEnough(query, match, popularity) {
   const isOneWord = !foldName(query).includes(" ");
@@ -61,24 +26,6 @@ function acceptPerson(query, person, names) {
     const match = matchName(query, name);
     return Boolean(match) && isFamousEnough(query, match, person.popularity);
   });
-}
-
-// Other ways to write an Arabic query that found nobody: "احمد حلمى" for "أحمد حلمي".
-export function spellingVariants(query) {
-  if (!isArabicText(query)) return [];
-  const options = query.split(" ").map((word) => {
-    const forms = [word.replace(/ى$/, "ي").replace(/ه$/, "ة")];
-    if (/^ا(?!ل)/.test(word)) forms.unshift(...["أ", "إ"].map((hamza) => hamza + forms[0].slice(1)));
-    else if (/^[أإآ]/.test(word)) forms.unshift("ا" + forms[0].slice(1));
-    return [...new Set([...forms, word])];
-  });
-  let variants = [""];
-  for (const forms of options) variants = variants.flatMap((start) => forms.map((form) => (start ? start + " " : "") + form)).slice(0, 60);
-  // One changed word first: usually a single letter differs from the name on TMDB.
-  const changes = (variant) => variant.split(" ").filter((word, i) => word !== query.split(" ")[i]).length;
-  variants.sort((a, b) => changes(a) - changes(b));
-  const spacing = /(^| )عبد ال/.test(query) ? query.replace(/(^| )عبد ال/g, "$1عبدال") : query.replace(/(^| )عبدال/g, "$1عبد ال");
-  return [...new Set([spacing, ...variants])].filter((variant) => variant !== query).slice(0, SPELLING_LIMIT);
 }
 
 const DEPARTMENTS = { Acting: "تمثيل", Directing: "إخراج", Writing: "كتابة", Production: "إنتاج", Creator: "صناعة مسلسلات" };

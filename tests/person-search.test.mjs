@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker from "../worker.js";
-import { buildPersonMeta, findPeople, foldName, matchName, selectWorks, spellingVariants } from "../src/worker/person-search.mjs";
+import { buildPersonMeta, findPeople, selectWorks } from "../src/worker/person-search.mjs";
+import { foldName, matchName, spellingVariants } from "../src/shared/search-text.mjs";
 import { resetSnapshotStoreCache } from "../src/worker/snapshot-store.mjs";
 
 const LIMIT = 45;

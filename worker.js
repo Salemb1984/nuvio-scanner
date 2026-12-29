@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.5.2 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.5.3 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -10,8 +10,10 @@ import { createRequestScopedEnv, readActiveSnapshotPointer, readPosterStateFromS
 import { PUBLISH_HEALTH_KV_KEY, classifyServingHealth } from "./src/shared/snapshot-sync.mjs";
 import { LEDGER_TITLES_HEADER, readEpisodeLedger, applyEpisodeLedger, detectEpisodeDiscovery, recordEpisodeDiscoveries, describeLedgerTitles, isBehindLedger } from "./src/worker/episode-ledger.mjs";
 import { createSubrequestBudget, countCacheCalls, canAfford } from "./src/worker/subrequest-budget.mjs";
-import { buildPersonMeta, describeDepartment, findPeople, isArabicText, selectWorks, tidyQuery } from "./src/worker/person-search.mjs";
-import { UNRELEASED_STATUS, adaptMetaForMobile, buildAppExtras, describeMoney, extractTrailers, resolveMovieStatus, topWriters, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
+import { buildPersonMeta, describeDepartment, findPeople, selectWorks } from "./src/worker/person-search.mjs";
+import { isArabicText, tidyQuery } from "./src/shared/search-text.mjs";
+import { searchTitles, suggestTitles } from "./src/worker/title-search.mjs";
+import { UNRELEASED_STATUS, adaptMetaForMobile, buildAppExtras, describeEpisodes, describeMoney, dropPastEpisode, extractTrailers, resolveMovieStatus, topWriters, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
 import { buildListItemsKey, readListItems, buildListItemsResponse } from "./src/worker/list-items-cache.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
@@ -169,7 +171,7 @@ const LAST_GOOD_SHORT_SEC = 6 * 3600;
 const LAST_GOOD_DEFAULT_SEC = 86400;
 const LAST_GOOD_FINISHED_SEC = 7 * 86400;
 const FINISHED_LABELS = new Set(["منتهي", "ملغى", "متوفر", "كلاسيكي", "أوسكار", "جوائز كبرى"]);
-const badgeLabelOf = (item) => String(item?.description || "").split(" • ")[0];
+const badgeLabelOf = (item) => String(item?.description || "").split(/ • |\n/)[0];
 function lastGoodLifetimeSec(items, isShortLived) {
   if (isShortLived) return LAST_GOOD_SHORT_SEC;
   return items.length > 0 && items.every((item) => FINISHED_LABELS.has(badgeLabelOf(item))) ? LAST_GOOD_FINISHED_SEC : LAST_GOOD_DEFAULT_SEC;
@@ -189,16 +191,17 @@ function datesReachedSince(savedDay, todayStr = releaseDay()) {
 }
 // A copy saved on a previous day must not keep claiming "اليوم" or announce a date that has come.
 function dropExpiredTimeBadge(item, savedDay) {
-  // The badge is on the first line; the budget line of a movie page stays as it is.
+  const reached = datesReachedSince(savedDay);
+  const mentionsReached = (text) => reached.some((d) => ` ${text} `.includes(` ${d} `));
+  // The badge is on the first line. Of the last one, only a series' next episode can be outdated.
   const [, line, tail] = /^([^\n]*)([^]*)$/.exec(String(item?.description || ""));
   if (tail) {
     const head = dropExpiredTimeBadge({ ...item, description: line }, savedDay);
-    return { ...head, description: (head.description + tail).trim() };
+    return { ...head, description: (head.description + tail.split("\n").map((text) => dropPastEpisode(text, mentionsReached)).join("\n")).trim() };
   }
   const [label, ...rest] = line.split(" • ");
   if (label.startsWith("اليوم") || label === "الموسم كامل") return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.join(" • ") };
-  const reached = datesReachedSince(savedDay);
-  const isPast = (text) => /قريباً|قادم/.test(text) && reached.some((d) => ` ${text} `.includes(` ${d} `));
+  const isPast = (text) => /قريباً|قادم/.test(text) && mentionsReached(text);
   if (isPast(label)) return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.join(" • ") };
   if (label === "مستمر" && rest.length && isPast(rest[0])) return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.slice(1).join(" • ") };
   return item;
@@ -490,6 +493,8 @@ function buildMetaCacheKey({ origin, version = ADDON_VERSION, generationId = "li
   return new Request(origin + "/__meta-endpoint-v3/" + version + "/" + encodeURIComponent(String(generationId || "live")) + "/" + encodeURIComponent(String(todayStr || releaseDay(new Date()))) + "/" + mediaType + "/" + encodeURIComponent(contentId), { method: "GET" });
 }
 
+const toBackground = (backdropPath) => (backdropPath ? `https://image.tmdb.org/t/p/w1280${backdropPath}` : undefined);
+
 function rehydrateCachedStaticItem(cachedItemMeta, { isMovie, tmdbId, catalogSnap, catalogTodayStr, catalogGenTag, workerOrigin, env, isTodayCatalog }) {
   const sm = cachedItemMeta?.staticMeta;
   if (!sm) return null;
@@ -543,7 +548,7 @@ function rehydrateCachedStaticItem(cachedItemMeta, { isMovie, tmdbId, catalogSna
   // Prefer the published central hash, so the check compares two independent values.
   const centralNow = isMovie ? null : catalogSnap?.posterState?.entries?.[String(tmdbId)];
   const expectedHash = !effLabel ? null : (centralNow?.stateHash && centralNow.label === effLabel && (centralNow.secondaryLabel || null) === (effSecondary || null) ? centralNow.stateHash : effHash);
-  return { revalidated, expectedHash, expectedLabel: effLabel, todayRank: Number(sm.todayRank || 0), meta: { id: sm.id, type: sm.type, name: sm.name, poster: posterUrl, imdbRating: sm.imdbRating, releaseInfo: sm.releaseInfo, description: [effLabel, effSecondary, sm.overview].filter(Boolean).join(" • ") } };
+  return { revalidated, expectedHash, expectedLabel: effLabel, todayRank: Number(sm.todayRank || 0), meta: { id: sm.id, type: sm.type, name: sm.name, poster: posterUrl, background: toBackground(sm.backdropPath), imdbRating: sm.imdbRating, releaseInfo: sm.releaseInfo, description: [effLabel, effSecondary, sm.overview].filter(Boolean).join(" • ") } };
 }
 
 async function getCachedPosterUrl(cache, workerOrigin, mediaType, cleanId, versionParam = "") {
@@ -1431,6 +1436,8 @@ const nuvioOriginal = {
       const director = topDirectors(details).map((c) => c.name);
       const writer = topWriters(details).map((c) => c.name);
       const overview = [statusFailed ? "بيانات غير محدثة — تعذر التحقق" : null, status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details)].filter(Boolean).join(" • ");
+      // With seasons missing, the counts and the next episode could be wrong.
+      const lastLine = isMovie ? describeMoney(details) : videosHealth.failed ? "" : describeEpisodes(videos, status.label, metaTodayStr);
       const runtimeMins = resolveRuntimeMinutes(details, isMovie);
 
       const metaObj = {
@@ -1439,9 +1446,9 @@ const nuvioOriginal = {
         type: mediaType,
         name: finalTitle,
         poster: directPosterUrl,
-        background: details.backdrop_path ? `https://image.tmdb.org/t/p/w1280${details.backdrop_path}` : undefined,
+        background: toBackground(details.backdrop_path),
         logo: extractBestLogoUrl(details),
-        description: isMovie ? [overview, describeMoney(details)].filter(Boolean).join("\n") : overview,
+        description: [overview, lastLine].filter(Boolean).join("\n"),
         releaseInfo: year || undefined,
         released: releasedIso,
         status: isMovie ? resolveMovieStatus(details, movieCalendar(details, metaTodayStr)) : details.status || undefined,
@@ -1732,7 +1739,7 @@ const nuvioOriginal = {
         return awardsDbPromise;
       };
 
-      let taggedItems = [];
+      let taggedItems = [], isSearchIncomplete = false;
 
       if (catalogId === "mov-oscar") {
         const oscarRaw = await fetchOscarCatalogItems(apiKey, extraFilter, page, { cache, ctx, workerOrigin, health });
@@ -1747,9 +1754,11 @@ const nuvioOriginal = {
         }
         taggedItems = pageWorks.map((it) => ({ ...it, _resolvedType: mediaType }));
       } else {
-        const tmdbUrl = buildTmdbUrl(mediaType, catalogId, extraFilter, searchQuery, page, apiKey);
         const listCacheTtl = isTodayCatalog ? 300 : 1800;
-        const listData = await fetchTmdbJsonSafe(tmdbUrl, listCacheTtl, 4500, 1, health);
+        const listData = searchQuery && catalogId.endsWith("-search")
+          ? await loadTitleSearch(searchQuery, page, { mediaType, catalogId, genre: extraFilter, apiKey, cache, ctx, workerOrigin, health })
+          : await fetchTmdbJsonSafe(buildTmdbUrl(mediaType, catalogId, extraFilter, searchQuery, page, apiKey), listCacheTtl, 4500, 1, health);
+        isSearchIncomplete = Boolean(listData?.isIncomplete);
         if (!Array.isArray(listData?.results)) { fault(health,"catalog-data"); return degraded(); }
         taggedItems = listData.results.map((it) => ({ ...it, _resolvedType: mediaType }));
       }
@@ -1910,6 +1919,7 @@ const nuvioOriginal = {
           type: itemMediaType,
           name: title,
           poster: posterUrl,
+          background: toBackground(details.backdrop_path),
           imdbRating,
           releaseInfo: year,
           description: [status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details, item.overview)].filter(Boolean).join(" • ")
@@ -1920,7 +1930,7 @@ const nuvioOriginal = {
           : getItemCacheTtlByStatus(status, cfg);
         shortestItemTtl = Math.min(shortestItemTtl, itemTtl);
         if (!itemHealth.failed && !itemHealth.deferred && !awardsDb?.degraded) saveItem(item, {
-          staticMeta: { id: contentId, type: itemMediaType, tmdbId: item.id, name: title, posterPath: posterPath || null, imdbRating, releaseInfo: year, overview: resolveArabicOrEnglishOverview(details, item.overview), statusText: details.status || null, todayRank: isMovie ? 0 : getTodayCatalogRank(details) },
+          staticMeta: { id: contentId, type: itemMediaType, tmdbId: item.id, name: title, posterPath: posterPath || null, backdropPath: details.backdrop_path || null, imdbRating, releaseInfo: year, overview: resolveArabicOrEnglishOverview(details, item.overview), statusText: details.status || null, todayRank: isMovie ? 0 : getTodayCatalogRank(details) },
           baseStatus: { label: status.label || null, pillColor: status.pillColor || status.textColor || null, secondaryLabel: status.secondaryLabel || null, stateHash: status.stateHash || null, airDate: status.airDate || null, season: status.season || null, rangeStart: status.rangeStart ?? null, rangeEnd: status.rangeEnd ?? null, lastVerifiedEp: status.lastVerifiedEp ?? null, isFullSeason: Boolean(status.isFullSeason || status.label === "الموسم كامل") },
           centralHash: isMovie ? null : catalogSnap?.posterState?.entries?.[String(item.id)]?.stateHash || null,
           hadCentralEntry: Boolean(!isMovie && catalogSnap?.posterState?.entries?.[String(item.id)]),
@@ -1956,6 +1966,7 @@ const nuvioOriginal = {
         shortestItemTtl = Math.min(shortestItemTtl, DEFERRED_PAGE_TTL_SEC);
         telemetry.catalogDeferredItems += deferredItemsCount;
       }
+      if (isSearchIncomplete) shortestItemTtl = Math.min(shortestItemTtl, INCOMPLETE_SEARCH_TTL_SEC);
       const isDynamicCatalog = hasDynamicEarlyCandidate || partialDegraded || deferredItemsCount > 0 || isTodayCatalog;
       const cacheMaxAge = Math.max(1, Math.min(shortestItemTtl, isDynamicCatalog ? cfg.ttlDynamic : 21600));
       const jsonCacheMaxAge = isTodayCatalog ? 0 : (isDynamicCatalog ? Math.min(cacheMaxAge, 300) : Math.min(cacheMaxAge, 3600));
@@ -1977,7 +1988,7 @@ const nuvioOriginal = {
       };
       const response = new Response(responseJsonBody, { headers: cacheHeaders });
 
-      if (partialDegraded || deferredItemsCount > 0) cacheLater(ctx, cache, cacheKey, new Response(responseJsonBody, { headers: cacheHeaders }));
+      if (partialDegraded || deferredItemsCount > 0 || isSearchIncomplete) cacheLater(ctx, cache, cacheKey, new Response(responseJsonBody, { headers: cacheHeaders }));
       else storeGood(ctx, cache, cacheKey, lastGoodKey, responseJsonBody, cacheHeaders, cacheMaxAge, lastGoodLifetimeSec(metas, isTodayCatalog));
       rememberNextPage(metas.length);
       return clientResponse(response, isDynamicCatalog, false);
@@ -2162,6 +2173,26 @@ async function loadPersonSearch(searchQuery, { apiKey, cache, ctx, workerOrigin,
   return doc;
 }
 
+const TITLE_CORRECTION_TTL_SEC = 86400;
+const INCOMPLETE_SEARCH_TTL_SEC = 600; // a source did not answer: ask it again soon
+
+// A page of a search by title. The correction of a query is saved once for all of its pages.
+async function loadTitleSearch(searchQuery, page, { mediaType, catalogId, genre, apiKey, cache, ctx, workerOrigin, health }) {
+  const query = searchQuery.trim();
+  const key = new Request(`${workerOrigin}/__title-correction-v1/${mediaType}/${encodeURIComponent(query.toLowerCase())}`, { method: "GET" });
+  return searchTitles(query, page, {
+    // A failed correction leaves the search as TMDB answered it, so it does not count as a fault.
+    search: (text, tmdbPage, { isOptional = false } = {}) => fetchTmdbJsonSafe(
+      buildTmdbUrl(mediaType, catalogId, genre, text, tmdbPage, apiKey), 1800,
+      isOptional ? 2500 : 4500, isOptional ? 0 : 1, isOptional ? { failed: false, budget: health.budget } : health),
+    suggest: (text) => suggestTitles(text, mediaType, health.budget),
+    load: async () => (await safeCacheMatch(cache, key))?.json().catch(() => null),
+    save: (correction) => cacheLater(ctx, cache, key, new Response(JSON.stringify(correction), {
+      headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${correction.isIncomplete ? INCOMPLETE_SEARCH_TTL_SEC : TITLE_CORRECTION_TTL_SEC}` }
+    }))
+  });
+}
+
 // The exclusions that a list item already shows; the others need its details, as in every list.
 const isExcludedWork = (work) =>
   EXCLUDED_INDIAN_LANGS.has(work.original_language) || Boolean(work.origin_country?.includes("IN")) ||
@@ -2340,6 +2371,7 @@ function renderPrebuiltMeta(row, workerOrigin, env, bundleDay = null, todayStr =
     type: row.type,
     name: row.name,
     poster: posterUrl,
+    background: toBackground(row.backdropPath),
     imdbRating: row.imdbRating || undefined,
     releaseInfo: row.releaseInfo || "",
     description: [effLabel, row.secondaryLabel, row.overview].filter(Boolean).join(" • ")
@@ -2419,6 +2451,7 @@ async function buildEarlyCatalogLiveFallback(mediaType, apiKey, env, cache, work
       type: mediaType,
       name: title,
       poster: posterUrl,
+      background: toBackground(details.backdrop_path),
       imdbRating,
       releaseInfo: year,
       description: [status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details)].filter(Boolean).join(" • ")
