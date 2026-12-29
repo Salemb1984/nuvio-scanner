@@ -51,7 +51,7 @@ export async function withSeries(fn) {
       await Promise.allSettled(pending);
       return { status: res.status, headers: res.headers, bytes };
     },
-    async label(path) { return (await w.get(path)).item?.description?.split(" • ")[0] ?? null; }
+    async label(path) { return (await w.get(path)).item?.description?.split(/ • |\n/)[0] ?? null; }
   };
   const env = { TMDB_API_KEY: "k", STATUS_KEY: "s", EARLY_KV: { async get(k) { return kv.has(k) ? structuredClone(kv.get(k)) : null; }, async put() { w.kvPuts++; } } };
   globalThis.caches = { default: {

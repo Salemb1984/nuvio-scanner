@@ -1,6 +1,7 @@
 // Fields of the details page that Nuvio reads besides the standard Stremio ones. All of them come
 // from the TMDB details document that the page already requests.
 import { MOVIE_WINDOW } from "../shared/constants.mjs";
+import { formatArabicDayMonth, releaseDay } from "../shared/calendar.mjs";
 
 const CAST_SIZE = 30;
 const LINKED_CAST_SIZE = 6; // names in the standard `cast` and `links` fields
@@ -95,6 +96,16 @@ export function buildAppExtras(details) {
   };
 }
 
+// The Arabic names that the TV app shows for TMDB's genres. It translates them itself.
+const ARABIC_GENRES = {
+  "Action": "أكشن", "Adventure": "مغامرة", "Animation": "رسوم متحركة", "Comedy": "كوميديا", "Crime": "جريمة",
+  "Documentary": "وثائقي", "Drama": "دراما", "Family": "عائلي", "Fantasy": "فانتازيا", "History": "تاريخ",
+  "Horror": "رعب", "Music": "موسيقى", "Mystery": "غموض", "Romance": "رومانسي", "Science Fiction": "خيال علمي",
+  "TV Movie": "فيلم تلفزيوني", "Thriller": "إثارة", "War": "حرب", "Western": "ويسترن",
+  "Action & Adventure": "أكشن ومغامرات", "Kids": "أطفال", "News": "أخبار", "Reality": "برامج الواقع",
+  "Sci-Fi & Fantasy": "خيال علمي وفانتازيا", "Soap": "أوبرا الصابون", "Talk": "برامج حوارية", "War & Politics": "حرب وسياسة"
+};
+
 // The page is saved once, in the TV app's form. The mobile app shows photos only from `cast`, and
 // formats a full date in `releaseInfo`, where the TV app would print it as it is.
 export function adaptMetaForMobile(meta) {
@@ -106,6 +117,7 @@ export function adaptMetaForMobile(meta) {
     meta.app_extras = { ...extras, cast: mergeRoles([...cast.filter(isCreator), ...crew, ...cast.filter((person) => !isCreator(person))]) };
   }
   const day = String(meta.released || "").slice(0, 10);
+  if (Array.isArray(meta.genres)) meta.genres = meta.genres.map((genre) => ARABIC_GENRES[genre] || genre);
   if (/^\d{4}$/.test(meta.releaseInfo) && day.startsWith(meta.releaseInfo + "-")) meta.releaseInfo = day;
   return meta;
 }
@@ -117,7 +129,9 @@ export function extractTrailers(details) {
   for (const v of Array.isArray(details?.videos?.results) ? details.videos.results : []) {
     if (v?.site === "YouTube" && v.key && ["Trailer", "Teaser"].includes(v.type) && !videos.has(v.key)) videos.set(v.key, v);
   }
-  const trailers = [...videos.values()]
+  // TMDB files TV spots under the same types; they are kept only when there is nothing else.
+  const found = [...videos.values()], full = found.filter((v) => !/\bTV[\s-]*Spot/i.test(v.name || ""));
+  const trailers = (full.length ? full : found)
     .sort((a, b) => Number(b.official === true) - Number(a.official === true) ||
       Number(b.type === "Trailer") - Number(a.type === "Trailer") ||
       String(b.published_at || "").localeCompare(String(a.published_at || "")))
@@ -158,6 +172,42 @@ export function describeMoney(details) {
     .map(([label, amount]) => `${label}: ${formatDollars(Number(amount))}`)
     .join(" • ");
 }
+
+// "3 مواسم" but "11 موسمًا": the form of an Arabic noun follows the last two digits.
+function countArabic(n, { one, two, few, many, hundred }) {
+  if (n === 1) return one;
+  if (n === 2) return two;
+  const rest = n % 100;
+  return `${n} ${rest >= 3 && rest <= 10 ? few : rest >= 11 ? many : hundred}`;
+}
+const SEASONS = { one: "موسم واحد", two: "موسمان", few: "مواسم", many: "موسمًا", hundred: "موسم" };
+const EPISODES = { one: "حلقة واحدة", two: "حلقتان", few: "حلقات", many: "حلقة", hundred: "حلقة" };
+const WEEKDAYS = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
+const NEXT_EPISODE = "القادمة: ";
+
+// The last line of a series: its next episode, and how many seasons and episodes the page lists.
+// `badge` is what the poster says; "موسم 2 قريباً 7 يناير" already announces the first episode.
+export function describeEpisodes(videos, badge, todayStr = releaseDay()) {
+  const regular = (Array.isArray(videos) ? videos : []).filter((v) => v?.season > 0);
+  if (!regular.length) return "";
+  const tomorrow = Date.parse(`${todayStr}T21:00:00Z`); // midnight in Riyadh
+  let next = null, nextAt = Infinity;
+  for (const v of regular) { // in the order of their numbers
+    const at = Date.parse(v.released);
+    if (at >= tomorrow && at < nextAt) { next = v; nextAt = at; }
+  }
+  const day = next && releaseDay(nextAt), date = next && formatArabicDayMonth(day);
+  const isOnBadge = next?.episode === 1 && badge === `موسم ${next.season} قريباً ${date}`;
+  const weekday = next && WEEKDAYS[new Date(`${day}T00:00:00Z`).getUTCDay()];
+  return [
+    next && !isOnBadge ? `${NEXT_EPISODE}الموسم ${next.season} الحلقة ${next.episode}، ${weekday} ${date}` : "",
+    countArabic(new Set(regular.map((v) => v.season)).size, SEASONS),
+    countArabic(regular.length, EPISODES)
+  ].filter(Boolean).join(" • ");
+}
+// `isPast(text)` tells whether a text names a day that has come.
+export const dropPastEpisode = (line, isPast) =>
+  (line.startsWith(NEXT_EPISODE) && isPast(line.split(" • ")[0]) ? line.split(" • ").slice(1).join(" • ") : line);
 
 // TMDB leaves episode_run_time empty for most series; the latest episode still has its length.
 export function resolveRuntimeMinutes(details, isMovie) {

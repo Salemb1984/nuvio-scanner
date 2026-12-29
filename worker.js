@@ -11,7 +11,7 @@ import { PUBLISH_HEALTH_KV_KEY, classifyServingHealth } from "./src/shared/snaps
 import { LEDGER_TITLES_HEADER, readEpisodeLedger, applyEpisodeLedger, detectEpisodeDiscovery, recordEpisodeDiscoveries, describeLedgerTitles, isBehindLedger } from "./src/worker/episode-ledger.mjs";
 import { createSubrequestBudget, countCacheCalls, canAfford } from "./src/worker/subrequest-budget.mjs";
 import { buildPersonMeta, describeDepartment, findPeople, isArabicText, selectWorks, tidyQuery } from "./src/worker/person-search.mjs";
-import { UNRELEASED_STATUS, adaptMetaForMobile, buildAppExtras, describeMoney, extractTrailers, resolveMovieStatus, topWriters, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
+import { UNRELEASED_STATUS, adaptMetaForMobile, buildAppExtras, describeEpisodes, describeMoney, dropPastEpisode, extractTrailers, resolveMovieStatus, topWriters, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
 import { buildListItemsKey, readListItems, buildListItemsResponse } from "./src/worker/list-items-cache.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
@@ -169,7 +169,7 @@ const LAST_GOOD_SHORT_SEC = 6 * 3600;
 const LAST_GOOD_DEFAULT_SEC = 86400;
 const LAST_GOOD_FINISHED_SEC = 7 * 86400;
 const FINISHED_LABELS = new Set(["منتهي", "ملغى", "متوفر", "كلاسيكي", "أوسكار", "جوائز كبرى"]);
-const badgeLabelOf = (item) => String(item?.description || "").split(" • ")[0];
+const badgeLabelOf = (item) => String(item?.description || "").split(/ • |\n/)[0];
 function lastGoodLifetimeSec(items, isShortLived) {
   if (isShortLived) return LAST_GOOD_SHORT_SEC;
   return items.length > 0 && items.every((item) => FINISHED_LABELS.has(badgeLabelOf(item))) ? LAST_GOOD_FINISHED_SEC : LAST_GOOD_DEFAULT_SEC;
@@ -189,16 +189,17 @@ function datesReachedSince(savedDay, todayStr = releaseDay()) {
 }
 // A copy saved on a previous day must not keep claiming "اليوم" or announce a date that has come.
 function dropExpiredTimeBadge(item, savedDay) {
-  // The badge is on the first line; the budget line of a movie page stays as it is.
+  const reached = datesReachedSince(savedDay);
+  const mentionsReached = (text) => reached.some((d) => ` ${text} `.includes(` ${d} `));
+  // The badge is on the first line. Of the last one, only a series' next episode can be outdated.
   const [, line, tail] = /^([^\n]*)([^]*)$/.exec(String(item?.description || ""));
   if (tail) {
     const head = dropExpiredTimeBadge({ ...item, description: line }, savedDay);
-    return { ...head, description: (head.description + tail).trim() };
+    return { ...head, description: (head.description + tail.split("\n").map((text) => dropPastEpisode(text, mentionsReached)).join("\n")).trim() };
   }
   const [label, ...rest] = line.split(" • ");
   if (label.startsWith("اليوم") || label === "الموسم كامل") return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.join(" • ") };
-  const reached = datesReachedSince(savedDay);
-  const isPast = (text) => /قريباً|قادم/.test(text) && reached.some((d) => ` ${text} `.includes(` ${d} `));
+  const isPast = (text) => /قريباً|قادم/.test(text) && mentionsReached(text);
   if (isPast(label)) return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.join(" • ") };
   if (label === "مستمر" && rest.length && isPast(rest[0])) return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.slice(1).join(" • ") };
   return item;
@@ -1433,6 +1434,8 @@ const nuvioOriginal = {
       const director = topDirectors(details).map((c) => c.name);
       const writer = topWriters(details).map((c) => c.name);
       const overview = [statusFailed ? "بيانات غير محدثة — تعذر التحقق" : null, status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details)].filter(Boolean).join(" • ");
+      // With seasons missing, the counts and the next episode could be wrong.
+      const lastLine = isMovie ? describeMoney(details) : videosHealth.failed ? "" : describeEpisodes(videos, status.label, metaTodayStr);
       const runtimeMins = resolveRuntimeMinutes(details, isMovie);
 
       const metaObj = {
@@ -1443,7 +1446,7 @@ const nuvioOriginal = {
         poster: directPosterUrl,
         background: toBackground(details.backdrop_path),
         logo: extractBestLogoUrl(details),
-        description: isMovie ? [overview, describeMoney(details)].filter(Boolean).join("\n") : overview,
+        description: [overview, lastLine].filter(Boolean).join("\n"),
         releaseInfo: year || undefined,
         released: releasedIso,
         status: isMovie ? resolveMovieStatus(details, movieCalendar(details, metaTodayStr)) : details.status || undefined,
