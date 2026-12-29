@@ -287,14 +287,27 @@ test("a request that crashes is logged without the text of the search", async ()
   console.error = (line) => lines.push(String(line));
   try {
     const crash = { get TMDB_API_KEY() { throw new Error("boom"); } };
-    for (const path of ["search=private%20words.json", "search=private%20words&skip=20.json", "search%3Dprivate%20words.json"]) {
+    for (const path of ["search=private%20words.json", "search=private%20words&skip=20.json", "search%3Dprivate%20words.json", "search=safe/private%20words.json", "search=safe&private%20words.json"]) {
       const res = await worker.fetch(new Request(`https://w.dev/catalog/movie/mov-search/${path}`), crash, {});
       assert.equal(res.status, 503);
     }
   } finally { console.error = prev; }
-  assert.equal(lines.length, 3);
+  assert.equal(lines.length, 5);
   for (const line of lines) {
     assert.doesNotMatch(line, /private|words/);
     assert.match(line, /\/catalog\/movie\/mov-search\/search/, "the rest of the path still helps");
   }
+});
+
+test("/status reports a search that failed without its text", async () => {
+  await withSearch({ tmdb: { "private words": down, "كلمات خاصة": down } }, async (w) => {
+    for (const query of ["private words", "كلمات خاصة"]) assert.equal((await w.search(query)).status, 503);
+    const env = { STATUS_KEY: "s", TMDB_API_KEY: "k", EARLY_KV: { async get() { return null; }, async put() {} } };
+    const res = await worker.fetch(new Request("https://w.dev/status", { headers: { "X-Status-Key": "s" } }), env, { waitUntil() {} });
+    const body = await res.text();
+    assert.equal(res.status, 200);
+    assert.doesNotMatch(decodeURIComponent(body.replace(/%(?![0-9a-f]{2})/gi, "")), /private|words|كلمات|خاصة/);
+    const notes = JSON.parse(body).diagnostics.recentEvents.filter((event) => event.metric === "catalogDegraded").map((event) => event.note);
+    assert.ok(notes.length >= 2 && notes.slice(-2).every((note) => note.includes("/mov-search/")), "which list failed still shows");
+  });
 });

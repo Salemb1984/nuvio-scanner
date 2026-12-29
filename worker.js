@@ -114,6 +114,9 @@ function maybeResetTelemetry() {
     }
   }
 }
+// An address without what the user searched for, whether it is a part of the path or a parameter.
+// The text may hold "/" and "&", so everything after it goes too.
+const hideSearchText = (address) => String(address).replace(/(search(?:=|%(?:25)*3D)).*$/is, "$1[text]");
 function recordTelemetry(metric, note = null) {
   maybeResetTelemetry();
   if (typeof telemetry[metric] === "number") telemetry[metric]++;
@@ -121,7 +124,7 @@ function recordTelemetry(metric, note = null) {
     telemetry.recentEvents.push({
       at: new Date().toISOString(),
       metric,
-      note: String(note).slice(0, 100)
+      note: hideSearchText(note).slice(0, 100)
     });
     if (telemetry.recentEvents.length > 15) telemetry.recentEvents.shift();
   }
@@ -3017,7 +3020,7 @@ export default {
       return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: outHeaders });
     } catch (err) {
       let safePath = "/";
-      try { safePath = new URL(request.url).pathname.replace(/(search(?:=|%3D))[^/&]*/gi, "$1[text]").slice(0, 120); } catch {}
+      try { safePath = hideSearchText(new URL(request.url).pathname).slice(0, 120); } catch {}
       console.error(JSON.stringify({
         level: "error",
         event: "request-failed",
