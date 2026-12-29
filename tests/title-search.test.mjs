@@ -189,6 +189,31 @@ test("without the saved correction a later page decides by the first one, and ag
   });
 });
 
+test("once TMDB answers the query itself, every page forgets the saved correction", async () => {
+  for (const [query, corrected, title] of [["batmn", "Batman", "Batmn"], ["لعبه العروش", "لعبة العروش", "Thrones"]]) {
+    const learned = series(500, 45, title);
+    const world = { tmdb: { [corrected]: series(100, 60, "Batman"), learned }, cinemeta: { batmn: ["Batman"] } };
+    await withSearch(world, async (w) => {
+      assert.deepEqual((await readPages(w, query)).ids, series(100, 60, "").map((item) => item.id), "corrected at first");
+      const saved = [...w.store].filter(([key]) => key.includes("__title-correction"));
+      assert.equal(saved.length, 1);
+      w.store.clear();
+      w.store.set(...saved[0]);
+      w.tmdb[query] = learned;
+      const { ids, pages } = await readPages(w, query);
+      assert.deepEqual(ids, learned.map((item) => item.id), query);
+      assert.deepEqual(pages.map((page) => page.calls), [1, 2, 3].map((n) => [`tmdb:${query}:${n}`]));
+    });
+  }
+});
+
+test("a correct search reads the saved correction once, and writes none", async () => {
+  await withSearch({ tmdb: { batman: series(100, 5, "Batman") } }, async (w) => {
+    await w.search("batman");
+    assert.equal([...w.store.keys()].filter((key) => key.includes("__title-correction")).length, 0);
+  });
+});
+
 test("a query that nothing corrects keeps TMDB's own pages, and an outage on a later page is still one", async () => {
   await withSearch({ tmdb: { "zzqqx": series(500, 25, "Alias") } }, async (w) => {
     const { ids } = await readPages(w, "zzqqx");

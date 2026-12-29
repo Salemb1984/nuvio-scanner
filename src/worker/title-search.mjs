@@ -122,12 +122,19 @@ export async function searchTitles(query, page, { search, suggest, load, save })
   };
   if (!isCorrectable) return asTyped();
 
-  let correction = page > 1 ? await load() : null;
-  if (!correction) {
-    first = await search(query, 1);
+  let correction;
+  if (page === 1) [first, correction] = await Promise.all([search(query, 1), load()]);
+  else {
+    correction = await load();
+    if (!correction) first = await search(query, 1);
+  }
+  if (page === 1 || !correction) {
     if (!Array.isArray(first?.results)) return null;
-    if (first.results.some((item) => isShown(item) && (isArabic || matchesTitle(query, item)))) return asTyped();
-    if (page === 1) correction = await load();
+    if (first.results.some((item) => isShown(item) && (isArabic || matchesTitle(query, item)))) {
+      // TMDB has learned this title since the correction was saved: the later pages must not use it.
+      if (correction?.items) save({ items: null });
+      return asTyped();
+    }
   }
   if (!correction) {
     correction = await buildCorrection(query, first, { search: (text) => search(text, 1, { isOptional: true }), suggest });
