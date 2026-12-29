@@ -1,4 +1,4 @@
-# Nuvio Ultimate Cinematic Pro (v9.5.3)
+# Nuvio Ultimate Cinematic Pro (v9.5.4)
 
 المصدر الرسمي الموحّد لـ **Cloudflare Worker (`worker.js`)** و**الفاحص الخارجي (`scanner.mjs`)**.
 
@@ -53,3 +53,7 @@ npm run verify
 - **TMDB (The Movie Database):** المصدر الأساسي لبيانات الأعمال والصور والمعرّفات الخارجية — https://www.themoviedb.org
 - **Cinemeta:** مصدر توافق الحلقات وتقسيم المواسم مع Stremio / IMDb — https://v3-cinemeta.strem.io
 - **TVMaze:** مصدر الإنقاذ الاحتياطي للحلقات الناقصة عند الطلب — بيانات الحلقات مقدَّمة من [TVMaze](https://www.tvmaze.com) ومرخَّصة بموجب **CC BY-SA 4.0** (https://www.tvmaze.com/api).
+
+**خصوصية البحث**
+- نص البحث يُرسل إلى TMDB. والنص اللاتيني الذي لا يجد نتيجة مطابقة يُرسل أيضًا إلى Cinemeta، وللمسلسلات إلى TVMaze، لتصحيح الكتابة.
+- الأداة لا تكتب نص البحث في رسائل السجل. لكن سجلات Cloudflare Workers، إذا كانت مفعّلة، تحفظ روابط الطلبات، وفيها نص البحث، لمدة محدودة، ولا يراها إلا من يملك صلاحية على الحساب.

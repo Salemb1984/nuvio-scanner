@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.5.3 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.5.4 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -1437,7 +1437,7 @@ const nuvioOriginal = {
       const writer = topWriters(details).map((c) => c.name);
       const overview = [statusFailed ? "بيانات غير محدثة — تعذر التحقق" : null, status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details)].filter(Boolean).join(" • ");
       // With seasons missing, the counts and the next episode could be wrong.
-      const lastLine = isMovie ? describeMoney(details) : videosHealth.failed ? "" : describeEpisodes(videos, status.label, metaTodayStr);
+      const lastLine = isMovie ? describeMoney(details) : videosHealth.failed ? "" : describeEpisodes(videos, status.label);
       const runtimeMins = resolveRuntimeMinutes(details, isMovie);
 
       const metaObj = {
@@ -3017,7 +3017,7 @@ export default {
       return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: outHeaders });
     } catch (err) {
       let safePath = "/";
-      try { safePath = new URL(request.url).pathname.slice(0, 120); } catch {}
+      try { safePath = new URL(request.url).pathname.replace(/(search(?:=|%3D))[^/&]*/gi, "$1[text]").slice(0, 120); } catch {}
       console.error(JSON.stringify({
         level: "error",
         event: "request-failed",

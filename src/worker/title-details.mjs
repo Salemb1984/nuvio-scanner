@@ -185,29 +185,56 @@ const EPISODES = { one: "حلقة واحدة", two: "حلقتان", few: "حلق
 const WEEKDAYS = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
 const NEXT_EPISODE = "القادمة: ";
 
-// The last line of a series: its next episode, and how many seasons and episodes the page lists.
-// `badge` is what the poster says; "موسم 2 قريباً 7 يناير" already announces the first episode.
-export function describeEpisodes(videos, badge, todayStr = releaseDay()) {
-  const regular = (Array.isArray(videos) ? videos : []).filter((v) => v?.season > 0);
-  if (!regular.length) return "";
-  const tomorrow = Date.parse(`${todayStr}T21:00:00Z`); // midnight in Riyadh
-  let next = null, nextAt = Infinity;
-  for (const v of regular) { // in the order of their numbers
-    const at = Date.parse(v.released);
-    if (at >= tomorrow && at < nextAt) { next = v; nextAt = at; }
-  }
-  const day = next && releaseDay(nextAt), date = next && formatArabicDayMonth(day);
-  const isOnBadge = next?.episode === 1 && badge === `موسم ${next.season} قريباً ${date}`;
-  const weekday = next && WEEKDAYS[new Date(`${day}T00:00:00Z`).getUTCDay()];
-  return [
-    next && !isOnBadge ? `${NEXT_EPISODE}الموسم ${next.season} الحلقة ${next.episode}، ${weekday} ${date}` : "",
-    countArabic(new Set(regular.map((v) => v.season)).size, SEASONS),
-    countArabic(regular.length, EPISODES)
-  ].filter(Boolean).join(" • ");
+// "الحلقة 17", "الحلقتان 17 و18", "الحلقات 17 إلى 20" or "الحلقات 17 و19 و20".
+function nameEpisodes(numbers) {
+  if (numbers.length < 3) return `${numbers.length === 1 ? "الحلقة" : "الحلقتان"} ${numbers.join(" و")}`;
+  const isRun = numbers.at(-1) - numbers[0] === numbers.length - 1;
+  return `الحلقات ${isRun ? `${numbers[0]} إلى ${numbers.at(-1)}` : numbers.join(" و")}`;
 }
-// `isPast(text)` tells whether a text names a day that has come.
-export const dropPastEpisode = (line, isPast) =>
-  (line.startsWith(NEXT_EPISODE) && isPast(line.split(" • ")[0]) ? line.split(" • ").slice(1).join(" • ") : line);
+
+// How many episodes are out, when only some are.
+function countEpisodes(aired, total) {
+  if (!aired || aired === total) return countArabic(total, EPISODES);
+  if (aired > 2) return `صدرت ${aired} من ${countArabic(total, EPISODES)}`;
+  return `صدرت ${countArabic(aired, EPISODES)} من ${total === 2 ? "حلقتين" : total}`;
+}
+
+// The last line of a series: what comes out next, and how many seasons and episodes the page lists.
+// `badge` is what the poster says; "موسم 2 قريباً 7 يناير" already announces the first episode.
+export function describeEpisodes(videos, badge, nowMs = Date.now()) {
+  const regular = (Array.isArray(videos) ? videos : []).filter((v) => v?.season > 0)
+    .sort((a, b) => a.season - b.season || a.episode - b.episode);
+  if (!regular.length) return "";
+  const today = releaseDay(nowMs), tomorrow = Date.parse(`${today}T21:00:00Z`); // midnight in Riyadh
+  const times = regular.map((v) => Date.parse(v.released));
+  // An episode without a date is out if a later one is.
+  const lastAired = times.findLastIndex((at) => at <= nowMs);
+  const aired = times.filter((at, i) => at <= nowMs || (Number.isNaN(at) && i < lastAired)).length;
+
+  const nextAt = Math.min(...times.filter((at) => at >= tomorrow));
+  let announcement = "";
+  if (Number.isFinite(nextAt)) {
+    const day = releaseDay(nextAt), date = formatArabicDayMonth(day);
+    const sameDay = regular.filter((_, i) => times[i] >= tomorrow && releaseDay(times[i]) === day);
+    const { season } = sameDay[0], numbers = sameDay.filter((v) => v.season === season).map((v) => v.episode);
+    if (!(numbers[0] === 1 && badge === `موسم ${season} قريباً ${date}`)) {
+      const weekday = WEEKDAYS[new Date(`${day}T00:00:00Z`).getUTCDay()], year = day.slice(0, 4);
+      announcement = `${NEXT_EPISODE}الموسم ${season} ${nameEpisodes(numbers)}، ${weekday} ${date}${year === today.slice(0, 4) ? "" : ` ${year}`}`;
+    }
+  }
+  return [announcement, countArabic(new Set(regular.map((v) => v.season)).size, SEASONS), countEpisodes(aired, regular.length)].filter(Boolean).join(" • ");
+}
+
+// For a line saved on an earlier day. `isPast(text)` tells whether a text names a day that has come.
+// More episodes may be out since then, so only their total is kept.
+export function dropPastEpisode(line, isPast) {
+  const parts = line.split(" • ");
+  if (parts[0].startsWith(NEXT_EPISODE) && isPast(parts[0])) parts.shift();
+  return parts.map((part) => {
+    const total = part.match(/^صدرت (?:حلقة واحدة|حلقتان|\d+) من (\d+|حلقتين)/)?.[1];
+    return total ? countArabic(total === "حلقتين" ? 2 : Number(total), EPISODES) : part;
+  }).join(" • ");
+}
 
 // TMDB leaves episode_run_time empty for most series; the latest episode still has its length.
 export function resolveRuntimeMinutes(details, isMovie) {

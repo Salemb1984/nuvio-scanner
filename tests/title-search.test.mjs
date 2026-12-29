@@ -149,6 +149,56 @@ test("the pages of a corrected search agree: no title is repeated or lost, and t
   });
 });
 
+// Reads page after page as the apps do, until one is empty. `before(n)` runs ahead of page n.
+async function readPages(w, query, before = () => {}) {
+  const pages = [], ids = [];
+  for (let n = 1; n < 9; n++) {
+    before(n);
+    const page = await w.search(query, { skip: ids.length });
+    if (!page.ids.length) break;
+    pages.push(page); ids.push(...page.ids);
+  }
+  return { pages, ids };
+}
+const series = (from, count, title) => Array.from({ length: count }, (_, i) => work(from + i, `${title} ${i}`));
+
+test("a match on a later page of TMDB's own answer does not interrupt a corrected search", async () => {
+  // The query itself matches a title on its second page only.
+  const latin = { tmdb: { "batmn": [...series(500, 20, "Alias"), work(600, "Batmn")], "Batman": series(100, 60, "Batman") }, cinemeta: { batmn: ["Batman"] } };
+  const arabic = { tmdb: { "لعبه العروش": [...series(500, 20, "Alias").map((item) => ({ ...item, poster_path: null })), work(600, "لعبه العروش")], "لعبة العروش": series(100, 60, "Thrones") } };
+  for (const [query, world, count] of [["batmn", latin, 80], ["لعبه العروش", arabic, 60]]) {
+    await withSearch(world, async (w) => {
+      const { pages, ids } = await readPages(w, query);
+      assert.equal(pages.length, count / 20, query);
+      assert.deepEqual(ids.filter((id) => id < 500), Array.from({ length: 60 }, (_, i) => 100 + i), "all of them, in order");
+      assert.equal(new Set(ids).size, ids.length);
+      assert.equal(ids.length, count);
+      for (const page of pages.slice(1)) assert.ok(!page.calls.some((call) => call.startsWith(`tmdb:${query}:`)), page.calls.join());
+    });
+  }
+});
+
+test("without the saved correction a later page decides by the first one, and agrees with the pages before it", async () => {
+  const world = { tmdb: { "batmn": [...series(500, 20, "Alias"), ...series(600, 40, "Batmn")], "Batman": series(100, 60, "Batman") }, cinemeta: { batmn: ["Batman"] } };
+  await withSearch(world, async (w) => {
+    const forget = (n) => { if (n === 3) for (const key of [...w.store.keys()]) if (key.includes("__title-correction")) w.store.delete(key); };
+    const { pages, ids } = await readPages(w, "batmn", forget);
+    assert.ok(pages[2].calls.includes("tmdb:batmn:1") && !pages[2].calls.includes("tmdb:batmn:3"));
+    assert.equal(ids.length, 80);
+    assert.equal(new Set(ids).size, 80);
+  });
+});
+
+test("a query that nothing corrects keeps TMDB's own pages, and an outage on a later page is still one", async () => {
+  await withSearch({ tmdb: { "zzqqx": series(500, 25, "Alias") } }, async (w) => {
+    const { ids } = await readPages(w, "zzqqx");
+    assert.deepEqual(ids, series(500, 25, "").map((item) => item.id));
+    w.store.clear();
+    w.tmdb.zzqqx = down;
+    assert.equal((await w.search("zzqqx", { skip: 20 })).status, 503);
+  });
+});
+
 test("a later page of a correct search is not mistaken for a typing error", async () => {
   const tmdb = { matrix: [...Array.from({ length: 20 }, (_, i) => work(1 + i, `Matrix ${i}`)), work(50, "Alias")] };
   await withSearch({ tmdb, cinemeta: { matrix: ["Matrix"] } }, async (w) => {
@@ -205,4 +255,21 @@ test("letters, words and spellings are compared as people type them", () => {
   assert.ok(titleSpellings("ليالى الحلميه").includes("ليالي الحلمية"));
   assert.ok(titleSpellings("الاختيار الاول").includes("الاختيار الأول"), "\"اختيار\" has no hamza");
   assert.deepEqual(titleSpellings("batman"), []);
+});
+
+test("a request that crashes is logged without the text of the search", async () => {
+  const prev = console.error, lines = [];
+  console.error = (line) => lines.push(String(line));
+  try {
+    const crash = { get TMDB_API_KEY() { throw new Error("boom"); } };
+    for (const path of ["search=private%20words.json", "search=private%20words&skip=20.json", "search%3Dprivate%20words.json"]) {
+      const res = await worker.fetch(new Request(`https://w.dev/catalog/movie/mov-search/${path}`), crash, {});
+      assert.equal(res.status, 503);
+    }
+  } finally { console.error = prev; }
+  assert.equal(lines.length, 3);
+  for (const line of lines) {
+    assert.doesNotMatch(line, /private|words/);
+    assert.match(line, /\/catalog\/movie\/mov-search\/search/, "the rest of the path still helps");
+  }
 });
