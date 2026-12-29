@@ -111,23 +111,30 @@ async function buildCorrection(query, original, { search, suggest }) {
 // `search(text, page)` returns a TMDB search document, or null when TMDB did not answer.
 // `suggest(text)` returns one list of titles per source, or null for a source that did not answer.
 // Returns null when TMDB did not answer, as for any other list.
+// The first page decides for all of them: a match further down does not make the query a correct one.
 export async function searchTitles(query, page, { search, suggest, load, save }) {
-  const asTyped = await search(query, page);
-  if (!Array.isArray(asTyped?.results)) return null;
-  const isArabic = isArabicText(query);
-  const isAnswered = (doc) => (isArabic ? doc.results.some(isShown) : doc.results.some((item) => isShown(item) && matchesTitle(query, item)));
-  const letters = joined(query);
-  if (letters.length < MIN_LETTERS || !(isArabic || /[a-z]/.test(letters)) || isAnswered(asTyped)) return { results: asTyped.results };
+  const isArabic = isArabicText(query), letters = joined(query);
+  const isCorrectable = letters.length >= MIN_LETTERS && (isArabic || /[a-z]/.test(letters));
+  let first = null;
+  const asTyped = async (isIncomplete = false) => {
+    const doc = page === 1 && first ? first : await search(query, page);
+    return Array.isArray(doc?.results) ? { results: doc.results, isIncomplete } : null;
+  };
+  if (!isCorrectable) return asTyped();
 
-  let correction = await load();
+  let correction = page > 1 ? await load() : null;
   if (!correction) {
-    const first = page > 1 ? await search(query, 1) : asTyped;
-    if (!first?.results || (page > 1 && isAnswered(first))) return { results: asTyped.results };
+    first = await search(query, 1);
+    if (!Array.isArray(first?.results)) return null;
+    if (first.results.some((item) => isShown(item) && (isArabic || matchesTitle(query, item)))) return asTyped();
+    if (page === 1) correction = await load();
+  }
+  if (!correction) {
     correction = await buildCorrection(query, first, { search: (text) => search(text, 1, { isOptional: true }), suggest });
     save(correction);
   }
   const { items, text, pages, isStrict, isIncomplete = false } = correction;
-  if (!items) return { results: asTyped.results, isIncomplete };
+  if (!items) return asTyped(isIncomplete);
   const savedPages = Math.ceil(items.length / PAGE_SIZE);
   if (page <= savedPages) return { results: items.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), isIncomplete };
   // The saved pages cover the first TMDB page of the correction; the others follow it.
