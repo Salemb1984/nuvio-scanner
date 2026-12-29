@@ -9,13 +9,14 @@ const imdbLink = (meta) => meta.links.find((l) => l.category === "imdb").name;
 const person = (id, name, character, profile_path = null) => ({ id, name, character, profile_path });
 
 // A movie whose TMDB rating is 6.1. `cinemeta` answers the request for its IMDb document.
-async function getMovie({ cinemeta = () => json({ meta: { imdbRating: "8.4" } }), details = {}, path = "/meta/movie/tt55.json" } = {}) {
+async function getMovie({ cinemeta = () => json({ meta: { imdbRating: "8.4" } }), details = {}, path = "/meta/movie/tt55.json", agent = "Nuvio/1 CFNetwork Darwin", store = null, down = false } = {}) {
   const prev = { fetch: globalThis.fetch, caches: globalThis.caches }, calls = [];
   let used = 0;
-  globalThis.caches = { default: { async match() { used++; }, async put() { used++; } } };
+  globalThis.caches = { default: { async match(req) { used++; return store?.get(req.url)?.clone(); }, async put(req, res) { used++; store?.set(req.url, res.clone()); } } };
   globalThis.fetch = async (input, init) => {
     used++;
     const url = String(input); calls.push(url);
+    if (down) return json({}, 503);
     if (url.includes("cinemeta")) return cinemeta(init);
     if (url.includes("/find/")) return json({ movie_results: [{ id: 55 }] });
     return json({ id: 55, title: "Film", status: "Released", release_date: "2020-01-01", poster_path: "/p.jpg", original_language: "en", vote_average: 6.1, genres: [], external_ids: { imdb_id: "tt55" }, release_dates: { results: [] }, ...details });
@@ -24,7 +25,7 @@ async function getMovie({ cinemeta = () => json({ meta: { imdbRating: "8.4" } })
   const awards = { oscarIds: [1], otherAwardIds: [2] }, pending = [], startedAt = Date.now();
   const env = { TMDB_API_KEY: "k", EARLY_KV: { async get(key) { return key.includes("awards") ? awards : null; }, async put() {} } };
   try {
-    const res = await worker.fetch(new Request("https://w.dev" + path), env, { waitUntil(p) { pending.push(p); } });
+    const res = await worker.fetch(new Request("https://w.dev" + path, { headers: { "User-Agent": agent } }), env, { waitUntil(p) { pending.push(p); } });
     const { meta, cacheMaxAge } = await res.json(), ms = Date.now() - startedAt;
     await Promise.all(pending);
     return { meta, cacheMaxAge, headers: res.headers, calls, used, ms };
@@ -186,11 +187,11 @@ test("/status counts the posters that were redrawn in full and those that could 
   });
 });
 
-test("a title page sends up to 15 actors with photos, while links and the standard cast stay at 6", async () => {
-  const cast = Array.from({ length: 20 }, (_, i) => person(i + 1, "Actor " + (i + 1), "Role " + (i + 1), `/a${i + 1}.jpg`));
+test("a title page sends up to 30 actors with photos, while links and the standard cast stay at 6", async () => {
+  const cast = Array.from({ length: 40 }, (_, i) => person(i + 1, "Actor " + (i + 1), "Role " + (i + 1), `/a${i + 1}.jpg`));
   const { meta } = await getMovie({ details: { credits: { cast } } });
-  assert.equal(meta.app_extras.cast.length, 15);
-  assert.equal(meta.app_extras.cast[14].photo, "https://image.tmdb.org/t/p/w185/a15.jpg");
+  assert.equal(meta.app_extras.cast.length, 30);
+  assert.equal(meta.app_extras.cast[29].photo, "https://image.tmdb.org/t/p/w185/a30.jpg");
   assert.equal(meta.cast.length, 6);
   assert.equal(meta.links.filter((l) => l.category === "Cast").length, 6);
 });
@@ -208,4 +209,127 @@ test("country and language are sent in Arabic, and left out when TMDB has none",
   assert.deepEqual(both((await getMovie({ details: { origin_country: [], production_countries: [{ iso_3166_1: "JP" }], original_language: "ja" } })).meta), ["اليابان", "اليابانية"]);
   assert.deepEqual(both((await getMovie({ details: { original_language: "xx" } })).meta), [undefined, undefined]);
   assert.deepEqual(both((await getMovie({ details: { origin_country: ["not a code"], original_language: "cn" } })).meta), ["not a code", "الكَنْتُونية"]);
+});
+
+const crew = (id, name, department, job, profile_path = null) => ({ id, name, department, job, profile_path });
+const TV = "NuvioTV Android TV";
+// The two apps ask for the same page: the second one is answered from the edge cache of the first.
+async function getOnBoth(details, first = "tv") {
+  const store = new Map(), pages = {};
+  for (const app of first === "tv" ? ["tv", "mobile"] : ["mobile", "tv"]) pages[app] = await getMovie({ details, store, ...(app === "tv" ? { agent: TV } : {}) });
+  assert.equal(pages[first === "tv" ? "mobile" : "tv"].headers.get("X-Nuvio-Cache"), "HIT");
+  return { tv: pages.tv.meta, mobile: pages.mobile.meta };
+}
+
+test("one saved page gives each app its own form, whichever asks first", async () => {
+  const details = { release_date: "2010-07-15", credits: {
+    cast: [person(8, "Fay Hill", "Doctor", "/fay.jpg"), person(1, "Ann Lee", "Hero", "/ann.jpg")],
+    crew: [crew(8, "Fay Hill", "Directing", "Director", "/fay.jpg"), crew(8, "Fay Hill", "Writing", "Writer", "/fay.jpg"), crew(9, "Gus Kay", "Writing", "Story", "/gus.jpg")]
+  } };
+  for (const first of ["tv", "mobile"]) {
+    const { tv, mobile } = await getOnBoth(details, first);
+    assert.equal(tv.releaseInfo, "2010");
+    assert.equal(tv.released, "2010-07-15T00:00:00.000Z");
+    assert.equal(mobile.releaseInfo, "2010-07-15");
+    assert.deepEqual(tv.app_extras.cast.map((p) => [p.name, p.character]), [["Fay Hill", "Doctor"], ["Ann Lee", "Hero"]]);
+    assert.deepEqual(mobile.app_extras.cast.map((p) => [p.name, p.character]), [["Fay Hill", "مخرج • كاتب • Doctor"], ["Gus Kay", "كاتب"], ["Ann Lee", "Hero"]]);
+    assert.equal(mobile.app_extras.cast[1].photo, "https://image.tmdb.org/t/p/w185/gus.jpg");
+    for (const meta of [tv, mobile]) {
+      assert.deepEqual(meta.writer, ["Fay Hill", "Gus Kay"]);
+      assert.deepEqual(meta.app_extras.writers, [{ name: "Fay Hill", photo: "https://image.tmdb.org/t/p/w185/fay.jpg", tmdbId: 8 }, { name: "Gus Kay", photo: "https://image.tmdb.org/t/p/w185/gus.jpg", tmdbId: 9 }]);
+    }
+  }
+});
+
+test("at most three writers, the script before the book, and nobody who only created the characters", async () => {
+  const { meta } = await getMovie({ details: { credits: { cast: [], crew: [
+    crew(1, "Novelist", "Writing", "Novel"), crew(2, "Comic Author", "Writing", "Characters"), crew(3, "Artist", "Writing", "Storyboard"),
+    crew(4, "First", "Writing", "Screenplay"), crew(4, "First", "Writing", "Story"), crew(5, "Second", "Writing", "Writer"), crew(6, "Third", "Writing", "Story"), crew(7, "Editor", "Editing", "Editor")
+  ] } } });
+  assert.deepEqual(meta.writer, ["First", "Second", "Novelist"]);
+  const none = (await getMovie({ details: { credits: { cast: [], crew: [] } } })).meta;
+  assert.ok(!("writer" in none) && !("writers" in none.app_extras));
+});
+
+test("a series has its status, last air date and full first date, and a creator who writes appears once", async () => {
+  await withSeries(async (w) => {
+    w.air(1, [18, 19]);
+    w.details = { status: "Ended", last_air_date: "2025-06-01", created_by: [{ id: 5, name: "Cara Fox" }], credits: { cast: [person(7, "Eve Sun", "Eve")], crew: [crew(5, "Cara Fox", "Writing", "Writer"), crew(6, "Dan Oak", "Writing", "Writer")] } };
+    const { item } = await w.get(META);
+    assert.deepEqual([item.status, item.lastAirDate, item.releaseInfo], ["Ended", "2025-06-01", "2025-01-01"]);
+    assert.deepEqual(item.app_extras.cast.map((p) => [p.name, p.character]), [["Cara Fox", "صانع المسلسل"], ["Dan Oak", "كاتب"], ["Eve Sun", "Eve"]]);
+    assert.deepEqual(item.app_extras.writers.map((p) => p.name), ["Dan Oak"]);
+    const tv = JSON.parse((await w.image(META, { "User-Agent": TV })).bytes).meta;
+    assert.equal(tv.releaseInfo, "2025");
+    assert.deepEqual(tv.app_extras.cast.map((p) => p.name), ["Cara Fox", "Eve Sun"]);
+    assert.equal((await w.get(search("test"))).item.releaseInfo, "2025", "lists keep the year");
+    w.store.clear();
+    w.details = { last_air_date: null, budget: 5e6 };
+    const running = (await w.get(META)).item;
+    assert.equal(running.status, "Returning Series");
+    assert.ok(!("lastAirDate" in running));
+    assert.doesNotMatch(running.description, /التكلفة/);
+  });
+});
+
+test("up to ten trailers: official first, then trailers before teasers, then the latest", async () => {
+  const video = (key, type, official, day, extra = {}) => ({ key, type, official, site: "YouTube", name: `Name ${key}`, published_at: `${day}T00:00:00.000Z`, ...extra });
+  const results = [
+    video("fan", "Trailer", false, "2026-01-01"), video("oldTeaser", "Teaser", true, "2020-01-01"), video("newTeaser", "Teaser", true, "2021-01-01"),
+    video("oldTrailer", "Trailer", true, "2019-01-01"), video("newTrailer", "Trailer", true, "2020-06-01"), video("newTrailer", "Trailer", true, "2020-06-01"),
+    video("clip", "Clip", true, "2022-01-01"), video("vimeo", "Trailer", true, "2022-01-01", { site: "Vimeo" })
+  ];
+  const { trailers } = (await getMovie({ details: { videos: { results } } })).meta;
+  assert.deepEqual(trailers.map((t) => t.source), ["newTrailer", "oldTrailer", "newTeaser", "oldTeaser", "fan"]);
+  assert.deepEqual(trailers[2], { source: "newTeaser", type: "Teaser", name: "Name newTeaser", official: true, publishedAt: "2021-01-01T00:00:00.000Z" });
+  const many = Array.from({ length: 25 }, (_, i) => video("k" + i, "Trailer", true, "2020-01-01"));
+  assert.equal((await getMovie({ details: { videos: { results: many } } })).meta.trailers.length, 10);
+  assert.ok(!("trailers" in (await getMovie()).meta));
+});
+
+test("a movie's status follows the calendar that its badge uses", async () => {
+  const day = (offset) => riyadhDay(Date.now() + offset * DAY);
+  const releases = (...list) => ({ results: [{ iso_3166_1: "US", release_dates: list.map(([type, offset]) => ({ type, release_date: `${day(offset)}T00:00:00.000Z` })) }] });
+  const cases = [
+    ["لم يصدر بعد", { release_date: day(30), status: "Post Production" }],
+    ["صدر رقميًا", { release_date: day(-60), release_dates: releases([3, -60], [4, -5]) }],
+    ["في السينما", { release_date: day(-10), release_dates: releases([3, -10]) }],
+    ["Released", { release_date: "1994-01-01", release_dates: releases([3, -11000]) }],
+    ["Released", { release_date: "1994-01-01" }],
+    ["In Production", { release_date: day(300), status: "In Production" }],
+    ["Canceled", { release_date: "", status: "Canceled" }],
+    ["Planned", { release_date: "", status: "Planned" }],
+    ["في السينما", { release_date: day(-1), status: "In Production", release_dates: releases([3, -1]) }]
+  ];
+  for (const [expected, details] of cases) {
+    const { meta } = await getMovie({ details });
+    assert.equal(meta.status, expected, JSON.stringify(details));
+    if (expected === "لم يصدر بعد") assert.match(meta.description, /^قريباً/);
+    assert.notEqual(meta.releaseInfo, "");
+  }
+});
+
+test("the budget and revenue of a movie are the last line of its description", async () => {
+  const lastLine = async (budget, revenue) => (await getMovie({ details: { overview: "Story.", budget, revenue } })).meta.description.split("\n").slice(1).join("|");
+  assert.equal(await lastLine(200e6, 1.2e9), "التكلفة: 200 مليون دولار • الإيرادات: 1.2 مليار دولار");
+  assert.equal(await lastLine(0, 839030630), "الإيرادات: 839 مليون دولار");
+  assert.equal(await lastLine(750000, 999.96e6), "التكلفة: 750,000 دولار • الإيرادات: 1 مليار دولار");
+  assert.equal(await lastLine(28.34e6, 0), "التكلفة: 28.3 مليون دولار");
+  assert.equal(await lastLine(25, 300), "");
+  assert.equal(await lastLine(undefined, null), "");
+});
+
+test("a saved page shown after its day has passed drops the outdated badge and status, and keeps the budget", async () => {
+  const store = new Map(), RealDate = Date, evening = RealDate.parse(`${riyadhDay()}T17:00:00Z`);
+  let now = evening;
+  globalThis.Date = class extends RealDate { constructor(...a) { super(...(a.length ? a : [now])); } static now() { return now; } };
+  try {
+    const saved = (await getMovie({ store, details: { release_date: riyadhDay(evening + DAY), budget: 5e6 } })).meta;
+    assert.equal(saved.status, "لم يصدر بعد");
+    now = evening + DAY / 3; // the release day has come, and TMDB does not answer
+    const { meta } = await getMovie({ store, down: true });
+    assert.equal(meta.name, "Film");
+    assert.ok(!("status" in meta));
+    assert.equal(meta.description, "التكلفة: 5 مليون دولار");
+  } finally { globalThis.Date = RealDate; }
 });

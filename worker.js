@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.5.1 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.5.2 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -11,7 +11,7 @@ import { PUBLISH_HEALTH_KV_KEY, classifyServingHealth } from "./src/shared/snaps
 import { LEDGER_TITLES_HEADER, readEpisodeLedger, applyEpisodeLedger, detectEpisodeDiscovery, recordEpisodeDiscoveries, describeLedgerTitles, isBehindLedger } from "./src/worker/episode-ledger.mjs";
 import { createSubrequestBudget, countCacheCalls, canAfford } from "./src/worker/subrequest-budget.mjs";
 import { buildPersonMeta, describeDepartment, findPeople, isArabicText, selectWorks, tidyQuery } from "./src/worker/person-search.mjs";
-import { buildAppExtras, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
+import { UNRELEASED_STATUS, adaptMetaForMobile, buildAppExtras, describeMoney, extractTrailers, resolveMovieStatus, topWriters, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
 import { buildListItemsKey, readListItems, buildListItemsResponse } from "./src/worker/list-items-cache.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
@@ -189,7 +189,13 @@ function datesReachedSince(savedDay, todayStr = releaseDay()) {
 }
 // A copy saved on a previous day must not keep claiming "اليوم" or announce a date that has come.
 function dropExpiredTimeBadge(item, savedDay) {
-  const [label, ...rest] = String(item?.description || "").split(" • ");
+  // The badge is on the first line; the budget line of a movie page stays as it is.
+  const [, line, tail] = /^([^\n]*)([^]*)$/.exec(String(item?.description || ""));
+  if (tail) {
+    const head = dropExpiredTimeBadge({ ...item, description: line }, savedDay);
+    return { ...head, description: (head.description + tail).trim() };
+  }
+  const [label, ...rest] = line.split(" • ");
   if (label.startsWith("اليوم") || label === "الموسم كامل") return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.join(" • ") };
   const reached = datesReachedSince(savedDay);
   const isPast = (text) => /قريباً|قادم/.test(text) && reached.some((d) => ` ${text} `.includes(` ${d} `));
@@ -885,17 +891,6 @@ function extractBestLogoUrl(details) {
   return `https://image.tmdb.org/t/p/w500${pngPreferred.file_path}`;
 }
 
-function extractTrailers(details) {
-  const vids = details?.videos?.results;
-  if (!Array.isArray(vids) || vids.length === 0) return undefined;
-  const ytTrailers = vids
-    .filter((v) => v && v.site === "YouTube" && v.key && (v.type === "Trailer" || v.type === "Teaser"))
-    .sort((a, b) => Number(b.official === true) - Number(a.official === true) || Number(b.type === "Trailer") - Number(a.type === "Trailer"))
-    .slice(0, 2)
-    .map((v) => ({ source: v.key, type: "Trailer" }));
-  return ytTrailers.length > 0 ? ytTrailers : undefined;
-}
-
 function buildMetaLinks(mediaType, imdbId, imdbRating, genres, cast, director) {
   const links = [];
   const genreCatalogId = mediaType === "movie" ? "mov-popular" : "tv-popular";
@@ -1355,6 +1350,7 @@ const nuvioOriginal = {
             if (doc.meta) {
               const savedDay = stale.headers.get("X-Nuvio-Day");
               if (savedDay !== metaTodayStr) doc.meta = dropExpiredTimeBadge(doc.meta, savedDay);
+              if (doc.meta.status === UNRELEASED_STATUS && String(doc.meta.released).slice(0, 10) <= metaTodayStr) delete doc.meta.status;
               if (isEarlyPosterUrl(doc.meta.poster)) {
                 doc.meta.poster = kURL(doc.meta.poster,"plain","",{});
                 doc.meta.description = ["بيانات غير محدثة — تعذر التحقق",doc.meta.description].filter(Boolean).join(" • ");
@@ -1433,6 +1429,8 @@ const nuvioOriginal = {
       const genres = Array.isArray(details.genres) ? details.genres.map((g) => g.name).filter(Boolean) : [];
       const cast = topCast(details).map((c) => c.name);
       const director = topDirectors(details).map((c) => c.name);
+      const writer = topWriters(details).map((c) => c.name);
+      const overview = [statusFailed ? "بيانات غير محدثة — تعذر التحقق" : null, status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details)].filter(Boolean).join(" • ");
       const runtimeMins = resolveRuntimeMinutes(details, isMovie);
 
       const metaObj = {
@@ -1443,14 +1441,17 @@ const nuvioOriginal = {
         poster: directPosterUrl,
         background: details.backdrop_path ? `https://image.tmdb.org/t/p/w1280${details.backdrop_path}` : undefined,
         logo: extractBestLogoUrl(details),
-        description: [statusFailed ? "بيانات غير محدثة — تعذر التحقق" : null, status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details)].filter(Boolean).join(" • "),
-        releaseInfo: year,
+        description: isMovie ? [overview, describeMoney(details)].filter(Boolean).join("\n") : overview,
+        releaseInfo: year || undefined,
         released: releasedIso,
+        status: isMovie ? resolveMovieStatus(details, movieCalendar(details, metaTodayStr)) : details.status || undefined,
+        lastAirDate: (!isMovie && details.last_air_date) || undefined,
         runtime: runtimeMins ? `${runtimeMins} min` : undefined,
         imdbRating: imdbRating || undefined,
         genres,
         cast,
         director,
+        writer: writer.length ? writer : undefined,
         ...resolveCountryAndLanguage(details),
         trailers: extractTrailers(details),
         links: buildMetaLinks(mediaType, resolvedImdbId, imdbRating, genres, cast, director),
@@ -3102,7 +3103,7 @@ export async function handleRequest(request, env, ctx) {
         const doc=await result.json();
         const convert=item=>{if(item&&item.poster)item.poster=kURL(item.poster,mode,getRuntimeConfig(env,u.origin).workerOrigin,posterEnv);};
         if(Array.isArray(doc.metas))doc.metas.forEach(convert);
-        convert(doc.meta);body=JSON.stringify(doc);
+        convert(doc.meta);if(doc.meta&&mode==="jpeg")adaptMetaForMobile(doc.meta);body=JSON.stringify(doc);
       }
     }
     if(KART.test(path) && result.ok && headers.get("Content-Type")?.startsWith("image/svg+xml")) headers.set("Cache-Control","private, max-age=86400");
