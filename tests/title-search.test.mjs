@@ -256,3 +256,20 @@ test("letters, words and spellings are compared as people type them", () => {
   assert.ok(titleSpellings("الاختيار الاول").includes("الاختيار الأول"), "\"اختيار\" has no hamza");
   assert.deepEqual(titleSpellings("batman"), []);
 });
+
+test("a request that crashes is logged without the text of the search", async () => {
+  const prev = console.error, lines = [];
+  console.error = (line) => lines.push(String(line));
+  try {
+    const crash = { get TMDB_API_KEY() { throw new Error("boom"); } };
+    for (const path of ["search=private%20words.json", "search=private%20words&skip=20.json", "search%3Dprivate%20words.json"]) {
+      const res = await worker.fetch(new Request(`https://w.dev/catalog/movie/mov-search/${path}`), crash, {});
+      assert.equal(res.status, 503);
+    }
+  } finally { console.error = prev; }
+  assert.equal(lines.length, 3);
+  for (const line of lines) {
+    assert.doesNotMatch(line, /private|words/);
+    assert.match(line, /\/catalog\/movie\/mov-search\/search/, "the rest of the path still helps");
+  }
+});

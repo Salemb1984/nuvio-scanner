@@ -3017,7 +3017,7 @@ export default {
       return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: outHeaders });
     } catch (err) {
       let safePath = "/";
-      try { safePath = new URL(request.url).pathname.slice(0, 120); } catch {}
+      try { safePath = new URL(request.url).pathname.replace(/(search(?:=|%3D))[^/&]*/gi, "$1[text]").slice(0, 120); } catch {}
       console.error(JSON.stringify({
         level: "error",
         event: "request-failed",
