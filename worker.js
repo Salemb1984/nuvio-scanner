@@ -1437,7 +1437,7 @@ const nuvioOriginal = {
       const writer = topWriters(details).map((c) => c.name);
       const overview = [statusFailed ? "بيانات غير محدثة — تعذر التحقق" : null, status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details)].filter(Boolean).join(" • ");
       // With seasons missing, the counts and the next episode could be wrong.
-      const lastLine = isMovie ? describeMoney(details) : videosHealth.failed ? "" : describeEpisodes(videos, status.label, metaTodayStr);
+      const lastLine = isMovie ? describeMoney(details) : videosHealth.failed ? "" : describeEpisodes(videos, status.label);
       const runtimeMins = resolveRuntimeMinutes(details, isMovie);
 
       const metaObj = {
