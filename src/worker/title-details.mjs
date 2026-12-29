@@ -1,11 +1,20 @@
 // Fields of the details page that Nuvio reads besides the standard Stremio ones. All of them come
 // from the TMDB details document that the page already requests.
-const CAST_SIZE = 15;
+import { MOVIE_WINDOW } from "../shared/constants.mjs";
+
+const CAST_SIZE = 30;
 const LINKED_CAST_SIZE = 6; // names in the standard `cast` and `links` fields
 const DIRECTOR_LIMIT = 2;
+const WRITER_LIMIT = 3;
+const TRAILER_LIMIT = 10;
 const COUNTRY_LIMIT = 2;
 const CREATOR_LIMIT = 2;
 const CREATOR_ROLE = "صانع المسلسل";
+const DIRECTOR_ROLE = "مخرج";
+const WRITER_ROLE = "كاتب";
+// TMDB lists these under Writing, but they did not write the film.
+const NOT_WRITER_JOBS = new Set(["Characters", "Storyboard"]);
+const SCRIPT_JOBS = new Set(["Screenplay", "Writer", "Teleplay"]);
 // TMDB release types, the theatrical release first: https://developer.themoviedb.org/reference/movie-release-dates
 const RELEASE_TYPE_ORDER = [3, 2, 1, 4, 5, 6];
 
@@ -15,12 +24,22 @@ export function topCast(details, size = LINKED_CAST_SIZE) {
   return (Array.isArray(details?.credits?.cast) ? details.credits.cast : []).slice(0, size).filter(isNamed);
 }
 
-export function topDirectors(details) {
-  const directors = new Map();
+function pickCrew(details, hasRole, limit) {
+  const people = new Map();
   for (const person of Array.isArray(details?.credits?.crew) ? details.credits.crew : []) {
-    if (person?.job === "Director" && isNamed(person) && !directors.has(person.name.trim())) directors.set(person.name.trim(), person);
+    if (isNamed(person) && hasRole(person) && !people.has(person.name.trim())) people.set(person.name.trim(), person);
   }
-  return [...directors.values()].slice(0, DIRECTOR_LIMIT);
+  return [...people.values()].slice(0, limit);
+}
+
+export const topDirectors = (details) => pickCrew(details, (person) => person.job === "Director", DIRECTOR_LIMIT);
+
+// Those who wrote the script come before the author of the book it is based on.
+export function topWriters(details) {
+  const isWriter = (person) => person.department === "Writing" && !NOT_WRITER_JOBS.has(person.job);
+  const script = pickCrew(details, (person) => isWriter(person) && SCRIPT_JOBS.has(person.job), WRITER_LIMIT);
+  const names = new Set(script.map((person) => person.name.trim()));
+  return [...script, ...pickCrew(details, (person) => isWriter(person) && !names.has(person.name.trim()), WRITER_LIMIT)].slice(0, WRITER_LIMIT);
 }
 
 const toPerson = ({ id, name, character, profile_path }) => ({
@@ -30,12 +49,10 @@ const toPerson = ({ id, name, character, profile_path }) => ({
   ...(Number(id) > 0 ? { tmdbId: Number(id) } : {})
 });
 
-// Neither app has a field for a creator, so creators lead the cast with their role as the character.
-// The mobile app merges people by name: someone who also acts gets one entry that says both.
-function buildPeople(details) {
-  const creators = (Array.isArray(details?.created_by) ? details.created_by : []).filter(isNamed).slice(0, CREATOR_LIMIT);
+// The mobile app merges people by name: someone with two roles gets one entry that says both.
+function mergeRoles(entries) {
   const people = new Map();
-  for (const person of [...creators.map((c) => ({ ...c, character: CREATOR_ROLE })), ...topCast(details, CAST_SIZE)].map(toPerson)) {
+  for (const person of entries) {
     const key = person.name.toLowerCase();
     const known = people.get(key);
     const roles = [...new Set([known?.character, person.character].filter(Boolean))].join(" • ");
@@ -43,6 +60,12 @@ function buildPeople(details) {
   }
   return [...people.values()];
 }
+
+const topCreators = (details) => (Array.isArray(details?.created_by) ? details.created_by : []).filter(isNamed).slice(0, CREATOR_LIMIT);
+
+// Neither app has a field for a creator, so creators lead the cast with their role as the character.
+const buildPeople = (details) =>
+  mergeRoles([...topCreators(details).map((c) => ({ ...c, character: CREATOR_ROLE })), ...topCast(details, CAST_SIZE)].map(toPerson));
 
 function findUsCertification(details) {
   const inUs = (doc) => (Array.isArray(doc?.results) ? doc.results : []).find((r) => r?.iso_3166_1 === "US");
@@ -57,11 +80,83 @@ function findUsCertification(details) {
 
 export function buildAppExtras(details) {
   const cast = buildPeople(details);
-  // No `character`: the TV app gives these people the director's role itself, and the mobile app
-  // reads only their names, which are the same as in the standard `director` field.
-  const directors = topDirectors(details).map(({ id, name, profile_path }) => toPerson({ id, name, profile_path }));
+  // No `character`: the TV app gives these people their role itself, and the mobile app reads only
+  // their names, so `adaptMetaForMobile` adds them to its cast.
+  const toCrew = ({ id, name, profile_path }) => toPerson({ id, name, profile_path });
+  const directors = topDirectors(details).map(toCrew);
+  const creators = new Set(topCreators(details).map((c) => c.name.trim()));
+  const writers = topWriters(details).filter((w) => !creators.has(w.name.trim())).map(toCrew);
   const certification = findUsCertification(details);
-  return { ...(cast.length ? { cast } : {}), ...(directors.length ? { directors } : {}), ...(certification ? { certification } : {}) };
+  return {
+    ...(cast.length ? { cast } : {}),
+    ...(directors.length ? { directors } : {}),
+    ...(writers.length ? { writers } : {}),
+    ...(certification ? { certification } : {})
+  };
+}
+
+// The page is saved once, in the TV app's form. The mobile app shows photos only from `cast`, and
+// formats a full date in `releaseInfo`, where the TV app would print it as it is.
+export function adaptMetaForMobile(meta) {
+  const extras = meta.app_extras;
+  const withRole = (people, character) => (Array.isArray(people) ? people : []).map((person) => ({ ...person, character }));
+  const crew = [...withRole(extras?.directors, DIRECTOR_ROLE), ...withRole(extras?.writers, WRITER_ROLE)];
+  if (crew.length) {
+    const cast = extras.cast || [], isCreator = (person) => Boolean(person.character?.startsWith(CREATOR_ROLE));
+    meta.app_extras = { ...extras, cast: mergeRoles([...cast.filter(isCreator), ...crew, ...cast.filter((person) => !isCreator(person))]) };
+  }
+  const day = String(meta.released || "").slice(0, 10);
+  if (/^\d{4}$/.test(meta.releaseInfo) && day.startsWith(meta.releaseInfo + "-")) meta.releaseInfo = day;
+  return meta;
+}
+
+// Official ones first, then trailers before teasers, then the latest. The TV app reads `source`,
+// `name` and `type`; the mobile app also picks the one behind its header by `official` and date.
+export function extractTrailers(details) {
+  const videos = new Map();
+  for (const v of Array.isArray(details?.videos?.results) ? details.videos.results : []) {
+    if (v?.site === "YouTube" && v.key && ["Trailer", "Teaser"].includes(v.type) && !videos.has(v.key)) videos.set(v.key, v);
+  }
+  const trailers = [...videos.values()]
+    .sort((a, b) => Number(b.official === true) - Number(a.official === true) ||
+      Number(b.type === "Trailer") - Number(a.type === "Trailer") ||
+      String(b.published_at || "").localeCompare(String(a.published_at || "")))
+    .slice(0, TRAILER_LIMIT)
+    .map((v) => ({
+      source: v.key,
+      type: v.type,
+      ...(v.name?.trim() ? { name: v.name.trim() } : {}),
+      ...(v.official === true ? { official: true } : {}),
+      ...(v.published_at ? { publishedAt: v.published_at } : {})
+    }));
+  return trailers.length ? trailers : undefined;
+}
+
+export const UNRELEASED_STATUS = "لم يصدر بعد";
+// `calendar` is the movieCalendar() that the badge uses, so the two never disagree. The apps
+// translate TMDB's own values and show any other text as it is.
+export function resolveMovieStatus(details, calendar) {
+  const isOut = calendar.hasHomeRelease || calendar.hasTheatrical;
+  if (!isOut && ["Canceled", "In Production"].includes(details?.status)) return details.status;
+  if (calendar.isUnreleased) return UNRELEASED_STATUS;
+  if (calendar.hasHomeRelease) return "صدر رقميًا";
+  if (calendar.hasTheatrical && calendar.daysSinceRelease <= MOVIE_WINDOW) return "في السينما";
+  return (!isOut && details?.status) || "Released";
+}
+
+const MIN_AMOUNT_USD = 1000; // smaller amounts on TMDB are mostly entry mistakes
+function formatDollars(amount) {
+  if (amount < 1e6) return `${amount.toLocaleString("en-US")} دولار`;
+  const millions = Math.round(amount / 1e5) / 10;
+  return millions < 1000 ? `${millions} مليون دولار` : `${Math.round(amount / 1e8) / 10} مليار دولار`;
+}
+
+// Neither app has a field for these, so they are the last line of the description.
+export function describeMoney(details) {
+  return [["التكلفة", details?.budget], ["الإيرادات", details?.revenue]]
+    .filter(([, amount]) => Number(amount) >= MIN_AMOUNT_USD)
+    .map(([label, amount]) => `${label}: ${formatDollars(Number(amount))}`)
+    .join(" • ");
 }
 
 // TMDB leaves episode_run_time empty for most series; the latest episode still has its length.
