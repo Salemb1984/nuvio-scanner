@@ -5,6 +5,8 @@ import {
   KUFIMASKS,
   kRoute,
   kLabel,
+  buildCinematicTopBanner,
+  kOverlay,
   kPack,
   kUnpack,
   kPhotoPath,
@@ -52,6 +54,33 @@ test("kLabel & badge support every production Arabic badge format and reject unk
   }
   assert.equal(kLabel("Unsupported English Text"), null);
   assert.equal(badge("Unsupported", "059669"), null);
+});
+
+test("a dot is drawn before the episode numbers, and only there", () => {
+  const dot = WORDS["•"][3];
+  const drawn = (text) => {
+    const svg = badge(text, "ea580c"), label = kLabel(text);
+    const paths = [...svg.matchAll(/<path transform="translate\(([\d.]+) 0\)"( opacity="\.?[\d.]+")? d="([^"]+)"/g)];
+    // The TV and the mobile drawing hold the same glyphs in the same places.
+    assert.deepEqual(paths.map(([, x, opacity, d]) => [Number(x), opacity ? 0.6 : 1, d]), label.items.map(({ key, x, opacity }) => [x, opacity, WORDS[key][3]]), text);
+    return { order: label.items.map((item) => item.key).join(" "), dots: paths.filter(([, , , d]) => d === dot).map(([, , opacity]) => Boolean(opacity)) };
+  };
+  assert.deepEqual(drawn("جديد ح15-16"), { order: "1 5 - 1 6 ح • جديد", dots: [true] });
+  assert.deepEqual(drawn("اليوم ح1150-1160").dots, [true]);
+  for (const text of ["موسم 2 قريباً 14 فبراير", "الموسم كامل", "حلقات 4-6 مبكرة", "ح2 و ح5 مبكرة", "موسم جديد 2", "ملغى"]) assert.deepEqual(drawn(text).dots, [], text);
+  assert.deepEqual(drawn("مستمر • قادم 5 يناير").dots, [false], "a dot that belongs to the text stays as it was");
+
+  const address = buildCinematicTopBanner("https://w.dev", {}, "https://image.tmdb.org/t/p/w342/poster12345.jpg", "جديد ح15-16", "ea580c", null);
+  assert.ok(address.includes("/" + encodeURIComponent("جديد ح15-16") + ".svg?"), "the address keeps the plain label");
+});
+
+test("the shadow of a badge ends within the rows that are redrawn", () => {
+  for (const width of [185, 342]) for (const text of ["جديد ح15-16", "ملغى", "موسم 2 قريباً 14 فبراير"]) {
+    const { layer, n, stride, h } = kOverlay(kLabel(text), "ea580c", width);
+    const isUntouched = (k) => layer[k] === 1 && [1, 2, 3].every((part) => Math.abs(layer[k + part * n]) < 1e-6);
+    for (let i = 0; i < stride; i++) assert.ok(isUntouched((h - 1) * stride + i), `${text} ${width}: last row, column ${i}`);
+    for (let j = 0; j < h; j++) assert.ok(isUntouched(j * stride) && isUntouched(j * stride + stride - 1), `${text} ${width}: sides, row ${j}`);
+  }
 });
 
 test("kRoute selects SVG for TV agents and JPEG for iPad/iOS/Browser", () => {
