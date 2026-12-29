@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.5.2 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.5.3 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
