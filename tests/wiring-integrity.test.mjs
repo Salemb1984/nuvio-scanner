@@ -32,6 +32,14 @@ test("production wiring: worker.js uses Unified Episode Resolver and preserves S
   assert.ok(typeof STATIC_ADDON_ID === "string" && STATIC_ADDON_ID.length > 0);
 });
 
+test("npm run check covers every module of src/", () => {
+  const { check } = JSON.parse(fs.readFileSync("package.json", "utf8")).scripts;
+  const modules = fs.readdirSync("src", { recursive: true }).filter((file) => file.endsWith(".mjs")).map((file) => "src/" + file.replaceAll("\\", "/"));
+  assert.ok(modules.length > 20, "the modules are found");
+  const checked = new Set(check.split("&&").map((step) => step.trim().replace(/^node --check /, "")));
+  assert.deepEqual(modules.filter((file) => !checked.has(file)), []);
+});
+
 test("project housekeeping: versions synced to 9.5.4, npm run check covers shared modules, and TVMaze attribution is present", () => {
   assert.equal(ADDON_VERSION, "9.5.4");
   assert.equal(RENDER_VERSION, "9.5.4");
