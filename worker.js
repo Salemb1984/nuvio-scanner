@@ -2380,9 +2380,10 @@ function readPosterStateBundle(env, cache, ctx = null) {
   return readPosterStateFromSnapshot(env, cache, ctx, () => { telemetry.snapshotFallbackCount += 1; });
 }
 
+// Only from a list that Home would still show, so that the poster and Home have the same badge.
 function findPrebuiltRow(prebuilt, mediaType, contentId) {
-  for (const rows of Object.values(prebuilt?.catalogs || {})) {
-    const row = Array.isArray(rows) ? rows.find((r) => r?.type === mediaType && r.id === contentId) : null;
+  for (const [key, rows] of Object.entries(prebuilt?.catalogs || {})) {
+    const row = Array.isArray(rows) && isPrebuiltListFresh(prebuilt, key) ? rows.find((r) => r?.type === mediaType && r.id === contentId) : null;
     if (row) return row;
   }
   return null;

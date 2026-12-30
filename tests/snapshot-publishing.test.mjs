@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DAY, HOME, riyadhDay, withSeries } from "./helpers/series-world.mjs";
+import { DAY, HOME, TT, riyadhDay, withSeries } from "./helpers/series-world.mjs";
 import { formatArabicDayMonth } from "../src/shared/calendar.mjs";
 import { kUnpack } from "../src/poster-engine.mjs";
 import { isPrebuiltListFresh } from "../src/shared/kv-schema.mjs";
@@ -181,6 +181,21 @@ test("the server builds a carried list itself once it is too old", async () => {
     w.advance(25 * 60000);
     assert.notEqual((await w.get(HOME)).headers.get("X-Nuvio-Source"), "prebuilt-kv");
   });
+});
+
+test("a poster asked for before Home does not take its badge from a list that Home no longer shows", async () => {
+  const badge = (address) => decodeURIComponent(kUnpack(new URL(address).pathname)[3]);
+  const direct = async (w) => badge((await w.image(`/poster?id=${TT}&type=series`, { "User-Agent": "Nuvio (iPhone; iOS 18)" })).headers.get("Content-Location"));
+  for (const [ageMin, shown] of [[80, "جديد ح5"], [95, "جديد ح6"]]) for (const isPosterFirst of [true, false]) {
+    await withSeries(async (w) => {
+      w.air(1, [6], riyadhDay(w.now - DAY));
+      const catalogsFetchedAt = { "series:tv-trending": new Date(w.now - ageMin * 60000).toISOString() };
+      w.publish("a", "g1", { label: "جديد ح5", ep: 5, catalogs: ["tv-trending"], catalogsFetchedAt });
+      const home = async () => badge((await w.get(HOME)).item.poster);
+      const badges = isPosterFirst ? [await direct(w), await home()] : [await home(), await direct(w)];
+      assert.deepEqual(badges, [shown, shown], `${ageMin} minutes, poster first: ${isPosterFirst}`);
+    });
+  }
 });
 
 test("a carried title loses its coming date on that day", async () => {
