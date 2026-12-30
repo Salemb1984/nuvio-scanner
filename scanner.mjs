@@ -28,6 +28,7 @@ import {
   releaseDay,
   episodeLabel,
   formatArabicDayMonth,
+  isComingDateDue,
   formatArabicComingDate,
   movieCalendar,
   getBatchInfoFromSeason,
@@ -2128,6 +2129,7 @@ async function syncAwardsToKv(now) {
 function refreshCarriedRow(row, fromDay, todayStr) {
   const plain = { ...row, label: undefined, color: undefined, secondaryLabel: undefined, stateHash: undefined };
   if (row.color === "f43f5e") return plain;
+  if (isComingDateDue(row.secondaryLabel, todayStr)) row = { ...row, secondaryLabel: undefined, stateHash: undefined };
   if (!row.label || fromDay === todayStr) return row;
   const rolled = deriveTimeAwareEpisodePresentation({ label: row.label, color: row.color, airDate: fromDay, isFullSeason: row.label === "الموسم كامل" }, todayStr);
   if (rolled.expired) return plain;
@@ -2397,7 +2399,9 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   }
   stats.catalogsFailed = failedKeys.length;
   stats.catalogsCarried = carriedKeys.length;
-  if (failedKeys.length === coreDefs.length) _lastPosterStateSync.publishBlock ||= "core_lists_failed";
+  // TMDB may answer for one list with nothing, but not for all that it answered for.
+  const isNoneBuilt = !coreDefs.some(({ key }) => catalogs[key]?.length && !carriedKeys.includes(key));
+  if (isNoneBuilt) _lastPosterStateSync.publishBlock ||= failedKeys.length === coreDefs.length ? "core_lists_failed" : "core_lists_empty";
   else if (failedKeys.length) console.warn(`::warning::TMDB did not answer for ${failedKeys.join(", ")}. Taken from the previous snapshot: ${carriedKeys.join(", ") || "none"}.`);
 
   return {

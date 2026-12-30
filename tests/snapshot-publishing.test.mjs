@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { HOME, withSeries } from "./helpers/series-world.mjs";
+import { DAY, HOME, riyadhDay, withSeries } from "./helpers/series-world.mjs";
+import { formatArabicDayMonth } from "../src/shared/calendar.mjs";
+import { kUnpack } from "../src/poster-engine.mjs";
 import { isPrebuiltListFresh } from "../src/shared/kv-schema.mjs";
 import { POINTER, SLOT_A, SLOT_B, json, publishedInA, runScan } from "./helpers/scan-run.mjs";
 
@@ -87,6 +89,19 @@ test("nothing is published when every core list fails", async () => {
   assert.deepEqual([first.heartbeat.servingHealthy, first.heartbeat.servingState], [false, "unavailable"]);
 });
 
+test("nothing is published when no core list has a title, even if TMDB answered", async () => {
+  const isList = (url) => url.hostname === "api.themoviedb.org" && /\/(trending|discover)\//.test(url.pathname);
+  const cases = {
+    "all empty": () => json({ results: [] }),
+    "one failed, seven empty": (url) => (url.pathname.endsWith("/trending/tv/week") ? json({}, 403) : json({ results: [] }))
+  };
+  for (const [name, answer] of Object.entries(cases)) {
+    const { published, snap, heartbeat, exitCode } = await runScan({ kv: publishedInA(NOW), intercept: (url) => (isList(url) ? answer(url) : null) });
+    assert.ok(!published && snap.generationId === "old", name);
+    assert.deepEqual([heartbeat.publishBlock, heartbeat.publishHealthy, exitCode], ["core_lists_empty", false, 1], name);
+  }
+});
+
 test("one failed list of eight is taken from the previous snapshot, with the time it was fetched", async () => {
   const { published, snap, heartbeat, exitCode, warnings } = await runScan({ kv: publishedInA(NOW), intercept: failLists(isTrendingMovies) });
   assert.ok(published && isNew(snap));
@@ -165,5 +180,33 @@ test("the server builds a carried list itself once it is too old", async () => {
     assert.equal((await w.get(HOME)).headers.get("X-Nuvio-Source"), "prebuilt-kv");
     w.advance(25 * 60000);
     assert.notEqual((await w.get(HOME)).headers.get("X-Nuvio-Source"), "prebuilt-kv");
+  });
+});
+
+test("a carried title loses its coming date on that day", async () => {
+  const now = Date.parse("2026-12-29T21:01:00Z"), key = "series:tv-trending"; // 00:01 on 30 December in Riyadh
+  for (const [secondaryLabel, shown] of [["قادم 30 ديسمبر", undefined], ["قادم 31 ديسمبر", "قادم 31 ديسمبر"]]) {
+    const kv = publishedInA(now, { ageMs: 20 * 60000 });
+    Object.assign(kv.get(SLOT_A.prebuiltKey).catalogs[key][0], { label: "مستمر", secondaryLabel, color: "ad1681" });
+    const { snap, heartbeat } = await runScan({ kv, now, intercept: (url) => (url.pathname.endsWith("/trending/tv/week") ? json({}, 403) : null) });
+    assert.equal(heartbeat.catalogsCarried, 1);
+    const row = snap.prebuilt.catalogs[key][0];
+    assert.deepEqual([row.label, row.secondaryLabel], ["مستمر", shown]);
+  }
+});
+
+test("the server drops a coming date at midnight, before the next scan", async () => {
+  await withSeries(async (w) => {
+    w.advance(Date.parse(`${riyadhDay(w.now)}T20:50:00Z`) - w.now); // 23:50 in Riyadh
+    const secondaryLabel = `قادم ${formatArabicDayMonth(riyadhDay(w.now + DAY))}`;
+    w.row = { secondaryLabel };
+    w.air(1, [5]);
+    w.publish("a", "g1", { label: "مستمر", ep: 5, color: "ad1681" });
+    const before = (await w.get(HOME)).item;
+    assert.equal(before.description.split(" • ")[1], secondaryLabel);
+    w.advance(20 * 60000);
+    const after = (await w.get(HOME)).item;
+    assert.ok(after.description.startsWith("مستمر") && !after.description.includes("قادم"));
+    assert.equal(kUnpack(new URL(after.poster).pathname)[3], encodeURIComponent("مستمر"));
   });
 });

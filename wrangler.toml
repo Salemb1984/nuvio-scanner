@@ -1,5 +1,5 @@
 name = "nuvio-s"
-main = "worker.js"
+main = "src/worker-entry.mjs"
 compatibility_date = "2026-12-01"
 
 # ملاحظة أمنية:
