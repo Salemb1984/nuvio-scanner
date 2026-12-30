@@ -38,12 +38,20 @@ export function formatArabicDayMonth(dateString) {
   return `${d.getUTCDate()} ${ARABIC_MONTHS[d.getUTCMonth()]}`;
 }
 
+const COMING_DATE = /(?:^قادم|قريباً) (\d{1,2}) (\S+)(?: (\d{4}))?$/;
+
 // "قادم 30 ديسمبر", "قريباً 30 ديسمبر" and "موسم 2 قريباً 30 ديسمبر" were written before that day
-// came. On the day itself they say nothing any more.
-export function isComingDateDue(label, todayStr) {
-  const today = formatArabicDayMonth(todayStr);
-  if (!today || !label) return false;
-  return label === `قادم ${today}` || [today, `${today} ${todayStr.slice(0, 4)}`].some((date) => label.endsWith(`قريباً ${date}`));
+// came. From the day itself on they say nothing any more. `writtenDay` is when the label was last
+// true: without a year in the text, the date is the first one after it. Yesterday unless given.
+export function isComingDateDue(label, todayStr, writtenDay = null) {
+  const [, day, monthName, year] = COMING_DATE.exec(label || "") || [];
+  const month = ARABIC_MONTHS.indexOf(monthName) + 1;
+  if (!month || !todayStr) return false;
+  const since = writtenDay && writtenDay < todayStr ? writtenDay : releaseDay(Date.parse(`${todayStr}T00:00:00Z`) - 86400000);
+  const monthDay = `-${String(month).padStart(2, "0")}-${day.padStart(2, "0")}`;
+  const sinceYear = Number(since.slice(0, 4));
+  const date = `${year || (since.slice(4) < monthDay ? sinceYear : sinceYear + 1)}${monthDay}`;
+  return date <= todayStr;
 }
 
 export function formatArabicComingDate(dateString, todayStr = releaseDay()) {

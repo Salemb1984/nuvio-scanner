@@ -4,6 +4,7 @@ import { DAY, HOME, TT, riyadhDay, withSeries } from "./helpers/series-world.mjs
 import { formatArabicDayMonth, isComingDateDue } from "../src/shared/calendar.mjs";
 import { kUnpack } from "../src/poster-engine.mjs";
 import { isPrebuiltListFresh } from "../src/shared/kv-schema.mjs";
+import { reconcileSeriesPosterState } from "../src/shared/poster-state.mjs";
 import { CORE_LISTS, POINTER, SLOT_A, SLOT_B, json, publishedInA, runScan } from "./helpers/scan-run.mjs";
 
 const NOW = Date.now();
@@ -220,6 +221,16 @@ test("a coming date is due on its own day only, with or without the year", () =>
   assert.ok(!isComingDateDue("قريباً 11 يناير", "2027-01-01"));
 });
 
+test("a coming date is due after its day too, counted from the day it was written", () => {
+  for (const label of ["قادم 28 ديسمبر", "قريباً 28 ديسمبر", "موسم 2 قريباً 28 ديسمبر", "قريباً 28 ديسمبر 2026"]) {
+    assert.ok(!isComingDateDue(label, "2026-12-27", "2026-12-20"), label);
+    for (const today of ["2026-12-28", "2026-12-30", "2027-01-02"]) assert.ok(isComingDateDue(label, today, "2026-12-26"), `${label} on ${today}`);
+  }
+  assert.ok(isComingDateDue("قادم 2 يناير", "2027-01-03", "2026-12-30") && !isComingDateDue("قادم 9 يناير", "2027-01-03", "2026-12-30"), "across the year");
+  assert.ok(!isComingDateDue("قادم 28 ديسمبر", "2026-12-30", "2026-12-29") && !isComingDateDue("قادم 28 ديسمبر", "2026-12-30"), "written later, it is next year's");
+  assert.ok(!isComingDateDue("سينما", "2026-12-30", "2026-12-01") && !isComingDateDue("قادم 28 ديسمبر", null));
+});
+
 test("a carried title loses its coming date on that day", async () => {
   const now = Date.parse("2026-12-29T21:01:00Z"), key = "series:tv-trending"; // 00:01 on 30 December in Riyadh
   const cases = [
@@ -234,6 +245,56 @@ test("a carried title loses its coming date on that day", async () => {
     const row = snap.prebuilt.catalogs[key][0];
     assert.deepEqual([row.label, row.secondaryLabel], shown);
   }
+});
+
+test("a coming date that passed while the series could not be read is not published", async () => {
+  const now = Date.parse("2026-12-29T09:00:00Z"), id = 300011, at = "2026-12-27T15:00:00.000Z";
+  const details = {
+    id, name: "Late Show", status: "Returning Series", poster_path: "/p.jpg", original_language: "en", vote_average: 8, genres: [],
+    first_air_date: "2025-01-01", last_air_date: "2026-12-01", external_ids: { imdb_id: "tt300011" }, seasons: [{ season_number: 1, episode_count: 10 }],
+    last_episode_to_air: { season_number: 1, episode_number: 5, air_date: "2026-12-01" }, next_episode_to_air: { season_number: 1, episode_number: 6, air_date: "2027-01-05" }
+  };
+  const cases = [
+    [["مستمر", "قادم 28 ديسمبر"], ["مستمر", undefined]], [["مستمر", "قادم 30 ديسمبر"], ["مستمر", "قادم 30 ديسمبر"]],
+    [["موسم 2 قريباً 28 ديسمبر", null], [undefined, undefined]], [["موسم 2 قريباً 5 يناير", null], ["موسم 2 قريباً 5 يناير", undefined]]
+  ];
+  for (const [[label, secondaryLabel], shown] of cases) {
+    const kv = publishedInA(now);
+    kv.get(SLOT_A.posterStateKey).entries[id] = { tmdbId: id, season: 1, lastVerifiedEp: 5, highestVerifiedEp: 5, airDate: "2026-12-01", label, color: "ad1681", secondaryLabel, verifiedAt: at, updatedAt: at };
+    const { snap } = await runScan({ kv, now, intercept: (url) => {
+      if (url.pathname.endsWith("/trending/tv/week")) return json({ results: [details] });
+      if (url.pathname.endsWith(`/tv/${id}`)) return json(details);
+      return url.pathname.includes(`/tv/${id}/season/`) ? json({}, 503) : null;
+    } });
+    const row = snap.prebuilt.catalogs["series:tv-trending"].find((r) => r.id === "tt300011");
+    assert.deepEqual([row.label ?? undefined, row.secondaryLabel], shown, label);
+  }
+});
+
+test("a badge kept against an older season of the source loses a coming date that passed", () => {
+  const at = "2026-12-27T15:00:00.000Z", nowMs = Date.parse("2026-12-29T09:00:00Z");
+  const older = { tmdbId: 7, season: 1, label: "مستمر", color: "ad1681", airDate: "2026-06-01" };
+  for (const [secondaryLabel, shown] of [["قادم 28 ديسمبر", null], ["قادم 30 ديسمبر", "قادم 30 ديسمبر"]]) {
+    const prev = { tmdbId: 7, season: 2, lastVerifiedEp: 5, highestVerifiedEp: 5, highestVerifiedSeason: 2, airDate: "2026-12-01", label: "مستمر", color: "ad1681", secondaryLabel, verifiedAt: at };
+    const { decision, entry } = reconcileSeriesPosterState(prev, older, { nowMs, todayStr: "2026-12-29", sourceState: "ok" });
+    assert.deepEqual([decision, entry.season, entry.label, entry.secondaryLabel, entry.posterPresentation.secondaryLabel], ["preserved_season_regression", 2, "مستمر", shown, shown]);
+  }
+});
+
+test("the server does not show a coming date that passed since the series was last verified", async () => {
+  await withSeries(async (w) => {
+    const list = "/catalog/series/tv-top.json";
+    const day = (n) => riyadhDay(w.now + n * DAY), coming = (n) => `قادم ${formatArabicDayMonth(day(n))}`;
+    w.air(1, [5], day(-20));
+    w.details = { next_episode_to_air: { season_number: 1, episode_number: 6, air_date: day(5) } };
+    w.row = { secondaryLabel: coming(-1) };
+    const publish = (slot, generation) => w.publish(slot, generation, { label: "مستمر", ep: 5, airDate: day(-20), color: "ad1681", catalogs: ["tv-popular"], verifiedAt: w.now - 3 * DAY });
+    publish("a", "g1");
+    assert.ok((await w.get(list)).item.description.includes(coming(5)));
+    publish("b", "g2");
+    const { description } = (await w.get(list)).item;
+    assert.ok(description.startsWith("مستمر") && !description.includes(coming(-1)), description);
+  });
 });
 
 test("the server drops a coming date at midnight, before the next scan", async () => {
