@@ -269,6 +269,7 @@ async function degradedCatalog(cache, lastGoodKey, headers, partial = [], { isTo
       "X-Nuvio-Cache": state,
       "X-Nuvio-Dynamic": "1",
       "X-Nuvio-Count": String(metas.length),
+      ...(state === "STALE" && stale.headers.get(LAST_PAGE_HEADER) ? { [LAST_PAGE_HEADER]: stale.headers.get(LAST_PAGE_HEADER) } : {}),
       "X-Nuvio-Version": ADDON_VERSION,
       ...(metas.length || state === "STALE" ? {} : { "Retry-After": "30" })
     }
@@ -962,6 +963,10 @@ function rememberCatalogPage(ctx, cache, workerOrigin, mediaType, catalogId, lis
 // its titles and the next-page cursor, plus two calls for the episode ledger or the awards list.
 const CATALOG_CLOSING_CALLS = 6;
 const DEFERRED_PAGE_TTL_SEC = 60;
+// How many further pages a search reads when none of the titles on a page can be listed. The last
+// page that was read travels with the saved list, so that the next request continues after it.
+const MAX_EMPTY_SEARCH_PAGES = 2;
+const LAST_PAGE_HEADER = "X-Nuvio-Last-Page";
 
 // The season to request together with a series' details. A wrong guess costs nothing: the season is
 // then looked up separately, as it is when TMDB leaves it out.
@@ -1636,10 +1641,12 @@ const nuvioOriginal = {
       if (page > 500) return new Response(JSON.stringify({ metas: [] }), { headers });
       const lastGoodKey = buildStaleKey(workerOrigin, "catalog", [mediaType, catalogId, page], listParams);
       // Every non-empty answer records which TMDB page follows it (see resolveCatalogPage).
-      const rememberNextPage = (count) => rememberCatalogPage(ctx, cache, workerOrigin, mediaType, catalogId, listParams, skip, count, page);
+      let lastPage = page;
+      const rememberNextPage = (count, last = lastPage) => rememberCatalogPage(ctx, cache, workerOrigin, mediaType, catalogId, listParams, skip, count, last);
+      const lastPageOf = (saved) => Number(saved.headers.get(LAST_PAGE_HEADER)) || page;
       const degraded = async (partial = []) => {
         const resp = await degradedCatalog(cache, lastGoodKey, headers, partial, { isTodayCatalog: catalogId === "tv-today" });
-        rememberNextPage(Number(resp.headers.get("X-Nuvio-Count") || 0));
+        rememberNextPage(Number(resp.headers.get("X-Nuvio-Count") || 0), resp.headers.get("X-Nuvio-Cache") === "STALE" ? lastPageOf(resp) : lastPage);
         return resp;
       };
     const catalogTodayStr = releaseDay(new Date());
@@ -1662,7 +1669,7 @@ const nuvioOriginal = {
       const cachedResponse = await safeCacheMatch(cache, cacheKey);
       if (cachedResponse && !isBehindLedger(cachedResponse, catalogLedger)) {
         const isDyn = cachedResponse.headers.get("X-Nuvio-Dynamic") === "1";
-        rememberNextPage(Number(cachedResponse.headers.get("X-Nuvio-Count") || 0));
+        rememberNextPage(Number(cachedResponse.headers.get("X-Nuvio-Count") || 0), lastPageOf(cachedResponse));
         return clientResponse(cachedResponse, isDyn, true);
       }
 
@@ -1743,6 +1750,25 @@ const nuvioOriginal = {
         return awardsDbPromise;
       };
 
+      const tvExcludeSet = isTodayCatalog ? EXCLUDED_TODAY_TV_GENRES : EXCLUDED_TV_GENRES;
+      const isListable = (item) => {
+        if (!item || !item.poster_path) return false;
+        const itemIsMovie = item._resolvedType === "movie";
+        if (EXCLUDED_INDIAN_LANGS.has(item.original_language)) return false;
+        if (Array.isArray(item.origin_country) && item.origin_country.includes("IN")) return false;
+        if (extraFilter === "Animation" && item.original_language === "ja") return false;
+        if (extraFilter === "Asian" && (item.original_language === "ko" || (Array.isArray(item.genre_ids) && item.genre_ids.includes(16)))) return false;
+        if (!itemIsMovie && Array.isArray(item.genre_ids)) {
+          if (item.genre_ids.some((gid) => tvExcludeSet.has(gid))) return false;
+        }
+        if (isComingSoon) {
+          if (!item.overview || item.overview.trim().length < 10) return false;
+          const itemDate = itemIsMovie ? item.release_date : item.first_air_date;
+          if (!itemDate) return false;
+        }
+        return true;
+      };
+
       let taggedItems = [], isSearchIncomplete = false;
 
       if (catalogId === "mov-oscar") {
@@ -1759,32 +1785,21 @@ const nuvioOriginal = {
         taggedItems = pageWorks.map((it) => ({ ...it, _resolvedType: mediaType }));
       } else {
         const listCacheTtl = isTodayCatalog ? 300 : 1800;
-        const listData = searchQuery && catalogId.endsWith("-search")
-          ? await loadTitleSearch(searchQuery, page, { mediaType, catalogId, genre: extraFilter, apiKey, cache, ctx, workerOrigin, health })
-          : await fetchTmdbJsonSafe(buildTmdbUrl(mediaType, catalogId, extraFilter, searchQuery, page, apiKey), listCacheTtl, 4500, 1, health);
-        isSearchIncomplete = Boolean(listData?.isIncomplete);
-        if (!Array.isArray(listData?.results)) { fault(health,"catalog-data"); return degraded(); }
-        taggedItems = listData.results.map((it) => ({ ...it, _resolvedType: mediaType }));
+        const readPage = searchQuery && catalogId.endsWith("-search")
+          ? openTitleSearch(searchQuery, { mediaType, catalogId, genre: extraFilter, apiKey, cache, ctx, workerOrigin, health })
+          : (n) => fetchTmdbJsonSafe(buildTmdbUrl(mediaType, catalogId, extraFilter, searchQuery, n, apiKey), listCacheTtl, 4500, 1, health);
+        // The apps stop at an empty page, so a search reads on past one that has nothing to show.
+        // Only a search says that more pages follow.
+        for (;; lastPage++) {
+          const listData = await readPage(lastPage);
+          if (!Array.isArray(listData?.results)) { fault(health,"catalog-data"); return degraded(); }
+          isSearchIncomplete ||= Boolean(listData.isIncomplete);
+          taggedItems = listData.results.map((it) => ({ ...it, _resolvedType: mediaType }));
+          if (!listData.hasMore || lastPage >= page + MAX_EMPTY_SEARCH_PAGES || taggedItems.some(isListable)) break;
+        }
       }
 
-      const tvExcludeSet = isTodayCatalog ? EXCLUDED_TODAY_TV_GENRES : EXCLUDED_TV_GENRES;
-      let items = taggedItems.filter((item) => {
-        if (!item || !item.poster_path) return false;
-        const itemIsMovie = item._resolvedType === "movie";
-        if (EXCLUDED_INDIAN_LANGS.has(item.original_language)) return false;
-        if (Array.isArray(item.origin_country) && item.origin_country.includes("IN")) return false;
-        if (extraFilter === "Animation" && item.original_language === "ja") return false;
-        if (extraFilter === "Asian" && (item.original_language === "ko" || (Array.isArray(item.genre_ids) && item.genre_ids.includes(16)))) return false;
-        if (!itemIsMovie && Array.isArray(item.genre_ids)) {
-          if (item.genre_ids.some((gid) => tvExcludeSet.has(gid))) return false;
-        }
-        if (isComingSoon) {
-          if (!item.overview || item.overview.trim().length < 10) return false;
-          const itemDate = itemIsMovie ? item.release_date : item.first_air_date;
-          if (!itemDate) return false;
-        }
-        return true;
-      });
+      let items = taggedItems.filter(isListable);
 
       if (isComingSoon) {
         items.sort((a, b) => {
@@ -1988,6 +2003,7 @@ const nuvioOriginal = {
         "X-Nuvio-Source": "live-tmdb",
         ...seriesTitlesHeader(metas, seenLedger),
         "X-Nuvio-Count": String(metas.length),
+        ...(lastPage > page ? { [LAST_PAGE_HEADER]: String(lastPage) } : {}),
         ...(failedItemsCount > 0 || mapperHealth.failed ? { "X-Nuvio-Degraded": "partial" } : deferredItemsCount > 0 ? { "X-Nuvio-Degraded": "deferred" } : {})
       };
       const response = new Response(responseJsonBody, { headers: cacheHeaders });
@@ -2181,19 +2197,34 @@ const TITLE_CORRECTION_TTL_SEC = 86400;
 const INCOMPLETE_SEARCH_TTL_SEC = 600; // a source did not answer: ask it again soon
 
 // A page of a search by title. The correction of a query is saved once for all of its pages.
-async function loadTitleSearch(searchQuery, page, { mediaType, catalogId, genre, apiKey, cache, ctx, workerOrigin, health }) {
-  const query = searchQuery.trim();
+// Returns a function that reads one page. Within the request, nothing is asked for twice.
+function openTitleSearch(searchQuery, { mediaType, catalogId, genre, apiKey, cache, ctx, workerOrigin, health }) {
+  const query = searchQuery.trim(), answers = new Map();
+  let correction, isLoaded = false;
   const key = new Request(`${workerOrigin}/__title-correction-v1/${mediaType}/${encodeURIComponent(query.toLowerCase())}`, { method: "GET" });
-  return searchTitles(query, page, {
-    // A failed correction leaves the search as TMDB answered it, so it does not count as a fault.
-    search: (text, tmdbPage, { isOptional = false } = {}) => fetchTmdbJsonSafe(
-      buildTmdbUrl(mediaType, catalogId, genre, text, tmdbPage, apiKey), 1800,
-      isOptional ? 2500 : 4500, isOptional ? 0 : 1, isOptional ? { failed: false, budget: health.budget } : health),
+  // A failed correction leaves the search as TMDB answered it, so it does not count as a fault.
+  const askTmdb = (text, tmdbPage, isOptional) => fetchTmdbJsonSafe(
+    buildTmdbUrl(mediaType, catalogId, genre, text, tmdbPage, apiKey), 1800,
+    isOptional ? 2500 : 4500, isOptional ? 0 : 1, isOptional ? { failed: false, budget: health.budget } : health);
+  return (page) => searchTitles(query, page, {
+    search: async (text, tmdbPage, { isOptional = false } = {}) => {
+      const key = `${tmdbPage} ${text}`;
+      if (!answers.get(key)) answers.set(key, await askTmdb(text, tmdbPage, isOptional));
+      return answers.get(key);
+    },
     suggest: (text) => suggestTitles(text, mediaType, health.budget),
-    load: async () => (await safeCacheMatch(cache, key))?.json().catch(() => null),
-    save: (correction) => cacheLater(ctx, cache, key, new Response(JSON.stringify(correction), {
-      headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${correction.isIncomplete ? INCOMPLETE_SEARCH_TTL_SEC : TITLE_CORRECTION_TTL_SEC}` }
-    }))
+    load: async () => {
+      if (!isLoaded) correction = await (await safeCacheMatch(cache, key))?.json().catch(() => null);
+      isLoaded = true;
+      return correction;
+    },
+    save: (found) => {
+      correction = found;
+      isLoaded = true;
+      cacheLater(ctx, cache, key, new Response(JSON.stringify(found), {
+        headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${found.isIncomplete ? INCOMPLETE_SEARCH_TTL_SEC : TITLE_CORRECTION_TTL_SEC}` }
+      }));
+    }
   });
 }
 

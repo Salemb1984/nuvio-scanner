@@ -110,7 +110,7 @@ async function buildCorrection(query, original, { search, suggest }) {
 
 // `search(text, page)` returns a TMDB search document, or null when TMDB did not answer.
 // `suggest(text)` returns one list of titles per source, or null for a source that did not answer.
-// Returns null when TMDB did not answer, as for any other list.
+// Returns null when TMDB did not answer, as for any other list. `hasMore` tells whether pages follow.
 // The first page decides for all of them: a match further down does not make the query a correct one.
 export async function searchTitles(query, page, { search, suggest, load, save }) {
   const isArabic = isArabicText(query), letters = joined(query);
@@ -118,7 +118,7 @@ export async function searchTitles(query, page, { search, suggest, load, save })
   let first = null;
   const asTyped = async (isIncomplete = false) => {
     const doc = page === 1 && first ? first : await search(query, page);
-    return Array.isArray(doc?.results) ? { results: doc.results, isIncomplete } : null;
+    return Array.isArray(doc?.results) ? { results: doc.results, hasMore: page < doc.total_pages, isIncomplete } : null;
   };
   if (!isCorrectable) return asTyped();
 
@@ -143,12 +143,13 @@ export async function searchTitles(query, page, { search, suggest, load, save })
   const { items, text, pages, isStrict, isIncomplete = false } = correction;
   if (!items) return asTyped(isIncomplete);
   const savedPages = Math.ceil(items.length / PAGE_SIZE);
-  if (page <= savedPages) return { results: items.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), isIncomplete };
+  const hasMore = page < savedPages + pages - 1;
+  if (page <= savedPages) return { results: items.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), hasMore, isIncomplete };
   // The saved pages cover the first TMDB page of the correction; the others follow it.
   const tmdbPage = page - savedPages + 1;
   if (!(tmdbPage <= pages)) return { results: [], isIncomplete };
   const next = await search(text, tmdbPage);
   if (!Array.isArray(next?.results)) return null;
   const known = new Set(items.map((item) => item.id));
-  return { results: next.results.filter((item) => !known.has(item.id) && (!isStrict || matchesTitle(text, item))), isIncomplete };
+  return { results: next.results.filter((item) => !known.has(item.id) && (!isStrict || matchesTitle(text, item))), hasMore, isIncomplete };
 }
