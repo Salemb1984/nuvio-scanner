@@ -241,6 +241,25 @@ export function describeEpisodes(videos, badge, nowMs = Date.now()) {
   return [todayPart, nextPart, countArabic(new Set(regular.map((v) => v.season)).size, SEASONS), countEpisodes(aired, regular.length)].filter(Boolean).join(" • ");
 }
 
+// How long a page may be kept before its episode line is wrong: until the next episode, or until
+// midnight in Riyadh when it announces a day. A series with nothing to come has no such limit.
+const MIN_EPISODE_TTL_SEC = 60;
+export function secondsToEpisodeChange(videos, nowMs = Date.now()) {
+  const nextAt = Math.min(...(Array.isArray(videos) ? videos : []).filter((v) => v?.season > 0).map((v) => Date.parse(v.released)).filter((at) => at > nowMs));
+  if (!Number.isFinite(nextAt)) return Infinity;
+  const midnight = Date.parse(`${releaseDay(nowMs)}T21:00:00Z`);
+  return Math.max(MIN_EPISODE_TTL_SEC, Math.floor((Math.min(nextAt, midnight) - nowMs) / 1000));
+}
+
+// The description of a series page saved earlier today, with its episode line as of now.
+export function refreshEpisodeLine({ description, videos }, nowMs = Date.now()) {
+  const lines = String(description || "").split("\n");
+  const line = describeEpisodes(videos, lines[0].split(" • ")[0], nowMs);
+  const seasons = line.split(" • ").at(-2);
+  if (lines.length < 2 || !line || !lines.at(-1).split(" • ").includes(seasons)) return description;
+  return [...lines.slice(0, -1), line].join("\n");
+}
+
 // For a line saved on an earlier day. `isPast(text)` tells whether a text names a day that has come.
 // More episodes may be out since then, so only their total is kept.
 export function dropPastEpisode(line, isPast) {

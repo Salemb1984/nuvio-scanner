@@ -470,6 +470,51 @@ test("an episode of this evening is announced until its time comes", () => {
   assert.equal(dropPastEpisode("اليوم: بداية جديدة • حكاية", () => false), "اليوم: بداية جديدة • حكاية", "a line of the overview is left alone");
 });
 
+// Three episodes came out a month ago; the others come out after these delays.
+async function withUpcoming(delays, fn, { ended = false } = {}) {
+  await withSeries(async (w) => {
+    w.air(1, [1, 2, 3], riyadhDay(w.now - 30 * DAY));
+    w.seasons = [{ season_number: 1, episode_count: 3 + delays.length }];
+    if (ended) w.details = { status: "Ended" };
+    w.cinemeta = { imdbRating: "8.1", videos: [-30 * DAY, -30 * DAY, -30 * DAY, ...delays].map((delay, i) => ({ name: "Episode", season: 1, episode: i + 1, released: new Date(w.now + delay).toISOString() })) };
+    await fn(w, async () => {
+      const { headers, body, item } = await w.get(META);
+      return { line: item.description.split("\n").at(-1), cache: headers.get("X-Nuvio-Cache"), maxAge: body.cacheMaxAge };
+    });
+  });
+}
+
+test("the number of episodes that are out follows their time, from the cache and during an outage", async () => {
+  for (const isDown of [false, true]) await withUpcoming([60000, DAY], async (w, read) => {
+    assert.match((await read()).line, /^اليوم: الموسم 1 الحلقة 4 • .*صدرت 3 من 5 حلقات$/);
+    w.advance(isDown ? 3720000 : 120000);
+    w.down = isDown;
+    const after = await read();
+    assert.equal(after.cache, isDown ? "STALE" : "MISS");
+    assert.match(after.line, /^القادمة: الموسم 1 الحلقة 5، .* • موسم واحد • صدرت 4 من 5 حلقات$/);
+  });
+  await withUpcoming([60000, 2 * DAY], async (w, read) => {
+    await read();
+    w.advance(DAY / 2);
+    w.down = true;
+    assert.match((await read()).line, /^القادمة: الموسم 1 الحلقة 5، .* • موسم واحد • 5 حلقات$/, "a copy from another day keeps the total only");
+  });
+});
+
+test("a series page is kept until its next episode, and no longer than the day", async () => {
+  const maxAge = async (delays, { wait = 0, ...options } = {}) => {
+    let found;
+    await withUpcoming(delays, async (w, read) => { w.advance(wait); found = (await read()).maxAge; }, options);
+    return found;
+  };
+  assert.equal(await maxAge([]), 900, "all are out");
+  assert.equal(await maxAge([], { ended: true }), 86400);
+  assert.equal(await maxAge([5 * 60000, DAY]), 300);
+  assert.equal(await maxAge([10000, DAY]), 60, "never less than a minute");
+  assert.equal(await maxAge([DAY]), 900, "the usual time is shorter");
+  assert.equal(await maxAge([2 * DAY], { wait: DAY / 2 - 600000 }), 600, "ten minutes before midnight in Riyadh");
+});
+
 test("a page saved on an earlier day keeps neither a date that has come nor a count that has changed", async () => {
   const jan1 = (text) => ` ${text} `.includes(" 1 يناير ");
   assert.equal(dropPastEpisode("القادمة: الموسم 1 الحلقتان 17 و18، الجمعة 1 يناير 2027 • موسم واحد • صدرت 16 من 18 حلقة", jan1), "موسم واحد • 18 حلقة");

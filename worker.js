@@ -13,7 +13,7 @@ import { createSubrequestBudget, countCacheCalls, canAfford } from "./src/worker
 import { buildPersonMeta, describeDepartment, findPeople, selectWorks } from "./src/worker/person-search.mjs";
 import { isArabicText, tidyQuery } from "./src/shared/search-text.mjs";
 import { searchTitles, suggestTitles } from "./src/worker/title-search.mjs";
-import { UNRELEASED_STATUS, adaptMetaForMobile, buildAppExtras, describeEpisodes, describeMoney, dropPastEpisode, extractTrailers, resolveMovieStatus, topWriters, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
+import { UNRELEASED_STATUS, adaptMetaForMobile, buildAppExtras, describeEpisodes, describeMoney, dropPastEpisode, extractTrailers, refreshEpisodeLine, secondsToEpisodeChange, resolveMovieStatus, topWriters, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
 import { buildListItemsKey, readListItems, buildListItemsResponse } from "./src/worker/list-items-cache.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
@@ -1364,6 +1364,7 @@ const nuvioOriginal = {
             if (doc.meta) {
               const savedDay = stale.headers.get("X-Nuvio-Day");
               if (savedDay !== metaTodayStr) doc.meta = dropExpiredTimeBadge(doc.meta, savedDay);
+              else if (!isMovie) doc.meta.description = refreshEpisodeLine(doc.meta);
               if (doc.meta.status === UNRELEASED_STATUS && String(doc.meta.released).slice(0, 10) <= metaTodayStr) delete doc.meta.status;
               if (isEarlyPosterUrl(doc.meta.poster)) {
                 doc.meta.poster = kURL(doc.meta.poster,"plain","",{});
@@ -1484,7 +1485,7 @@ const nuvioOriginal = {
           ? 86400
           : (!isMovie && (details.status === "Returning Series" || details.in_production) ? 900 : 3600);
       // Cinemeta did not answer: the page is good, but ask for the rating again soon.
-      const metaTtl = imdbRating === undefined ? Math.min(settledMetaTtl, RATING_RETRY_TTL_SEC) : settledMetaTtl;
+      const metaTtl = Math.min(settledMetaTtl, imdbRating === undefined ? RATING_RETRY_TTL_SEC : Infinity, isMovie ? Infinity : secondsToEpisodeChange(videos));
 
       const metaJsonCacheMaxAge = isDynamicMeta ? 0 : metaTtl;
       const body = JSON.stringify({ meta: metaObj, cacheMaxAge: metaJsonCacheMaxAge, staleRevalidate: 300, staleError: 86400 });
