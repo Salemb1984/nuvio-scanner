@@ -37,6 +37,22 @@ test("nothing is written over the snapshot when the pointer or the active slot c
   }
 });
 
+test("a stored record that cannot be read in one run is not replaced by that run's own", async () => {
+  const name = (key) => `${POINTER.split(":")[0]}:${key}:v1`, at = new Date(NOW - 3600000).toISOString();
+  const records = {
+    [name("episode_progress")]: { schema: 1, entries: { 7: { season: 2, highestVerifiedEp: 9, verifiedAt: at } } },
+    [name("poster_history")]: { schema: 1, entries: { 7: [{ at, incoming: "جديد ح9", final: "جديد ح9", decision: "updated" }] } }
+  };
+  const stored = () => new Map([...publishedInA(NOW), ...Object.entries(structuredClone(records))]);
+  const healthy = await runScan({ kv: stored() });
+  for (const key of Object.keys(records)) {
+    assert.ok(healthy.writes.includes(key), `${key} is written in a healthy run`);
+    const { kv, published } = await runScan({ kv: stored(), intercept: failReading([key]) });
+    assert.ok(published, key);
+    assert.deepEqual(kv.get(key), records[key]);
+  }
+});
+
 test("a readable previous slot does not make the unread active one free to overwrite", async () => {
   const kv = publishedInA(NOW), at = new Date(NOW - 3600000).toISOString();
   kv.set(POINTER, { ...kv.get(POINTER), previousSlot: "b", previousGenerationId: "older" });
