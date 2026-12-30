@@ -28,10 +28,10 @@ export async function withSeries(fn) {
     get now() { return now; },
     advance(ms) { now += ms; useClock(now); },
     air(season, episodes, day = riyadhDay(now)) { w.live = { season, episodes, day }; },
-    publish(slot, generationId, { label, ep, season = 1, airDate = riyadhDay(now - DAY), color = label.startsWith("اليوم") ? "0284c7" : "ea580c", catalogs = ["tv-today", "tv-trending"] }) {
+    publish(slot, generationId, { label, ep, season = 1, airDate = riyadhDay(now - DAY), color = label.startsWith("اليوم") ? "0284c7" : "ea580c", catalogs = ["tv-today", "tv-trending"], catalogsFetchedAt }) {
       const nowIso = new RealDate(now).toISOString(), keys = getSnapshotSlotKeys(slot), stateHash = `hash${ep}`;
       const row = { id: TT, type: "series", name: "Test Drama", posterPath: "/poster123.jpg", label, color, stateHash, isDynamic: color !== "ad1681", ...w.row };
-      kv.set(keys.prebuiltKey, { schema: 1, day: riyadhDay(now), generationId, generatedAt: nowIso, catalogs: Object.fromEntries(catalogs.map((c) => [`series:${c}`, [row]])) });
+      kv.set(keys.prebuiltKey, { schema: 1, day: riyadhDay(now), generationId, generatedAt: nowIso, catalogsFetchedAt, catalogs: Object.fromEntries(catalogs.map((c) => [`series:${c}`, [row]])) });
       kv.set(keys.posterStateKey, { schema: 1, generationId, verifiedAt: nowIso, updatedAt: nowIso, entries: { [ID]: { tmdbId: ID, season, lastVerifiedEp: ep, highestVerifiedEp: ep, rangeStart: ep, rangeEnd: ep, airDate, label, color, stateHash, verifiedAt: nowIso, updatedAt: nowIso } } });
       kv.set(SNAPSHOT_POINTER_KV_KEY, { schema: 1, activeSlot: slot, generationId, updatedAt: nowIso });
       resetSnapshotStoreCache();

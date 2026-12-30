@@ -150,11 +150,11 @@ test("the pages of a corrected search agree: no title is repeated or lost, and t
 });
 
 // Reads page after page as the apps do, until one is empty. `before(n)` runs ahead of page n.
-async function readPages(w, query, before = () => {}) {
+async function readPages(w, query, before = () => {}, type = "movie") {
   const pages = [], ids = [];
   for (let n = 1; n < 9; n++) {
     before(n);
-    const page = await w.search(query, { skip: ids.length });
+    const page = await w.search(query, { skip: ids.length, type });
     if (!page.ids.length) break;
     pages.push(page); ids.push(...page.ids);
   }
@@ -280,6 +280,47 @@ test("letters, words and spellings are compared as people type them", () => {
   assert.ok(titleSpellings("ليالى الحلميه").includes("ليالي الحلمية"));
   assert.ok(titleSpellings("الاختيار الاول").includes("الاختيار الأول"), "\"اختيار\" has no hamza");
   assert.deepEqual(titleSpellings("batman"), []);
+});
+
+const hidden = (from, count) => series(from, count, "Hidden").map((item) => ({ ...item, poster_path: null }));
+
+// Series, because a list of films needs the awards to count as complete.
+test("a page with nothing to show does not hide the pages after it", async () => {
+  const tmdb = { batman: [...series(100, 20, "Batman"), ...hidden(200, 20), ...series(300, 25, "Batman"), ...hidden(400, 35)] };
+  await withSearch({ tmdb }, async (w) => {
+    const expected = [...series(100, 20, ""), ...series(300, 25, "")].map((item) => item.id);
+    const { ids, pages } = await readPages(w, "batman", undefined, "series");
+    assert.deepEqual(ids, expected);
+    assert.deepEqual(pages.map((page) => page.calls.at(-1)), ["tmdb:batman:1", "tmdb:batman:3", "tmdb:batman:4"], "the next page follows the last one that was read");
+    assert.deepEqual((await readPages(w, "batman", undefined, "series")).ids, expected, "from the cache as well");
+
+    // The saved pages are gone, only their last good copies are left, and TMDB is down.
+    for (const key of [...w.store.keys()]) if (/__catalog-c/.test(key)) w.store.delete(key);
+    w.tmdb.batman = down;
+    assert.deepEqual((await readPages(w, "batman", undefined, "series")).ids, expected, "and from the last good copies");
+  });
+});
+
+test("at most two further pages are asked for, and none when one title is left", async () => {
+  await withSearch({ tmdb: { batman: [...hidden(100, 60), ...series(300, 5, "Batman")] } }, async (w) => {
+    const { ids, calls, status } = await w.search("batman");
+    assert.deepEqual([ids, status], [[], 200]);
+    assert.deepEqual(calls.filter((call) => /^tmdb:batman:/.test(call)), ["tmdb:batman:1", "tmdb:batman:2", "tmdb:batman:3"]);
+  });
+  await withSearch({ tmdb: { batman: [...series(100, 1, "Batman"), ...hidden(200, 39)] } }, async (w) => {
+    const { ids, calls } = await w.search("batman");
+    assert.deepEqual([ids, calls], [[100], ["tmdb:batman:1"]]);
+  });
+});
+
+test("a corrected search also goes past a page with nothing to show", async () => {
+  const corrected = [...series(100, 20, "Batman"), ...series(200, 20, "Unrelated"), ...hidden(300, 20), ...series(400, 5, "Batman")];
+  await withSearch({ tmdb: { Batman: corrected }, cinemeta: { batmn: ["Batman"] } }, async (w) => {
+    const { ids, pages } = await readPages(w, "batmn");
+    assert.deepEqual(ids, [...series(100, 20, ""), ...series(400, 5, "")].map((item) => item.id));
+    assert.deepEqual(pages[1].calls, ["tmdb:Batman:2", "tmdb:Batman:3", "tmdb:Batman:4"], "the correction is read once");
+    assert.ok(pages.every((page) => page.used <= 45));
+  });
 });
 
 test("a request that crashes is logged without the text of the search", async () => {

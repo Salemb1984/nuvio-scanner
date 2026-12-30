@@ -1,0 +1,169 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { HOME, withSeries } from "./helpers/series-world.mjs";
+import { isPrebuiltListFresh } from "../src/shared/kv-schema.mjs";
+import { POINTER, SLOT_A, SLOT_B, json, publishedInA, runScan } from "./helpers/scan-run.mjs";
+
+const NOW = Date.now();
+const isRead = (init) => (init.method || "GET") === "GET";
+const failReading = (keys, answer = () => json({}, 503)) => (url, init, key) => (keys.includes(key) && isRead(init) ? answer() : null);
+// Written only from what the previous snapshot said.
+const DERIVED = /episode_progress|poster_history|mass_drop/;
+
+test("the first run, with no pointer yet, publishes the lists", async () => {
+  const { published, snap, heartbeat, exitCode } = await runScan();
+  assert.ok(published && snap.source === "active");
+  assert.ok(Object.keys(snap.prebuilt.catalogs).length > 2);
+  assert.deepEqual([heartbeat.publishHealthy, heartbeat.servingState, heartbeat.publishBlock, exitCode], [true, "healthy", null, 0]);
+});
+
+test("nothing is written over the snapshot when the pointer or the active slot cannot be read", async () => {
+  const offline = () => { throw new TypeError("fetch failed"); };
+  const cases = [
+    ["pointer_unreadable", [POINTER]], ["pointer_unreadable", [POINTER], () => json({}, 429)], ["pointer_unreadable", [POINTER], () => json({}, 403)], ["pointer_unreadable", [POINTER], offline],
+    ["slot_unreadable", [SLOT_A.prebuiltKey]], ["slot_unreadable", [SLOT_A.posterStateKey]]
+  ];
+  for (const [reason, keys, answer] of cases) {
+    const { published, writes, snap, heartbeat, exitCode, warnings } = await runScan({ kv: publishedInA(NOW), intercept: failReading(keys, answer) });
+    const name = `${reason} ${keys} ${answer}`;
+    assert.ok(!published, name);
+    assert.deepEqual(writes.filter((key) => [SLOT_A, SLOT_B].some((slot) => Object.values(slot).includes(key)) || DERIVED.test(key)), [], name);
+    assert.deepEqual([snap.source, snap.generationId], ["active", "old"], name);
+    assert.deepEqual([heartbeat.publishBlock, heartbeat.publishHealthy, heartbeat.servingState, exitCode], [reason, false, "unknown", 1], name);
+    assert.ok(warnings.some((line) => line.startsWith("::warning::") && line.includes(reason)));
+  }
+});
+
+test("a readable previous slot does not make the unread active one free to overwrite", async () => {
+  const kv = publishedInA(NOW), at = new Date(NOW - 3600000).toISOString();
+  kv.set(POINTER, { ...kv.get(POINTER), previousSlot: "b", previousGenerationId: "older" });
+  kv.set(SLOT_B.prebuiltKey, { ...kv.get(SLOT_A.prebuiltKey), generationId: "older", generatedAt: at });
+  kv.set(SLOT_B.posterStateKey, { ...kv.get(SLOT_A.posterStateKey), generationId: "older", updatedAt: at });
+  const { published, snap } = await runScan({ kv, intercept: failReading([SLOT_A.prebuiltKey]) });
+  assert.ok(!published);
+  assert.equal(snap.generationId, "old");
+});
+
+test("a read outage followed by a half-finished write leaves the old pair readable", async () => {
+  const unreadable = failReading([POINTER]);
+  const { snap } = await runScan({ kv: publishedInA(NOW), intercept: (url, init, key) => unreadable(url, init, key) || (key === SLOT_A.posterStateKey && init.method === "PUT" ? json({}, 403) : null) });
+  assert.ok(snap.consistent, snap.rollbackReason);
+});
+
+test("damaged or outdated documents never stop publishing", async () => {
+  const cases = {
+    "pointer is not JSON": [POINTER, "{oops"],
+    "pointer has no slot": [POINTER, { schema: 1, activeSlot: "z" }],
+    "pointer is too old": [POINTER, { schema: 1, activeSlot: "a", generationId: "old", updatedAt: "2020-01-01T00:00:00Z" }],
+    "active slot is damaged": [SLOT_A.prebuiltKey, "{oops"]
+  };
+  for (const [name, [key, doc]] of Object.entries(cases)) {
+    const { published, snap, heartbeat } = await runScan({ kv: publishedInA(NOW).set(key, doc) });
+    assert.ok(published && snap.source === "active" && snap.generationId !== "old", name);
+    assert.equal(heartbeat.publishHealthy, true, name);
+  }
+});
+
+const isCoreList = (url) => url.hostname === "api.themoviedb.org" && /\/(trending|discover)\//.test(url.pathname);
+const failLists = (matches) => (url) => (isCoreList(url) && matches(url) ? json({}, 403) : null);
+const isTrendingMovies = (url) => url.pathname.endsWith("/trending/movie/week");
+const isTodayList = (url) => url.pathname.endsWith("/discover/tv") && url.searchParams.get("air_date.gte") === url.searchParams.get("air_date.lte") && url.searchParams.has("air_date.gte");
+const TRENDING = "movie:mov-trending", TODAY = "series:tv-today";
+const namesIn = (snap, key) => snap.prebuilt.catalogs[key]?.map((row) => row.name);
+const isNew = (snap) => snap.source === "active" && snap.generationId !== "old";
+
+test("nothing is published when every core list fails", async () => {
+  const offline = failLists(() => true);
+  const withoutDetails = (url) => (/\/3\/(movie|tv)\/\d+$/.test(url.pathname) ? json({}, 403) : null);
+  for (const intercept of [offline, withoutDetails]) {
+    const { published, snap, heartbeat, exitCode } = await runScan({ kv: publishedInA(NOW), intercept });
+    assert.ok(!published);
+    assert.equal(snap.generationId, "old");
+    assert.deepEqual([heartbeat.publishBlock, heartbeat.publishHealthy, heartbeat.catalogsFailed, exitCode], ["core_lists_failed", false, 8, 1]);
+    assert.deepEqual([heartbeat.servingHealthy, heartbeat.servingState], [true, "healthy"], "the snapshot of half an hour ago is still served");
+  }
+  const first = await runScan({ intercept: offline });
+  assert.ok(!first.published);
+  assert.deepEqual([first.heartbeat.servingHealthy, first.heartbeat.servingState], [false, "unavailable"]);
+});
+
+test("one failed list of eight is taken from the previous snapshot, with the time it was fetched", async () => {
+  const { published, snap, heartbeat, exitCode, warnings } = await runScan({ kv: publishedInA(NOW), intercept: failLists(isTrendingMovies) });
+  assert.ok(published && isNew(snap));
+  assert.deepEqual(namesIn(snap, TRENDING), ["Old"]);
+  assert.notDeepEqual(namesIn(snap, "movie:mov-popular"), ["Old"]);
+  const { catalogsFetchedAt, generatedAt } = snap.prebuilt;
+  assert.equal(Date.parse(generatedAt) - Date.parse(catalogsFetchedAt[TRENDING]) >= 30 * 60000, true);
+  assert.equal(catalogsFetchedAt["movie:mov-popular"], generatedAt);
+  assert.deepEqual([heartbeat.catalogsFailed, heartbeat.catalogsCarried, heartbeat.publishHealthy, heartbeat.healthy], [1, 1, false, false]);
+  assert.deepEqual([heartbeat.servingHealthy, heartbeat.servingState], [true, "degraded"]);
+  assert.equal(exitCode, 0, "published, so the run itself passes, with a warning");
+  assert.ok(warnings.some((line) => line.startsWith("::warning::") && line.includes(TRENDING)));
+});
+
+test("a list is carried for 90 minutes from its last fetch, however often it was published since", async () => {
+  const fetched = (minutes) => ({ catalogsFetchedAt: { [TRENDING]: new Date(NOW - minutes * 60000).toISOString() } });
+  for (const [minutes, isCarried] of [[80, true], [95, false]]) {
+    const { published, snap, heartbeat } = await runScan({ kv: publishedInA(NOW, fetched(minutes)), intercept: failLists(isTrendingMovies) });
+    assert.ok(published);
+    assert.equal(TRENDING in snap.prebuilt.catalogs, isCarried, `${minutes} minutes`);
+    assert.deepEqual([heartbeat.catalogsFailed, heartbeat.catalogsCarried, heartbeat.publishHealthy], [1, isCarried ? 1 : 0, false]);
+  }
+});
+
+test("a list whose details mostly fail counts as failed, and one that TMDB answers with nothing does not", async () => {
+  const noneListed = await runScan({ kv: publishedInA(NOW), intercept: (url) => (isTrendingMovies(url) && isCoreList(url) ? json({ results: [] }) : null) });
+  assert.ok(!(TRENDING in noneListed.snap.prebuilt.catalogs));
+  assert.deepEqual([noneListed.heartbeat.catalogsFailed, noneListed.heartbeat.publishHealthy], [0, true]);
+
+  const ids = [300001, 300002, 300003];
+  const listed = json.bind(null, { results: ids.map((id) => ({ id, title: "New " + id, poster_path: "/p.jpg", original_language: "en", genre_ids: [18] })) });
+  for (const [broken, expected] of [[ids.slice(0, 2), ["Old"]], [ids.slice(0, 1), ["Film 300002", "Film 300003"]]]) {
+    const { snap, heartbeat } = await runScan({ kv: publishedInA(NOW), intercept: (url) => {
+      if (isTrendingMovies(url)) return listed();
+      return broken.some((id) => url.pathname.endsWith("/movie/" + id)) ? json({}, 403) : null;
+    } });
+    assert.deepEqual(namesIn(snap, TRENDING), expected);
+    assert.equal(heartbeat.catalogsFailed, expected[0] === "Old" ? 1 : 0);
+  }
+});
+
+test("yesterday's Today list is not carried past midnight, and other lists lose yesterday's badges", async () => {
+  const midnight = Date.parse(new Date(NOW + 3 * 3600000).toISOString().slice(0, 10) + "T21:00:00Z"); // in Riyadh
+  const kv = (now) => {
+    const map = publishedInA(now, { ageMs: 20 * 60000 }), rows = map.get(SLOT_A.prebuiltKey).catalogs["series:tv-trending"];
+    Object.assign(rows[0], { label: "اليوم ح5", color: "0284c7" });
+    rows.push({ ...rows[0], id: "tt-early", label: "حلقة 6 مبكرة", color: "f43f5e" });
+    return map;
+  };
+  const intercept = failLists((url) => isTodayList(url) || url.pathname.endsWith("/trending/tv/week"));
+  const before = await runScan({ kv: kv(midnight - 60000), now: midnight - 60000, intercept });
+  assert.deepEqual(namesIn(before.snap, TODAY), ["Old"]);
+  assert.deepEqual(before.snap.prebuilt.catalogs["series:tv-trending"].map((row) => row.label), ["اليوم ح5", undefined], "no lock confirms the early one any more");
+
+  const after = await runScan({ kv: kv(midnight + 60000), now: midnight + 60000, intercept });
+  assert.ok(after.published);
+  assert.ok(!(TODAY in after.snap.prebuilt.catalogs));
+  assert.deepEqual(after.snap.prebuilt.catalogs["series:tv-trending"].map((row) => row.label), ["جديد ح5", undefined]);
+  assert.equal(after.heartbeat.catalogsFailed, 2);
+  assert.equal(after.heartbeat.catalogsCarried, 1);
+});
+
+test("a snapshot from before the fetch times were kept is still served and carried", () => {
+  const at = (minutes) => new Date(NOW - minutes * 60000).toISOString();
+  assert.ok(isPrebuiltListFresh({ generatedAt: at(80) }, TRENDING, NOW));
+  assert.ok(!isPrebuiltListFresh({ generatedAt: at(95) }, TRENDING, NOW));
+  assert.ok(!isPrebuiltListFresh({ generatedAt: at(5), catalogsFetchedAt: { [TRENDING]: at(95) } }, TRENDING, NOW));
+  assert.ok(isPrebuiltListFresh({ generatedAt: at(5), catalogsFetchedAt: { [TRENDING]: at(95) } }, TODAY, NOW));
+});
+
+test("the server builds a carried list itself once it is too old", async () => {
+  await withSeries(async (w) => {
+    w.air(1, [5]);
+    const catalogsFetchedAt = { "series:tv-trending": new Date(w.now - 70 * 60000).toISOString() };
+    w.publish("a", "g1", { label: "جديد ح5", ep: 5, catalogsFetchedAt });
+    assert.equal((await w.get(HOME)).headers.get("X-Nuvio-Source"), "prebuilt-kv");
+    w.advance(25 * 60000);
+    assert.notEqual((await w.get(HOME)).headers.get("X-Nuvio-Source"), "prebuilt-kv");
+  });
+});

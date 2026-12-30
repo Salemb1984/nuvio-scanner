@@ -50,6 +50,12 @@ export function validateAwardsDoc(doc) {
   return true;
 }
 
+// A list can be older than its bundle: one that TMDB did not answer for is copied from the previous
+// bundle, and catalogsFetchedAt says when it was last fetched.
+export function isPrebuiltListFresh(bundle, key, nowMs = Date.now()) {
+  return nowMs - Date.parse(bundle?.catalogsFetchedAt?.[key] ?? bundle?.generatedAt) <= PREBUILT_MAX_AGE_MS;
+}
+
 export function validatePrebuiltBundle(doc, expectedDay, nowMs = Date.now(), { midnightGraceMs = 3600000 } = {}) {
   if (!isPlainObject(doc) || doc.schema !== 1 || !isPlainObject(doc.catalogs) || typeof doc.generatedAt !== "string") return false;
   const ts = Date.parse(doc.generatedAt);

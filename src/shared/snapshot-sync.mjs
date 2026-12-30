@@ -85,8 +85,10 @@ export function selectRecoverySafeNextSlot(consistentSnap) {
   };
 }
 
-export function classifyServingHealth(consistentSnap, { publishedThisRun = false, nowMs = Date.now(), staleAgeMs = DEFAULT_SERVING_STALE_MS } = {}) {
-  if (publishedThisRun) return { servingHealthy: true, servingState: "healthy", ageMs: 0 };
+export function classifyServingHealth(consistentSnap, { publishedThisRun = false, isPartial = false, isUnreadable = false, nowMs = Date.now(), staleAgeMs = DEFAULT_SERVING_STALE_MS } = {}) {
+  if (publishedThisRun) return { servingHealthy: true, servingState: isPartial ? "degraded" : "healthy", ageMs: 0 };
+  // The server may be serving it all the same: this run just cannot tell.
+  if (isUnreadable) return { servingHealthy: false, servingState: "unknown", ageMs: null };
   if (!consistentSnap || !consistentSnap.consistent || !consistentSnap.prebuilt) {
     return { servingHealthy: false, servingState: "unavailable", ageMs: null };
   }
