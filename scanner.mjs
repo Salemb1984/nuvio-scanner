@@ -2397,7 +2397,9 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   }
   stats.catalogsFailed = failedKeys.length;
   stats.catalogsCarried = carriedKeys.length;
-  if (failedKeys.length === coreDefs.length) _lastPosterStateSync.publishBlock ||= "core_lists_failed";
+  // TMDB may answer for one list with nothing, but not for all that it answered for.
+  const isNoneBuilt = !coreDefs.some(({ key }) => catalogs[key]?.length && !carriedKeys.includes(key));
+  if (isNoneBuilt) _lastPosterStateSync.publishBlock ||= failedKeys.length === coreDefs.length ? "core_lists_failed" : "core_lists_empty";
   else if (failedKeys.length) console.warn(`::warning::TMDB did not answer for ${failedKeys.join(", ")}. Taken from the previous snapshot: ${carriedKeys.join(", ") || "none"}.`);
 
   return {

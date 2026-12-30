@@ -87,6 +87,19 @@ test("nothing is published when every core list fails", async () => {
   assert.deepEqual([first.heartbeat.servingHealthy, first.heartbeat.servingState], [false, "unavailable"]);
 });
 
+test("nothing is published when no core list has a title, even if TMDB answered", async () => {
+  const isList = (url) => url.hostname === "api.themoviedb.org" && /\/(trending|discover)\//.test(url.pathname);
+  const cases = {
+    "all empty": () => json({ results: [] }),
+    "one failed, seven empty": (url) => (url.pathname.endsWith("/trending/tv/week") ? json({}, 403) : json({ results: [] }))
+  };
+  for (const [name, answer] of Object.entries(cases)) {
+    const { published, snap, heartbeat, exitCode } = await runScan({ kv: publishedInA(NOW), intercept: (url) => (isList(url) ? answer(url) : null) });
+    assert.ok(!published && snap.generationId === "old", name);
+    assert.deepEqual([heartbeat.publishBlock, heartbeat.publishHealthy, exitCode], ["core_lists_empty", false, 1], name);
+  }
+});
+
 test("one failed list of eight is taken from the previous snapshot, with the time it was fetched", async () => {
   const { published, snap, heartbeat, exitCode, warnings } = await runScan({ kv: publishedInA(NOW), intercept: failLists(isTrendingMovies) });
   assert.ok(published && isNew(snap));
