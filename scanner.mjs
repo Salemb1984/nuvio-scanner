@@ -1,4 +1,4 @@
-import { POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, POSTER_STATE_SCHEMA_VERSION, POSTER_STATE_TTL_SEC, getSnapshotSlotKeys, buildGenerationId, detectConfirmedRangeSplit, evaluateMassDropTransition, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, reconcileSeriesPosterState, appendPosterHistoryEvent, prunePosterHistoryEntries, prunePosterStateEntries } from "./src/shared/poster-state.mjs";
+import { POSTER_HISTORY_KV_KEY, SNAPSHOT_POINTER_KV_KEY, MASS_DROP_GUARD_KV_KEY, POSTER_STATE_SCHEMA_VERSION, POSTER_STATE_TTL_SEC, getSnapshotSlotKeys, buildGenerationId, detectConfirmedRangeSplit, evaluateMassDropTransition, deriveTimeAwareEpisodePresentation, getExpectedSeasonEpisodeCount, resolveTodayAnchorAndFloor, buildValidatedSeriesBadge, reconcileSeriesPosterState, appendPosterHistoryEvent, prunePosterHistoryEntries, prunePosterStateEntries } from "./src/shared/poster-state.mjs";
 import { EPISODE_PROGRESS_KV_KEY, EPISODE_PROGRESS_TTL_SEC, PUBLISH_HEALTH_KV_KEY, resolveConsistentSnapshotFromKv, selectRecoverySafeNextSlot, classifyServingHealth, extractLongTermEpisodeProgress, hasEpisodeProgressChanged, mergeEpisodeProgressIntoPosterEntries, updatePublishHealthDoc } from "./src/shared/snapshot-sync.mjs";
 import { shouldSkipBackupScheduledRun } from "./src/shared/cron-guard.mjs";
 import { pathToFileURL } from "node:url";
@@ -43,7 +43,8 @@ import {
 import {
   validateMovieLock,
   validateSeriesLock,
-  validateAwardsDoc
+  validateAwardsDoc,
+  isPrebuiltListFresh
 } from "./src/shared/kv-schema.mjs";
 import {
   fetchCinemetaSeriesVideos,
@@ -258,6 +259,8 @@ const stats = {
   prebuiltItems: 0,
   prebuiltWritten: false,
   publishBlock: null,
+  catalogsFailed: 0,
+  catalogsCarried: 0,
   moviesSkippedMetadata: 0,
   moviesDeferred: 0,
   moviesPending: 0,
@@ -2120,6 +2123,17 @@ async function syncAwardsToKv(now) {
   return toSets(existing?.oscarIds, existing?.otherAwardIds);
 }
 
+// A row of the previous snapshot, without what only its own run knew: an early release has no lock
+// that confirms it any more, and "اليوم" may have been yesterday.
+function refreshCarriedRow(row, fromDay, todayStr) {
+  const plain = { ...row, label: undefined, color: undefined, secondaryLabel: undefined, stateHash: undefined };
+  if (row.color === "f43f5e") return plain;
+  if (!row.label || fromDay === todayStr) return row;
+  const rolled = deriveTimeAwareEpisodePresentation({ label: row.label, color: row.color, airDate: fromDay, isFullSeason: row.label === "الموسم كامل" }, todayStr);
+  if (rolled.expired) return plain;
+  return rolled.timeShifted ? { ...row, label: rolled.entry.label, color: rolled.entry.color, stateHash: rolled.entry.stateHash } : row;
+}
+
 let _lastPosterStateSync = null;
 async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, awardsDb, now, todayStr) {
   const past45Days = releaseDay(now.getTime() - 45 * 86400000);
@@ -2340,13 +2354,14 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
     }
   ];
 
+  const failedKeys = [], catalogsFetchedAt = {};
   const fetchedLists = await mapWithConcurrency(coreDefs, 4, async (def) => ({
     def,
     data: await fetchJsonSafe(def.url)
   }));
 
   for (const { def, data } of fetchedLists) {
-    if (!Array.isArray(data?.results)) continue;
+    if (!Array.isArray(data?.results)) { failedKeys.push(def.key); continue; }
     const tvEx = def.isToday ? EXCLUDED_TODAY_TV_GENRES : EXCLUDED_TV_GENRES;
     const filtered = data.results.filter((item) => {
       if (!item?.id || !item.poster_path) return false;
@@ -2359,12 +2374,31 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
     });
 
     let rows = (await mapWithConcurrency(filtered, 6, (it) => buildItemRow(def.type, it, Boolean(def.isToday), false))).filter(Boolean);
+    const unanswered = filtered.filter((item) => !detailsCache.get(`${def.type}:${item.id}`)?.id).length;
+    if (unanswered * 2 > filtered.length) { failedKeys.push(def.key); continue; }
     if (def.isToday) {
       rows.sort((a, b) => (a._todayRank || 0) - (b._todayRank || 0));
       rows = rows.map(({ _todayRank, ...clean }) => clean);
     }
-    if (rows.length > 0) catalogs[def.key] = rows;
+    if (rows.length > 0) { catalogs[def.key] = rows; catalogsFetchedAt[def.key] = now.toISOString(); }
   }
+
+  // 3. Lists that TMDB did not answer for come from the previous snapshot, while they are recent.
+  const carriedKeys = failedKeys.filter((key) => {
+    const previous = consistentSnap.prebuilt, rows = previous?.catalogs?.[key];
+    if (!Array.isArray(rows) || !rows.length || !isPrebuiltListFresh(previous, key, now.getTime())) return false;
+    return key !== "series:tv-today" || previous.day === todayStr;
+  });
+  const builtRows = new Map(Object.values(catalogs).flat().map((row) => [row.id, row]));
+  for (const key of carriedKeys) {
+    const previous = consistentSnap.prebuilt;
+    catalogs[key] = previous.catalogs[key].map((row) => builtRows.get(row.id) || refreshCarriedRow(row, previous.day, todayStr));
+    catalogsFetchedAt[key] = previous.catalogsFetchedAt?.[key] || previous.generatedAt;
+  }
+  stats.catalogsFailed = failedKeys.length;
+  stats.catalogsCarried = carriedKeys.length;
+  if (failedKeys.length === coreDefs.length) _lastPosterStateSync.publishBlock ||= "core_lists_failed";
+  else if (failedKeys.length) console.warn(`::warning::TMDB did not answer for ${failedKeys.join(", ")}. Taken from the previous snapshot: ${carriedKeys.join(", ") || "none"}.`);
 
   return {
     schema: 1,
@@ -2372,6 +2406,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
     day: todayStr,
     generationId: _lastPosterStateSync?.generationId || buildGenerationId(now),
     generatedAt: now.toISOString(),
+    catalogsFetchedAt,
     catalogs
   };
 }
@@ -2597,13 +2632,13 @@ async function main() {
   stats.durationSec = Math.round((Date.now() - startMs) / 1000);
 
   const scannerHealthy = aioAvailable && !stats.processingErrors && !stats.scanCutShort && !stats.moviesDeferred && !stats.seriesDeferred && !stats.aioErrors && !stats.discoveryFailures && !stats.scheduleReadErrors && !stats.scheduleWriteErrors;
-  const publishHealthy = Boolean(stats.prebuiltWritten) && !(stats.partialWriteFailures > 0) && !(stats.pointerWriteFailures > 0);
-  const servingEval = classifyServingHealth(_lastPosterStateSync?.consistentSnap, { publishedThisRun: Boolean(stats.prebuiltWritten), isUnreadable: /_unreadable$/.test(stats.publishBlock || ""), nowMs: Date.now() });
+  const publishHealthy = Boolean(stats.prebuiltWritten) && !stats.catalogsFailed && !(stats.partialWriteFailures > 0) && !(stats.pointerWriteFailures > 0);
+  const servingEval = classifyServingHealth(_lastPosterStateSync?.consistentSnap, { publishedThisRun: Boolean(stats.prebuiltWritten), isPartial: stats.catalogsFailed > 0, isUnreadable: /_unreadable$/.test(stats.publishBlock || ""), nowMs: Date.now() });
   const servingHealthy = servingEval.servingHealthy;
   const servingState = servingEval.servingState;
   const healthy = scannerHealthy && publishHealthy;
 
-  if (!(await kvPutJson(LOCK_NAMESPACE + ":scanner:heartbeat", { ...stats, healthy, scannerHealthy, publishHealthy, servingHealthy, servingState, ...(aioAvailable ? {} : { error: "AIO_MANIFEST_UNREACHABLE" }) })) || stats.processingErrors || !aioAvailable || (!publishHealthy && !stats.massDropRejections)) {
+  if (!(await kvPutJson(LOCK_NAMESPACE + ":scanner:heartbeat", { ...stats, healthy, scannerHealthy, publishHealthy, servingHealthy, servingState, ...(aioAvailable ? {} : { error: "AIO_MANIFEST_UNREACHABLE" }) })) || stats.processingErrors || !aioAvailable || (!stats.prebuiltWritten && !stats.massDropRejections)) {
     process.exitCode = 1;
   }
 

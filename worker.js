@@ -60,7 +60,8 @@ import {
 import {
   validateMovieLock,
   validateSeriesLock,
-  validateAwardsDoc
+  validateAwardsDoc,
+  isPrebuiltListFresh
 } from "./src/shared/kv-schema.mjs";
 
 import {
@@ -1670,7 +1671,7 @@ const nuvioOriginal = {
         const prebuiltBundle = catalogSnap?.prebuilt || null;
         const prebuiltKey = `${mediaType}:${catalogId}`;
         const prebuiltRows = prebuiltBundle?.catalogs?.[prebuiltKey];
-        if (Array.isArray(prebuiltRows) && (prebuiltRows.length > 0 || isEarlyCatalog)) {
+        if (Array.isArray(prebuiltRows) && (prebuiltRows.length > 0 || isEarlyCatalog) && isPrebuiltListFresh(prebuiltBundle, prebuiltKey)) {
           recordTelemetry("catalogPrebuiltHits");
           let metas = prebuiltRows.map((row) => renderPrebuiltMeta(row, workerOrigin, env, prebuiltBundle?.day || null, catalogTodayStr));
         if (catalogId === "tv-today" && prebuiltBundle?.day && prebuiltBundle.day !== catalogTodayStr) {
