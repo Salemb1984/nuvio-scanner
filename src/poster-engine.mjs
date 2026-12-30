@@ -50,7 +50,7 @@ async function serveArt(url, env, ctx) {
   if (env.POSTER_MODE === "plain") return fallback("plain");
   const art = badge(safeDecode(m[3]), m[2]);
   if (!art) { warnOnce("svg-badge-unsupported"); return fallback("badge"); }
-  const key = new Request(url.origin + url.pathname + "?render=art-" + POSTER_ART_VERSION);
+  const key = new Request(url.origin + url.pathname + "?render=art-" + artVersion(m[3]));
   try {
     const hit = await caches.default.match(key);
     if (hit) { recordTelemetry("svgServed"); return hit; }
@@ -81,12 +81,16 @@ WORDS["-"]=[360,-324,-224,"M22 -324h316v100H22Z"];
 // The words of a badge from left to right, as the glyphs that draw them. "جديد ح15-16" is drawn with a
 // dot before the episodes; the label itself, and so every address and fingerprint, stays without it.
 const DOT_OPACITY=.6;
+// Part of the key of every drawn poster. Those with a range like "ح1-7" have a drawing of their own
+// ("r"), so a change to it leaves the others in place. Raising POSTER_ART_VERSION redraws them all.
+const artVersion=label=>POSTER_ART_VERSION+(/\d-\d/.test(safeDecode(label))?"r":"");
 function layOut(text){
   const words=text.split(" "),parts=[];
   words.forEach((word,i)=>{
     if(i&&/^ح\d/.test(word)&&words[i-1]!=="•"&&words[i-1]!=="و")parts.unshift({glyphs:["•"],opacity:DOT_OPACITY});
-    const isNumber=/^ح?\d{1,5}(-\d{1,5})?$/.test(word);
-    parts.unshift({glyphs:isNumber?[...word.replace(/^ح/,"")+(word.startsWith("ح")?"ح":"")]:[word],opacity:1});
+    // Read from the right: "ح15-16" is ح, then 15, then 16, with the digits of each number in place.
+    const [,prefix,from,to]=/^(ح?)(\d{1,5})(?:-(\d{1,5}))?$/.exec(word)||[];
+    parts.unshift({glyphs:from?[...(to?to+"-":"")+from+prefix]:[word],opacity:1});
   });
   return parts;
 }
@@ -234,7 +238,7 @@ async function kPhoto(url,env,ctx){
   if(env.POSTER_MODE==="plain"||env.IPAD_POSTERS==="plain")return fallback("plain");
   const label=kLabel(safeDecode(m[3]));
   if(!label){warnOnce("jpeg-badge-unsupported");return fallback("label");}
-  const key=new Request(url.origin+url.pathname+"?render=art-"+POSTER_ART_VERSION+"-"+size);
+  const key=new Request(url.origin+url.pathname+"?render=art-"+artVersion(m[3])+"-"+size);
   try{
     const hit=await caches.default.match(key);
     if(hit?.status===200&&hit.headers.get("X-Nuvio-Poster")==="jpeg"&&hit.headers.get("Content-Type")==="image/jpeg"){
@@ -272,7 +276,7 @@ async function kPhoto(url,env,ctx){
 const LIVE_POSTER_MAX_AGE_SEC = 600;
 async function serveLivePoster(request, posterUrl, { mode, origin, env, ctx, isDegraded = false }) {
   const target = new URL(kURL(posterUrl, mode, origin, env));
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(POSTER_ART_VERSION + "|" + target.hostname + target.pathname));
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(artVersion(posterUrl) + "|" + target.hostname + target.pathname));
   const tag = '"' + [...new Uint8Array(digest).subarray(0, 8)].map((b) => b.toString(16).padStart(2, "0")).join("") + '"';
   const headers = {
     "Cache-Control": `public, max-age=${isDegraded ? 60 : LIVE_POSTER_MAX_AGE_SEC}`,
@@ -889,6 +893,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 */
 
 export {
+  artVersion,
   WORDS,
   KUFIMASKS,
   KART,
