@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.5.7 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.5.8 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -552,6 +552,7 @@ function rehydrateCachedStaticItem(cachedItemMeta, { isMovie, tmdbId, catalogSna
   }
   if (isTodayCatalog && !isTodayCatalogLabel(effLabel, effColor)) return { dropFromToday: true, revalidated: true };
   if (isComingDateDue(effSecondary, catalogTodayStr)) effSecondary = null;
+  if (isComingDateDue(effLabel, catalogTodayStr)) { effLabel = null; effColor = null; effHash = null; }
   const posterUrl = sm.posterPath ? (effLabel ? buildCinematicTopBanner(workerOrigin, env, "https://image.tmdb.org/t/p/w500" + sm.posterPath, effLabel, effColor, effSecondary, effHash) : ("https://image.tmdb.org/t/p/w500" + sm.posterPath)) : null;
   // Prefer the published central hash, so the check compares two independent values.
   const centralNow = isMovie ? null : catalogSnap?.posterState?.entries?.[String(tmdbId)];
@@ -2380,9 +2381,10 @@ function readPosterStateBundle(env, cache, ctx = null) {
   return readPosterStateFromSnapshot(env, cache, ctx, () => { telemetry.snapshotFallbackCount += 1; });
 }
 
+// Only from a list that Home would still show, so that the poster and Home have the same badge.
 function findPrebuiltRow(prebuilt, mediaType, contentId) {
-  for (const rows of Object.values(prebuilt?.catalogs || {})) {
-    const row = Array.isArray(rows) ? rows.find((r) => r?.type === mediaType && r.id === contentId) : null;
+  for (const [key, rows] of Object.entries(prebuilt?.catalogs || {})) {
+    const row = Array.isArray(rows) && isPrebuiltListFresh(prebuilt, key) ? rows.find((r) => r?.type === mediaType && r.id === contentId) : null;
     if (row) return row;
   }
   return null;
@@ -2391,7 +2393,8 @@ function findPrebuiltRow(prebuilt, mediaType, contentId) {
 function renderPrebuiltMeta(row, workerOrigin, env, bundleDay = null, todayStr = null) {
   let effLabel = row.label, effColor = row.color, effHash = row.stateHash || { id: row.id };
   const secondaryLabel = isComingDateDue(row.secondaryLabel, todayStr) ? null : row.secondaryLabel;
-  if (bundleDay && todayStr && bundleDay !== todayStr && row.label) {
+  if (isComingDateDue(row.label, todayStr)) { effLabel = null; effColor = null; effHash = { id: row.id }; }
+  if (bundleDay && todayStr && bundleDay !== todayStr && effLabel) {
     const rolled = deriveTimeAwareEpisodePresentation({ label: row.label, color: row.color, airDate: row.airDate || bundleDay, rangeStart: row.rangeStart, rangeEnd: row.rangeEnd, lastVerifiedEp: row.lastVerifiedEp, season: row.season, isFullSeason: row.label === "الموسم كامل" }, todayStr);
     if (rolled.expired) { effLabel = null; effColor = null; effHash = { id: row.id }; }
     else if (rolled.timeShifted && rolled.entry) { effLabel = rolled.entry.label; effColor = rolled.entry.color; effHash = rolled.entry.stateHash || effHash; }

@@ -1,5 +1,6 @@
 import { LOCK_NAMESPACE, PREBUILT_KV_KEY } from "./constants.mjs";
 import { daysBetweenIsoDates, extractIsoDate } from "./cinemeta-client.mjs";
+import { isComingDateDue, releaseDay } from "./calendar.mjs";
 
 export const POSTER_STATE_KV_KEY = `${LOCK_NAMESPACE}:poster_state:v1`;
 export const POSTER_HISTORY_KV_KEY = `${LOCK_NAMESPACE}:poster_history:v1`;
@@ -297,6 +298,17 @@ export function deriveTimeAwareEpisodePresentation(entry, todayStr, { newBadgeWi
   if (!entry || typeof entry !== "object" || !entry.label) {
     return { expired: true, timeShifted: false, entry: null };
   }
+  // An entry can be days old: its series left the lists, or its source did not answer since.
+  const verifiedAt = getEntryFreshnessTs(entry);
+  const writtenDay = Number.isFinite(verifiedAt) ? releaseDay(verifiedAt) : null;
+  if (isComingDateDue(entry.label, todayStr, writtenDay)) return { expired: true, timeShifted: true, entry: null };
+  if (isComingDateDue(entry.secondaryLabel, todayStr, writtenDay)) {
+    const updated = { ...entry, secondaryLabel: null, stateHash: null };
+    updated.stateHash = computePosterFingerprint(updated);
+    if (updated.posterPresentation) updated.posterPresentation = { ...updated.posterPresentation, secondaryLabel: null };
+    return { expired: false, timeShifted: true, entry: updated };
+  }
+
   const airDate = entry.airDate || entry.episodeProgress?.airDate || entry.highestVerifiedAirDate || null;
   if (!todayStr || !airDate) return { expired: false, timeShifted: false, entry };
 
@@ -600,9 +612,9 @@ export function evaluateUnifiedPosterDecision(
         ? prev
         : { ...prev, rangeStart: prevRangeStart, rangeEnd: prevRangeEnd, lastVerifiedEp: prevHighestEp, airDate: prevAirDate };
 
-      const derived = hasActivePrevLabel && (isEpisodeBadge(prevMeta.kind) || prev.isFullSeason)
-        ? deriveTimeAwareEpisodePresentation(restoreBase, todayStr)
-        : (hasActivePrevLabel ? { expired: false, timeShifted: false, entry: prev } : { expired: true, timeShifted: false, entry: null });
+      const derived = hasActivePrevLabel
+        ? deriveTimeAwareEpisodePresentation(isEpisodeBadge(prevMeta.kind) || prev.isFullSeason ? restoreBase : prev, todayStr)
+        : { expired: true, timeShifted: false, entry: null };
 
       if (!derived.expired && derived.entry) {
         const preserved = attachStructuredSections({
