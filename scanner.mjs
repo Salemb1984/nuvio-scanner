@@ -2128,7 +2128,7 @@ async function syncAwardsToKv(now) {
 // that confirms it any more, and "اليوم" may have been yesterday.
 function refreshCarriedRow(row, fromDay, todayStr) {
   const plain = { ...row, label: undefined, color: undefined, secondaryLabel: undefined, stateHash: undefined };
-  if (row.color === "f43f5e") return plain;
+  if (row.color === "f43f5e" || isComingDateDue(row.label, todayStr)) return plain;
   if (isComingDateDue(row.secondaryLabel, todayStr)) row = { ...row, secondaryLabel: undefined, stateHash: undefined };
   if (!row.label || fromDay === todayStr) return row;
   const rolled = deriveTimeAwareEpisodePresentation({ label: row.label, color: row.color, airDate: fromDay, isFullSeason: row.label === "الموسم كامل" }, todayStr);

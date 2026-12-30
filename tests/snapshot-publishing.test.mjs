@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DAY, HOME, TT, riyadhDay, withSeries } from "./helpers/series-world.mjs";
-import { formatArabicDayMonth } from "../src/shared/calendar.mjs";
+import { formatArabicDayMonth, isComingDateDue } from "../src/shared/calendar.mjs";
 import { kUnpack } from "../src/poster-engine.mjs";
 import { isPrebuiltListFresh } from "../src/shared/kv-schema.mjs";
 import { CORE_LISTS, POINTER, SLOT_A, SLOT_B, json, publishedInA, runScan } from "./helpers/scan-run.mjs";
@@ -210,30 +210,50 @@ test("a poster asked for before Home does not take its badge from a list that Ho
   }
 });
 
+test("a coming date is due on its own day only, with or without the year", () => {
+  for (const label of ["قادم 31 ديسمبر", "قريباً 31 ديسمبر", "قريباً 31 ديسمبر 2026", "موسم 2 قريباً 31 ديسمبر"]) {
+    assert.ok(isComingDateDue(label, "2026-12-31"), label);
+    assert.ok(!isComingDateDue(label, "2026-12-30"), label);
+  }
+  assert.ok(isComingDateDue("قريباً 1 يناير 2027", "2027-01-01"), "written in the year before");
+  for (const label of ["قريباً 31 ديسمبر 2027", "قريباً 1 ديسمبر", "قريباً", "مستمر", "", null, undefined]) assert.ok(!isComingDateDue(label, "2026-12-31"), String(label));
+  assert.ok(!isComingDateDue("قريباً 11 يناير", "2027-01-01"));
+});
+
 test("a carried title loses its coming date on that day", async () => {
   const now = Date.parse("2026-12-29T21:01:00Z"), key = "series:tv-trending"; // 00:01 on 30 December in Riyadh
-  for (const [secondaryLabel, shown] of [["قادم 30 ديسمبر", undefined], ["قادم 31 ديسمبر", "قادم 31 ديسمبر"]]) {
+  const cases = [
+    [["مستمر", "قادم 30 ديسمبر"], ["مستمر", undefined]], [["مستمر", "قادم 31 ديسمبر"], ["مستمر", "قادم 31 ديسمبر"]],
+    [["موسم 2 قريباً 30 ديسمبر"], [undefined, undefined]], [["موسم 2 قريباً 31 ديسمبر"], ["موسم 2 قريباً 31 ديسمبر", undefined]]
+  ];
+  for (const [[label, secondaryLabel], shown] of cases) {
     const kv = publishedInA(now, { ageMs: 20 * 60000 });
-    Object.assign(kv.get(SLOT_A.prebuiltKey).catalogs[key][0], { label: "مستمر", secondaryLabel, color: "ad1681" });
+    Object.assign(kv.get(SLOT_A.prebuiltKey).catalogs[key][0], { label, secondaryLabel, color: "ad1681" });
     const { snap, heartbeat } = await runScan({ kv, now, intercept: (url) => (url.pathname.endsWith("/trending/tv/week") ? json({}, 403) : null) });
     assert.equal(heartbeat.catalogsCarried, 1);
     const row = snap.prebuilt.catalogs[key][0];
-    assert.deepEqual([row.label, row.secondaryLabel], ["مستمر", shown]);
+    assert.deepEqual([row.label, row.secondaryLabel], shown);
   }
 });
 
 test("the server drops a coming date at midnight, before the next scan", async () => {
-  await withSeries(async (w) => {
-    w.advance(Date.parse(`${riyadhDay(w.now)}T20:50:00Z`) - w.now); // 23:50 in Riyadh
-    const secondaryLabel = `قادم ${formatArabicDayMonth(riyadhDay(w.now + DAY))}`;
-    w.row = { secondaryLabel };
-    w.air(1, [5]);
-    w.publish("a", "g1", { label: "مستمر", ep: 5, color: "ad1681" });
-    const before = (await w.get(HOME)).item;
-    assert.equal(before.description.split(" • ")[1], secondaryLabel);
-    w.advance(20 * 60000);
-    const after = (await w.get(HOME)).item;
-    assert.ok(after.description.startsWith("مستمر") && !after.description.includes("قادم"));
-    assert.equal(kUnpack(new URL(after.poster).pathname)[3], encodeURIComponent("مستمر"));
-  });
+  // Home from the snapshot, and a list that the server builds itself from titles it saved before midnight.
+  for (const catalogs of [["tv-trending"], ["tv-early"]]) for (const isPremiere of [false, true]) {
+    await withSeries(async (w) => {
+      w.advance(Date.parse(`${riyadhDay(w.now)}T20:58:00Z`) - w.now); // 23:58 in Riyadh
+      const date = formatArabicDayMonth(riyadhDay(w.now + DAY));
+      const label = isPremiere ? `موسم 2 قريباً ${date}` : "مستمر", secondaryLabel = isPremiere ? undefined : `قادم ${date}`;
+      w.row = { secondaryLabel };
+      w.air(1, [5], riyadhDay(w.now - 20 * DAY));
+      w.details = { next_episode_to_air: { season_number: isPremiere ? 2 : 1, episode_number: isPremiere ? 1 : 6, air_date: riyadhDay(w.now + DAY) } };
+      w.publish("a", "g1", { label, ep: 5, airDate: riyadhDay(w.now - 20 * DAY), color: isPremiere ? "4f46e5" : "ad1681", catalogs });
+      const name = `${catalogs} ${label}`;
+      const before = (await w.get(HOME)).item;
+      assert.ok(before.description.startsWith([label, secondaryLabel].filter(Boolean).join(" • ")), `${name}: ${before.description}`);
+      w.advance(4 * 60000);
+      const { item: after } = await w.get(HOME);
+      assert.ok(!after.description.includes(date), `${name}: ${after.description}`);
+      assert.ok(!decodeURIComponent(kUnpack(new URL(after.poster).pathname)?.[3] || after.poster).includes(date), name);
+    });
+  }
 });

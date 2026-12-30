@@ -552,6 +552,7 @@ function rehydrateCachedStaticItem(cachedItemMeta, { isMovie, tmdbId, catalogSna
   }
   if (isTodayCatalog && !isTodayCatalogLabel(effLabel, effColor)) return { dropFromToday: true, revalidated: true };
   if (isComingDateDue(effSecondary, catalogTodayStr)) effSecondary = null;
+  if (isComingDateDue(effLabel, catalogTodayStr)) { effLabel = null; effColor = null; effHash = null; }
   const posterUrl = sm.posterPath ? (effLabel ? buildCinematicTopBanner(workerOrigin, env, "https://image.tmdb.org/t/p/w500" + sm.posterPath, effLabel, effColor, effSecondary, effHash) : ("https://image.tmdb.org/t/p/w500" + sm.posterPath)) : null;
   // Prefer the published central hash, so the check compares two independent values.
   const centralNow = isMovie ? null : catalogSnap?.posterState?.entries?.[String(tmdbId)];
@@ -2392,7 +2393,8 @@ function findPrebuiltRow(prebuilt, mediaType, contentId) {
 function renderPrebuiltMeta(row, workerOrigin, env, bundleDay = null, todayStr = null) {
   let effLabel = row.label, effColor = row.color, effHash = row.stateHash || { id: row.id };
   const secondaryLabel = isComingDateDue(row.secondaryLabel, todayStr) ? null : row.secondaryLabel;
-  if (bundleDay && todayStr && bundleDay !== todayStr && row.label) {
+  if (isComingDateDue(row.label, todayStr)) { effLabel = null; effColor = null; effHash = { id: row.id }; }
+  if (bundleDay && todayStr && bundleDay !== todayStr && effLabel) {
     const rolled = deriveTimeAwareEpisodePresentation({ label: row.label, color: row.color, airDate: row.airDate || bundleDay, rangeStart: row.rangeStart, rangeEnd: row.rangeEnd, lastVerifiedEp: row.lastVerifiedEp, season: row.season, isFullSeason: row.label === "الموسم كامل" }, todayStr);
     if (rolled.expired) { effLabel = null; effColor = null; effHash = { id: row.id }; }
     else if (rolled.timeShifted && rolled.entry) { effLabel = rolled.entry.label; effColor = rolled.entry.color; effHash = rolled.entry.stateHash || effHash; }

@@ -38,10 +38,12 @@ export function formatArabicDayMonth(dateString) {
   return `${d.getUTCDate()} ${ARABIC_MONTHS[d.getUTCMonth()]}`;
 }
 
-// "قادم 30 ديسمبر" was written before that day came. On the day itself it says nothing any more.
-export function isComingDateDue(secondaryLabel, todayStr) {
+// "قادم 30 ديسمبر", "قريباً 30 ديسمبر" and "موسم 2 قريباً 30 ديسمبر" were written before that day
+// came. On the day itself they say nothing any more.
+export function isComingDateDue(label, todayStr) {
   const today = formatArabicDayMonth(todayStr);
-  return Boolean(today) && secondaryLabel === `قادم ${today}`;
+  if (!today || !label) return false;
+  return label === `قادم ${today}` || [today, `${today} ${todayStr.slice(0, 4)}`].some((date) => label.endsWith(`قريباً ${date}`));
 }
 
 export function formatArabicComingDate(dateString, todayStr = releaseDay()) {
