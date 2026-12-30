@@ -227,6 +227,22 @@ test("a poster asked for before Home does not take its badge from a list that Ho
   }
 });
 
+test("a saved Home answer ends with its list, so Home and the poster change together", async () => {
+  const badge = (address) => decodeURIComponent(kUnpack(new URL(address).pathname)[3]);
+  await withSeries(async (w) => {
+    w.air(1, [6], riyadhDay(w.now - DAY));
+    w.publish("a", "g1", { label: "جديد ح5", ep: 5, catalogs: ["tv-trending"], catalogsFetchedAt: { "series:tv-trending": new Date(w.now - 89 * 60000).toISOString() } });
+    const both = async () => {
+      const home = await w.get(HOME);
+      const poster = await w.image(`/poster?id=${TT}&type=series`, { "User-Agent": "Nuvio (iPhone; iOS 18)" });
+      return { badges: [badge(home.item.poster), badge(poster.headers.get("Content-Location"))], maxAge: home.body.cacheMaxAge };
+    };
+    assert.deepEqual(await both(), { badges: ["جديد ح5", "جديد ح5"], maxAge: 60 });
+    w.advance(61000);
+    assert.deepEqual((await both()).badges, ["جديد ح6", "جديد ح6"]);
+  });
+});
+
 test("a coming date is due on its own day only, with or without the year", () => {
   for (const label of ["قادم 31 ديسمبر", "قريباً 31 ديسمبر", "قريباً 31 ديسمبر 2026", "موسم 2 قريباً 31 ديسمبر"]) {
     assert.ok(isComingDateDue(label, "2026-12-31"), label);

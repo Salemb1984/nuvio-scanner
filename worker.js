@@ -62,7 +62,8 @@ import {
   validateMovieLock,
   validateSeriesLock,
   validateAwardsDoc,
-  isPrebuiltListFresh
+  isPrebuiltListFresh,
+  prebuiltListMsLeft
 } from "./src/shared/kv-schema.mjs";
 
 import {
@@ -1692,8 +1693,10 @@ const nuvioOriginal = {
         }
           const isDynamicCatalog = isEarlyCatalog || catalogId === "tv-today" || prebuiltRows.some((r) => r.isDynamic);
           // Clients that honor cacheMaxAge must not hold an older episode number for long.
-          const jsonCacheMaxAge = (isEarlyCatalog || catalogId === "tv-today") ? 0 : 300;
-          const edgeMaxAge = (isEarlyCatalog || catalogId === "tv-today") ? 120 : 300;
+          // Neither may outlive the list itself: /poster stops using it at the same moment.
+          const secondsLeft = Math.max(1, Math.floor(prebuiltListMsLeft(prebuiltBundle, prebuiltKey) / 1000));
+          const jsonCacheMaxAge = (isEarlyCatalog || catalogId === "tv-today") ? 0 : Math.min(300, secondsLeft);
+          const edgeMaxAge = Math.min((isEarlyCatalog || catalogId === "tv-today") ? 120 : 300, secondsLeft);
           const responseJsonBody = JSON.stringify({
             metas,
             cacheMaxAge: jsonCacheMaxAge,
