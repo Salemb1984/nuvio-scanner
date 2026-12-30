@@ -257,6 +257,7 @@ const stats = {
   prebuiltCatalogs: 0,
   prebuiltItems: 0,
   prebuiltWritten: false,
+  publishBlock: null,
   moviesSkippedMetadata: 0,
   moviesDeferred: 0,
   moviesPending: 0,
@@ -390,6 +391,30 @@ async function kvGetJson(fullKey, strict = false) {
     if (strict) throw err;
     return null;
   }
+}
+
+// Reads a published document. A key that is missing (404) or holds damaged text gives null, as it
+// does for the server; one that could not be read is also added to `unreadable`.
+async function kvReadPublished(fullKey, unreadable) {
+  let text;
+  try {
+    const res = await kvValueRequest(`${kvBaseUrl()}/values/${encodeURIComponent(fullKey)}`);
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`KV GET ${res.status}`);
+    text = await res.text();
+  } catch {
+    unreadable.push(fullKey);
+    return null;
+  }
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+// Why nothing may be published in this run. The slot in use is unknown without the pointer, and an
+// unread slot looks damaged: writing then could replace the very snapshot that is being served.
+function findPublishBlock(unreadable) {
+  if (unreadable.includes(SNAPSHOT_POINTER_KV_KEY)) return "pointer_unreadable";
+  const slotKeys = ["a", "b"].flatMap((slot) => Object.values(getSnapshotSlotKeys(slot)));
+  return unreadable.some((key) => slotKeys.includes(key)) ? "slot_unreadable" : null;
 }
 
 async function kvPutJson(fullKey, valueObj, expirationTtlSec = null) {
@@ -2101,8 +2126,9 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   const next14Days = releaseDay(now.getTime() + 14 * 86400000);
   const detailsCache = new Map();
   const seasonCache = new Map();
+  const unreadable = [];
   const [consistentSnap, prevMassDropGuardDoc, prevProgressDoc, prevPublishHealthDoc, prevPosterHistoryDoc] = await Promise.all([
-    resolveConsistentSnapshotFromKv((k) => kvGetJson(k).catch(() => null), { nowMs: now.getTime(), todayStr }),
+    resolveConsistentSnapshotFromKv((k) => kvReadPublished(k, unreadable), { nowMs: now.getTime(), todayStr }),
     kvGetJson(MASS_DROP_GUARD_KV_KEY).catch(() => null), kvGetJson(EPISODE_PROGRESS_KV_KEY).catch(() => null),
     kvGetJson(PUBLISH_HEALTH_KV_KEY).catch(() => null), kvGetJson(POSTER_HISTORY_KV_KEY).catch(() => null)
   ]);
@@ -2110,6 +2136,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   const prevPosterStateDoc = consistentSnap.posterState || null;
   const restoredEntries = mergeEpisodeProgressIntoPosterEntries(prunePosterStateEntries(prevPosterStateDoc?.entries || {}, now.getTime()), prevProgressDoc?.entries || {});
   _lastPosterStateSync = {
+    publishBlock: findPublishBlock(unreadable),
     generationId: buildGenerationId(now), consistentSnap, prevPointerDoc, prevMassDropGuardDoc, prevProgressDoc, prevPublishHealthDoc,
     prevDoc: prevPosterStateDoc, recoverySource: consistentSnap.source, recoveryRollbackReason: consistentSnap.rollbackReason,
     entries: restoredEntries, historyEntries: (prevPosterHistoryDoc?.entries && typeof prevPosterHistoryDoc.entries === "object") ? { ...prevPosterHistoryDoc.entries } : {},
@@ -2512,7 +2539,10 @@ async function main() {
     const catalogNames = Object.keys(prebuiltBundle.catalogs || {});
     stats.prebuiltCatalogs = catalogNames.length;
     stats.prebuiltItems = catalogNames.reduce((acc, k) => acc + (prebuiltBundle.catalogs[k]?.length || 0), 0);
-    if (_lastPosterStateSync) {
+    stats.publishBlock = _lastPosterStateSync?.publishBlock || null;
+    if (stats.publishBlock) {
+      console.warn(`::warning::Nothing was published (${stats.publishBlock}). The current snapshot stays as it is.`);
+    } else if (_lastPosterStateSync) {
       const nowIso = now.toISOString();
       const entryCount = Object.keys(_lastPosterStateSync.entries).length;
       const prevEntryCount = Object.keys(_lastPosterStateSync.prevDoc?.entries || {}).length;
@@ -2568,7 +2598,7 @@ async function main() {
 
   const scannerHealthy = aioAvailable && !stats.processingErrors && !stats.scanCutShort && !stats.moviesDeferred && !stats.seriesDeferred && !stats.aioErrors && !stats.discoveryFailures && !stats.scheduleReadErrors && !stats.scheduleWriteErrors;
   const publishHealthy = Boolean(stats.prebuiltWritten) && !(stats.partialWriteFailures > 0) && !(stats.pointerWriteFailures > 0);
-  const servingEval = classifyServingHealth(_lastPosterStateSync?.consistentSnap, { publishedThisRun: Boolean(stats.prebuiltWritten), nowMs: Date.now() });
+  const servingEval = classifyServingHealth(_lastPosterStateSync?.consistentSnap, { publishedThisRun: Boolean(stats.prebuiltWritten), isUnreadable: /_unreadable$/.test(stats.publishBlock || ""), nowMs: Date.now() });
   const servingHealthy = servingEval.servingHealthy;
   const servingState = servingEval.servingState;
   const healthy = scannerHealthy && publishHealthy;
