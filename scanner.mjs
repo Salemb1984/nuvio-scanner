@@ -2363,8 +2363,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   }));
 
   for (const { def, data } of fetchedLists) {
-    // Only "Today" can really be empty. For the others, no titles means that TMDB did not answer properly.
-    if (!Array.isArray(data?.results) || (!data.results.length && !def.isToday)) { failedKeys.push(def.key); continue; }
+    if (!Array.isArray(data?.results)) { failedKeys.push(def.key); continue; }
     const tvEx = def.isToday ? EXCLUDED_TODAY_TV_GENRES : EXCLUDED_TV_GENRES;
     const filtered = data.results.filter((item) => {
       if (!item?.id || !item.poster_path) return false;
@@ -2383,7 +2382,9 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
       rows.sort((a, b) => (a._todayRank || 0) - (b._todayRank || 0));
       rows = rows.map(({ _todayRank, ...clean }) => clean);
     }
+    // Only "Today" can really be empty. For the others, no title to show means that TMDB did not answer properly.
     if (rows.length > 0) { catalogs[def.key] = rows; catalogsFetchedAt[def.key] = now.toISOString(); }
+    else if (!def.isToday) failedKeys.push(def.key);
   }
 
   // 3. Lists that failed come from the previous snapshot, while they are recent.

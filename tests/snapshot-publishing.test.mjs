@@ -143,8 +143,8 @@ test("a list is carried for 90 minutes from its last fetch, however often it was
   }
 });
 
-test("a list that comes back empty counts as failed, except Today", async () => {
-  const empty = (isEmpty) => (url) => (isCoreList(url) && isEmpty(url) ? json({ results: [] }) : null);
+for (const [name, results] of [["empty", []], ["without a title that has a poster", [{ id: 100001, title: "Bare", name: "Bare", poster_path: null, original_language: "en", genre_ids: [18] }]]]) test(`a list that comes back ${name} counts as failed, except Today`, async () => {
+  const empty = (isEmpty) => (url) => (isCoreList(url) && isEmpty(url) ? json({ results }) : null);
   const one = await runScan({ kv: publishedInA(NOW), intercept: empty(isTrendingMovies) });
   assert.deepEqual(namesIn(one.snap, TRENDING), ["Old"]);
   assert.deepEqual([one.heartbeat.catalogsFailed, one.heartbeat.catalogsCarried, one.heartbeat.servingState], [1, 1, "degraded"]);
