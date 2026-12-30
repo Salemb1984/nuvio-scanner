@@ -2146,7 +2146,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   const [consistentSnap, prevMassDropGuardDoc, prevProgressDoc, prevPublishHealthDoc, prevPosterHistoryDoc] = await Promise.all([
     resolveConsistentSnapshotFromKv((k) => kvReadPublished(k, unreadable), { nowMs: now.getTime(), todayStr }),
     kvGetJson(MASS_DROP_GUARD_KV_KEY).catch(() => null), kvReadPublished(EPISODE_PROGRESS_KV_KEY, unreadable),
-    kvGetJson(PUBLISH_HEALTH_KV_KEY).catch(() => null), kvReadPublished(POSTER_HISTORY_KV_KEY, unreadable)
+    kvReadPublished(PUBLISH_HEALTH_KV_KEY, unreadable), kvReadPublished(POSTER_HISTORY_KV_KEY, unreadable)
   ]);
   const prevPointerDoc = consistentSnap.pointer || null;
   const prevPosterStateDoc = consistentSnap.posterState || null;
@@ -2363,8 +2363,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   }));
 
   for (const { def, data } of fetchedLists) {
-    // Only "Today" can really be empty. For the others, no titles means that TMDB did not answer properly.
-    if (!Array.isArray(data?.results) || (!data.results.length && !def.isToday)) { failedKeys.push(def.key); continue; }
+    if (!Array.isArray(data?.results)) { failedKeys.push(def.key); continue; }
     const tvEx = def.isToday ? EXCLUDED_TODAY_TV_GENRES : EXCLUDED_TV_GENRES;
     const filtered = data.results.filter((item) => {
       if (!item?.id || !item.poster_path) return false;
@@ -2383,7 +2382,9 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
       rows.sort((a, b) => (a._todayRank || 0) - (b._todayRank || 0));
       rows = rows.map(({ _todayRank, ...clean }) => clean);
     }
+    // Only "Today" can really be empty. For the others, no title to show means that TMDB did not answer properly.
     if (rows.length > 0) { catalogs[def.key] = rows; catalogsFetchedAt[def.key] = now.toISOString(); }
+    else if (!def.isToday) failedKeys.push(def.key);
   }
 
   // 3. Lists that failed come from the previous snapshot, while they are recent.
@@ -2594,6 +2595,9 @@ async function main() {
         const generationId = _lastPosterStateSync.generationId || buildGenerationId(now);
         const slotPlan = selectRecoverySafeNextSlot(_lastPosterStateSync.consistentSnap);
         const nextSlot = slotPlan.nextSlot;
+        const { unreadable, prevPublishHealthDoc } = _lastPosterStateSync;
+        // Its failure counters add up over many runs.
+        const recordPublishHealth = (outcome) => !unreadable.includes(PUBLISH_HEALTH_KV_KEY) && kvPutJson(PUBLISH_HEALTH_KV_KEY, updatePublishHealthDoc(prevPublishHealthDoc, outcome), POSTER_STATE_TTL_SEC);
         const slotKeys = getSnapshotSlotKeys(nextSlot);
         prebuiltBundle.generationId = generationId; prebuiltBundle.slot = nextSlot;
         const posterStateDoc = { schema: POSTER_STATE_SCHEMA_VERSION, generationId, slot: nextSlot, changedAt: _lastPosterStateSync.changed ? nowIso : (_lastPosterStateSync.prevDoc?.changedAt || nowIso), verifiedAt: nowIso, generatedAt: nowIso, updatedAt: nowIso, count: entryCount, stats: { regressionsBlocked: _lastPosterStateSync.regressionsBlocked, rangeShrinksBlocked: _lastPosterStateSync.rangeShrinksBlocked }, entries: _lastPosterStateSync.entries };
@@ -2603,16 +2607,16 @@ async function main() {
           if (await kvPutJson(SNAPSHOT_POINTER_KV_KEY, pointerDoc, POSTER_STATE_TTL_SEC)) {
             stats.prebuiltWritten = true; stats.generationId = generationId; stats.activeSlot = nextSlot; stats.posterRegressionsBlocked = _lastPosterStateSync.regressionsBlocked;
             const nextProgress = extractLongTermEpisodeProgress(_lastPosterStateSync.entries);
-            // Neither this record nor the history is replaced when its stored copy could not be read.
-            if (!_lastPosterStateSync.unreadable.includes(EPISODE_PROGRESS_KV_KEY) && hasEpisodeProgressChanged(_lastPosterStateSync.prevProgressDoc?.entries || {}, nextProgress)) await kvPutJson(EPISODE_PROGRESS_KV_KEY, { schema: POSTER_STATE_SCHEMA_VERSION, updatedAt: nowIso, generationId, entries: nextProgress }, EPISODE_PROGRESS_TTL_SEC);
-            await kvPutJson(PUBLISH_HEALTH_KV_KEY, updatePublishHealthDoc(_lastPosterStateSync.prevPublishHealthDoc, { published: true, generationId, slot: nextSlot, nowIso }), POSTER_STATE_TTL_SEC);
+            // Like the history and the publishing record, not replaced when its stored copy could not be read.
+            if (!unreadable.includes(EPISODE_PROGRESS_KV_KEY) && hasEpisodeProgressChanged(_lastPosterStateSync.prevProgressDoc?.entries || {}, nextProgress)) await kvPutJson(EPISODE_PROGRESS_KV_KEY, { schema: POSTER_STATE_SCHEMA_VERSION, updatedAt: nowIso, generationId, entries: nextProgress }, EPISODE_PROGRESS_TTL_SEC);
+            await recordPublishHealth({ published: true, generationId, slot: nextSlot, nowIso });
             console.log("[SNAPSHOT] Published " + generationId + " to slot " + nextSlot.toUpperCase() + " (" + stats.prebuiltCatalogs + " catalogs, " + entryCount + " states)");
           } else {
             stats.pointerWriteFailures = (stats.pointerWriteFailures || 0) + 1;
-            await kvPutJson(PUBLISH_HEALTH_KV_KEY, updatePublishHealthDoc(_lastPosterStateSync.prevPublishHealthDoc, { published: false, pointerFailure: true, reason: "pointer_write_failed", nowIso }), POSTER_STATE_TTL_SEC);
+            await recordPublishHealth({ published: false, pointerFailure: true, reason: "pointer_write_failed", nowIso });
             console.warn("[SNAPSHOT] Pointer write failed for slot " + nextSlot.toUpperCase());
           }
-        } else { stats.partialWriteFailures = (stats.partialWriteFailures || 0) + 1; await kvPutJson(PUBLISH_HEALTH_KV_KEY, updatePublishHealthDoc(_lastPosterStateSync.prevPublishHealthDoc, { published: false, partialFailure: true, reason: "partial_slot_write", nowIso }), POSTER_STATE_TTL_SEC); console.warn("[SNAPSHOT] Partial write on slot " + nextSlot.toUpperCase()); }
+        } else { stats.partialWriteFailures = (stats.partialWriteFailures || 0) + 1; await recordPublishHealth({ published: false, partialFailure: true, reason: "partial_slot_write", nowIso }); console.warn("[SNAPSHOT] Partial write on slot " + nextSlot.toUpperCase()); }
       }
       if (_lastPosterStateSync.historyChanged && !_lastPosterStateSync.unreadable.includes(POSTER_HISTORY_KV_KEY)) {
         const prunedHistory = prunePosterHistoryEntries(_lastPosterStateSync.historyEntries, now.getTime());

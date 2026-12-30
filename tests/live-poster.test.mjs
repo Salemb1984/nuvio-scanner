@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { withSeries, riyadhDay, DAY, ID, TT } from "./helpers/series-world.mjs";
 import { POSTER_JPEG } from "./helpers/poster-jpeg.mjs";
-import { kFlatten, kLabel, badge } from "../src/poster-engine.mjs";
+import { artVersion, badge, kFlatten, kLabel } from "../src/poster-engine.mjs";
 import { POSTER_ART_VERSION } from "../src/shared/constants.mjs";
 
 const TV = { "User-Agent": "NuvioTV (Android TV)" }, PHONE = { "User-Agent": "Nuvio (iPhone; iOS 18)" };
@@ -92,7 +92,21 @@ test("a failed image falls back to TMDB and is not kept", async () => {
 });
 
 // Drawn posters survive releases, so a changed drawing must say so.
-test("POSTER_ART_VERSION is raised whenever the drawing changes", () => {
-  const digest = createHash("sha256").update(badge("جديد ح3-5", "ea580c")).update(kFlatten(new Uint8Array(POSTER_JPEG), kLabel("جديد ح3-5"), "ea580c")).digest("hex").slice(0, 16);
-  assert.deepEqual({ version: POSTER_ART_VERSION, digest }, { version: "2", digest: "10bc0ef8abb9774c" }, "raise POSTER_ART_VERSION and update this digest");
+test("the version of a drawing is raised whenever the drawing changes", () => {
+  const digest = (label) => createHash("sha256").update(badge(label, "ea580c")).update(kFlatten(new Uint8Array(POSTER_JPEG), kLabel(label), "ea580c")).digest("hex").slice(0, 16);
+  const drawings = Object.fromEntries(["جديد ح35", "جديد ح3-5"].map((label) => [artVersion(label), digest(label)]));
+  assert.deepEqual(drawings, { "2": "69e14ad62d9c45df", "2r": "16800043f3258e21" }, "raise the version in artVersion or POSTER_ART_VERSION, and update the digest");
+});
+
+test("only posters with a range of episodes have a drawing of their own", async () => {
+  for (const label of ["جديد ح1-7", "اليوم ح1150-1160", "حلقات 4-6 مبكرة", encodeURIComponent("جديد ح1-7")]) assert.equal(artVersion(label), POSTER_ART_VERSION + "r", label);
+  for (const label of ["جديد ح7", "ح2 و ح5 مبكرة", "موسم 2 قريباً 14 فبراير", "متوفر"]) assert.equal(artVersion(label), POSTER_ART_VERSION, label);
+  for (const [label, version] of [["جديد ح5-6", "2r"], ["جديد ح6", "2"]]) for (const [agent, key] of [[TV, `art-${version}`], [PHONE, `art-${version}-w342`]]) {
+    await withSeries(async (w) => {
+      w.publish("a", "g1", { label, ep: 6 });
+      assert.equal((await w.image(POSTER, agent)).status, 200);
+      const keys = [...w.store.keys()].filter((address) => address.includes("?render=")).map((address) => address.split("?render=")[1]);
+      assert.deepEqual(keys, [key], label);
+    });
+  }
 });

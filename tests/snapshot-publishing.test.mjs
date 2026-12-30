@@ -41,7 +41,8 @@ test("a stored record that cannot be read in one run is not replaced by that run
   const name = (key) => `${POINTER.split(":")[0]}:${key}:v1`, at = new Date(NOW - 3600000).toISOString();
   const records = {
     [name("episode_progress")]: { schema: 1, entries: { 7: { season: 2, highestVerifiedEp: 9, verifiedAt: at } } },
-    [name("poster_history")]: { schema: 1, entries: { 7: [{ at, incoming: "جديد ح9", final: "جديد ح9", decision: "updated" }] } }
+    [name("poster_history")]: { schema: 1, entries: { 7: [{ at, incoming: "جديد ح9", final: "جديد ح9", decision: "updated" }] } },
+    [name("publish_health")]: { schema: 1, partialWriteFailures: 7, pointerWriteFailures: 3, consecutivePublishFailures: 0 }
   };
   const stored = () => new Map([...publishedInA(NOW), ...Object.entries(structuredClone(records))]);
   const healthy = await runScan({ kv: stored() });
@@ -143,8 +144,8 @@ test("a list is carried for 90 minutes from its last fetch, however often it was
   }
 });
 
-test("a list that comes back empty counts as failed, except Today", async () => {
-  const empty = (isEmpty) => (url) => (isCoreList(url) && isEmpty(url) ? json({ results: [] }) : null);
+for (const [name, results] of [["empty", []], ["without a title that has a poster", [{ id: 100001, title: "Bare", name: "Bare", poster_path: null, original_language: "en", genre_ids: [18] }]]]) test(`a list that comes back ${name} counts as failed, except Today`, async () => {
+  const empty = (isEmpty) => (url) => (isCoreList(url) && isEmpty(url) ? json({ results }) : null);
   const one = await runScan({ kv: publishedInA(NOW), intercept: empty(isTrendingMovies) });
   assert.deepEqual(namesIn(one.snap, TRENDING), ["Old"]);
   assert.deepEqual([one.heartbeat.catalogsFailed, one.heartbeat.catalogsCarried, one.heartbeat.servingState], [1, 1, "degraded"]);
@@ -225,6 +226,22 @@ test("a poster asked for before Home does not take its badge from a list that Ho
       assert.deepEqual(badges, [shown, shown], `${ageMin} minutes, poster first: ${isPosterFirst}`);
     });
   }
+});
+
+test("a saved Home answer ends with its list, so Home and the poster change together", async () => {
+  const badge = (address) => decodeURIComponent(kUnpack(new URL(address).pathname)[3]);
+  await withSeries(async (w) => {
+    w.air(1, [6], riyadhDay(w.now - DAY));
+    w.publish("a", "g1", { label: "جديد ح5", ep: 5, catalogs: ["tv-trending"], catalogsFetchedAt: { "series:tv-trending": new Date(w.now - 89 * 60000).toISOString() } });
+    const both = async () => {
+      const home = await w.get(HOME);
+      const poster = await w.image(`/poster?id=${TT}&type=series`, { "User-Agent": "Nuvio (iPhone; iOS 18)" });
+      return { badges: [badge(home.item.poster), badge(poster.headers.get("Content-Location"))], maxAge: home.body.cacheMaxAge };
+    };
+    assert.deepEqual(await both(), { badges: ["جديد ح5", "جديد ح5"], maxAge: 60 });
+    w.advance(61000);
+    assert.deepEqual((await both()).badges, ["جديد ح6", "جديد ح6"]);
+  });
 });
 
 test("a coming date is due on its own day only, with or without the year", () => {

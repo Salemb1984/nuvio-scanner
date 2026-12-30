@@ -65,8 +65,11 @@ test("a dot is drawn before the episode numbers, and only there", () => {
     assert.deepEqual(paths.map(([, x, opacity, d]) => [Number(x), opacity ? 0.6 : 1, d]), label.items.map(({ key, x, opacity }) => [x, opacity, WORDS[key][3]]), text);
     return { order: label.items.map((item) => item.key).join(" "), dots: paths.filter(([, , , d]) => d === dot).map(([, , opacity]) => Boolean(opacity)) };
   };
-  assert.deepEqual(drawn("جديد ح15-16"), { order: "1 5 - 1 6 ح • جديد", dots: [true] });
-  assert.deepEqual(drawn("اليوم ح1150-1160").dots, [true]);
+  // From left to right. Read from the right, as Arabic is: جديد, ح, 15, 16.
+  assert.deepEqual(drawn("جديد ح15-16"), { order: "1 6 - 1 5 ح • جديد", dots: [true] });
+  assert.deepEqual(drawn("اليوم ح1150-1160"), { order: "1 1 6 0 - 1 1 5 0 ح • اليوم", dots: [true] });
+  assert.equal(drawn("حلقات 4-6 مبكرة").order, "مبكرة 6 - 4 حلقات");
+  assert.equal(drawn("جديد ح120").order, "1 2 0 ح • جديد");
   for (const text of ["موسم 2 قريباً 14 فبراير", "الموسم كامل", "حلقات 4-6 مبكرة", "ح2 و ح5 مبكرة", "موسم جديد 2", "ملغى"]) assert.deepEqual(drawn(text).dots, [], text);
   assert.deepEqual(drawn("مستمر • قادم 5 يناير").dots, [false], "a dot that belongs to the text stays as it was");
 
@@ -100,10 +103,10 @@ test("kPack / kUnpack roundtrip and kURL conversion for iPad JPEG URLs", () => {
   assert.equal(decodeURIComponent(unpacked[3]), "متوفر");
   assert.equal(unpacked[4], "342");
 
-  const svgUrl = "https://nuvio.example/art3/poster12345.jpg/059669/" + encodeURIComponent("متوفر") + ".svg?r=9.5.8";
+  const svgUrl = "https://nuvio.example/art3/poster12345.jpg/059669/" + encodeURIComponent("متوفر") + ".svg?r=9.5.9";
   const converted = kURL(svgUrl, "jpeg", "https://nuvio.example", {});
   assert.ok(converted.startsWith("https://nuvio.example/p11/342/059669/"));
-  assert.ok(converted.endsWith("/poster12345.jpg?r=9.5.8"));
+  assert.ok(converted.endsWith("/poster12345.jpg?r=9.5.9"));
 });
 
 test("kRead / kFlatten cleanly reject truncated, non-JPEG, and malformed bytes", () => {
