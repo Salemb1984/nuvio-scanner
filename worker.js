@@ -45,6 +45,7 @@ import {
   releaseDay,
   episodeLabel,
   formatArabicDayMonth,
+  isComingDateDue,
   formatArabicComingDate,
   movieCalendar,
   getTrueOfficialAiredEpisodeFromSeason,
@@ -550,6 +551,7 @@ function rehydrateCachedStaticItem(cachedItemMeta, { isMovie, tmdbId, catalogSna
     if ((cachedItemMeta.isDynamicEarly || effLabel === "متوفر مبكراً" || effLabel === "جديد رقمي" || effLabel === "قريباً") && (!isSameGen || !isSameDay)) return null;
   }
   if (isTodayCatalog && !isTodayCatalogLabel(effLabel, effColor)) return { dropFromToday: true, revalidated: true };
+  if (isComingDateDue(effSecondary, catalogTodayStr)) effSecondary = null;
   const posterUrl = sm.posterPath ? (effLabel ? buildCinematicTopBanner(workerOrigin, env, "https://image.tmdb.org/t/p/w500" + sm.posterPath, effLabel, effColor, effSecondary, effHash) : ("https://image.tmdb.org/t/p/w500" + sm.posterPath)) : null;
   // Prefer the published central hash, so the check compares two independent values.
   const centralNow = isMovie ? null : catalogSnap?.posterState?.entries?.[String(tmdbId)];
@@ -2388,6 +2390,7 @@ function findPrebuiltRow(prebuilt, mediaType, contentId) {
 
 function renderPrebuiltMeta(row, workerOrigin, env, bundleDay = null, todayStr = null) {
   let effLabel = row.label, effColor = row.color, effHash = row.stateHash || { id: row.id };
+  const secondaryLabel = isComingDateDue(row.secondaryLabel, todayStr) ? null : row.secondaryLabel;
   if (bundleDay && todayStr && bundleDay !== todayStr && row.label) {
     const rolled = deriveTimeAwareEpisodePresentation({ label: row.label, color: row.color, airDate: row.airDate || bundleDay, rangeStart: row.rangeStart, rangeEnd: row.rangeEnd, lastVerifiedEp: row.lastVerifiedEp, season: row.season, isFullSeason: row.label === "الموسم كامل" }, todayStr);
     if (rolled.expired) { effLabel = null; effColor = null; effHash = { id: row.id }; }
@@ -2400,7 +2403,7 @@ function renderPrebuiltMeta(row, workerOrigin, env, bundleDay = null, todayStr =
         `https://image.tmdb.org/t/p/w500${row.posterPath}`,
         effLabel,
       effColor,
-      row.secondaryLabel,
+      secondaryLabel,
       effHash
       )
     : null;
@@ -2412,7 +2415,7 @@ function renderPrebuiltMeta(row, workerOrigin, env, bundleDay = null, todayStr =
     background: toBackground(row.backdropPath),
     imdbRating: row.imdbRating || undefined,
     releaseInfo: row.releaseInfo || "",
-    description: [effLabel, row.secondaryLabel, row.overview].filter(Boolean).join(" • ")
+    description: [effLabel, secondaryLabel, row.overview].filter(Boolean).join(" • ")
   };
 }
 

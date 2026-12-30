@@ -28,6 +28,7 @@ import {
   releaseDay,
   episodeLabel,
   formatArabicDayMonth,
+  isComingDateDue,
   formatArabicComingDate,
   movieCalendar,
   getBatchInfoFromSeason,
@@ -2128,6 +2129,7 @@ async function syncAwardsToKv(now) {
 function refreshCarriedRow(row, fromDay, todayStr) {
   const plain = { ...row, label: undefined, color: undefined, secondaryLabel: undefined, stateHash: undefined };
   if (row.color === "f43f5e") return plain;
+  if (isComingDateDue(row.secondaryLabel, todayStr)) row = { ...row, secondaryLabel: undefined, stateHash: undefined };
   if (!row.label || fromDay === todayStr) return row;
   const rolled = deriveTimeAwareEpisodePresentation({ label: row.label, color: row.color, airDate: fromDay, isFullSeason: row.label === "الموسم كامل" }, todayStr);
   if (rolled.expired) return plain;
