@@ -7,6 +7,7 @@ import { computePosterFingerprint } from "./shared/poster-state.mjs";
 
 import { ADDON_VERSION, RENDER_VERSION, POSTER_ART_VERSION, STATIC_ADDON_ID } from "./shared/constants.mjs";
 import { safeDecode } from "./shared/calendar.mjs";
+import { createWasmPainter, PosterRefused } from "./poster-wasm.mjs";
 
 let _warnOnce = (code) => console.warn("[Nuvio] " + code);
 let _recordTelemetry = () => {};
@@ -754,7 +755,29 @@ function kPaint(frame,label,color){
     }
   }
 }
+// Set by src/worker-entry.mjs. Without it, as in most tests, the JavaScript below draws every poster.
+let wasmPainter=null;
+function setPosterWasm(module){
+  wasmPainter=null;
+  if(!module)return;
+  try{
+    const painter=createWasmPainter(module,KUFIMASKS);
+    painter.warmUp(kLabel("متوفر"),"059669");
+    wasmPainter=painter;
+  }catch{warnOnce("poster-wasm-unavailable");}
+}
+const posterEngine=()=>wasmPainter?"wasm":"js";
 function kFlatten(bytes,label,color){
+  if(wasmPainter){
+    try{
+      const {data,isFull}=wasmPainter.draw(bytes,label,color);
+      if(isFull)recordTelemetry("jpegFullRedraw");
+      return data;
+    }catch(error){
+      if(error instanceof PosterRefused){recordTelemetry("jpegDrawFailed");throw error;}
+      wasmPainter=null;warnOnce("poster-wasm-failed");
+    }
+  }
   let isFull;
   const draw=badgeRowsOnly=>{
     const frame=kRead(bytes,badgeRowsOnly);
@@ -895,5 +918,7 @@ export {
   kOverlay,
   kTransform,
   kPaint,
-  kFlatten
+  kFlatten,
+  setPosterWasm,
+  posterEngine
 };

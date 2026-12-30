@@ -73,6 +73,7 @@ import {
   kURL,
   kPhoto,
   kCheck,
+  posterEngine,
   setPosterHooks
 } from "./src/poster-engine.mjs";
 
@@ -1242,6 +1243,7 @@ const nuvioOriginal = {
         windowStartedAt: new Date(telemetryStartedAt).toISOString(),
         dataCenter: request.cf?.colo || null,
         episodeLedgerSize: Object.keys(episodeLedger).length,
+        posterEngine: posterEngine(),
         jpegFullRedraw: telemetry.jpegFullRedraw,
         jpegDrawFailed: telemetry.jpegDrawFailed
       },
