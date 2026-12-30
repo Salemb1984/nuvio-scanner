@@ -2363,7 +2363,8 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   }));
 
   for (const { def, data } of fetchedLists) {
-    if (!Array.isArray(data?.results)) { failedKeys.push(def.key); continue; }
+    // Only "Today" can really be empty. For the others, no titles means that TMDB did not answer properly.
+    if (!Array.isArray(data?.results) || (!data.results.length && !def.isToday)) { failedKeys.push(def.key); continue; }
     const tvEx = def.isToday ? EXCLUDED_TODAY_TV_GENRES : EXCLUDED_TV_GENRES;
     const filtered = data.results.filter((item) => {
       if (!item?.id || !item.poster_path) return false;
@@ -2385,7 +2386,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
     if (rows.length > 0) { catalogs[def.key] = rows; catalogsFetchedAt[def.key] = now.toISOString(); }
   }
 
-  // 3. Lists that TMDB did not answer for come from the previous snapshot, while they are recent.
+  // 3. Lists that failed come from the previous snapshot, while they are recent.
   const carriedKeys = failedKeys.filter((key) => {
     const previous = consistentSnap.prebuilt, rows = previous?.catalogs?.[key];
     if (!Array.isArray(rows) || !rows.length || !isPrebuiltListFresh(previous, key, now.getTime())) return false;
@@ -2399,10 +2400,9 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
   }
   stats.catalogsFailed = failedKeys.length;
   stats.catalogsCarried = carriedKeys.length;
-  // TMDB may answer for one list with nothing, but not for all that it answered for.
   const isNoneBuilt = !coreDefs.some(({ key }) => catalogs[key]?.length && !carriedKeys.includes(key));
   if (isNoneBuilt) _lastPosterStateSync.publishBlock ||= failedKeys.length === coreDefs.length ? "core_lists_failed" : "core_lists_empty";
-  else if (failedKeys.length) console.warn(`::warning::TMDB did not answer for ${failedKeys.join(", ")}. Taken from the previous snapshot: ${carriedKeys.join(", ") || "none"}.`);
+  else if (failedKeys.length) console.warn(`::warning::TMDB gave no usable answer for ${failedKeys.join(", ")}. Taken from the previous snapshot: ${carriedKeys.join(", ") || "none"}.`);
 
   return {
     schema: 1,

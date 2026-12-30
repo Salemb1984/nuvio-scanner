@@ -4,7 +4,7 @@ import { DAY, HOME, TT, riyadhDay, withSeries } from "./helpers/series-world.mjs
 import { formatArabicDayMonth } from "../src/shared/calendar.mjs";
 import { kUnpack } from "../src/poster-engine.mjs";
 import { isPrebuiltListFresh } from "../src/shared/kv-schema.mjs";
-import { POINTER, SLOT_A, SLOT_B, json, publishedInA, runScan } from "./helpers/scan-run.mjs";
+import { CORE_LISTS, POINTER, SLOT_A, SLOT_B, json, publishedInA, runScan } from "./helpers/scan-run.mjs";
 
 const NOW = Date.now();
 const isRead = (init) => (init.method || "GET") === "GET";
@@ -126,11 +126,23 @@ test("a list is carried for 90 minutes from its last fetch, however often it was
   }
 });
 
-test("a list whose details mostly fail counts as failed, and one that TMDB answers with nothing does not", async () => {
-  const noneListed = await runScan({ kv: publishedInA(NOW), intercept: (url) => (isTrendingMovies(url) && isCoreList(url) ? json({ results: [] }) : null) });
-  assert.ok(!(TRENDING in noneListed.snap.prebuilt.catalogs));
-  assert.deepEqual([noneListed.heartbeat.catalogsFailed, noneListed.heartbeat.publishHealthy], [0, true]);
+test("a list that comes back empty counts as failed, except Today", async () => {
+  const empty = (isEmpty) => (url) => (isCoreList(url) && isEmpty(url) ? json({ results: [] }) : null);
+  const one = await runScan({ kv: publishedInA(NOW), intercept: empty(isTrendingMovies) });
+  assert.deepEqual(namesIn(one.snap, TRENDING), ["Old"]);
+  assert.deepEqual([one.heartbeat.catalogsFailed, one.heartbeat.catalogsCarried, one.heartbeat.servingState], [1, 1, "degraded"]);
 
+  const most = await runScan({ kv: publishedInA(NOW), intercept: empty((url) => !isTrendingMovies(url)) });
+  assert.ok(most.published && isNew(most.snap));
+  assert.deepEqual(Object.keys(most.snap.prebuilt.catalogs).filter((key) => !key.endsWith("-early")).sort(), CORE_LISTS.filter((key) => key !== TODAY).sort());
+  assert.deepEqual([most.heartbeat.catalogsFailed, most.heartbeat.catalogsCarried], [6, 6]);
+
+  const today = await runScan({ kv: publishedInA(NOW), intercept: empty(isTodayList) });
+  assert.ok(!(TODAY in today.snap.prebuilt.catalogs));
+  assert.deepEqual([today.heartbeat.catalogsFailed, today.heartbeat.publishHealthy, today.heartbeat.servingState], [0, true, "healthy"]);
+});
+
+test("a list whose details mostly fail counts as failed", async () => {
   const ids = [300001, 300002, 300003];
   const listed = json.bind(null, { results: ids.map((id) => ({ id, title: "New " + id, poster_path: "/p.jpg", original_language: "en", genre_ids: [18] })) });
   for (const [broken, expected] of [[ids.slice(0, 2), ["Old"]], [ids.slice(0, 1), ["Film 300002", "Film 300003"]]]) {
