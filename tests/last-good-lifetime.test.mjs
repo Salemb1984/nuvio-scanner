@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DAY, META, TODAY, riyadhDay, search, withSeries } from "./helpers/series-world.mjs";
+import { DAY, META, TODAY, badgeOf, riyadhDay, search, withSeries } from "./helpers/series-world.mjs";
 
 const HOUR = 3600000;
 const SEARCH = search("abc");
@@ -50,6 +50,43 @@ test("backup copies: a date that has passed is not announced as upcoming, a late
       }
     });
   }
+});
+
+// A film in cinemas since last month whose digital release is some days ahead.
+async function withFilm(daysAhead, fn) {
+  await withSeries(async (w) => {
+    const date = (type, days) => ({ type, release_date: `${riyadhDay(w.now + days * DAY)}T00:00:00.000Z` });
+    const film = { id: 55, title: "Film", overview: "Story.", status: "Released", release_date: riyadhDay(w.now - 30 * DAY), poster_path: "/poster123.jpg", original_language: "en", vote_average: 7, genres: [], genre_ids: [18],
+      external_ids: { imdb_id: "tt55" }, release_dates: { results: [{ iso_3166_1: "US", release_dates: [date(3, -30), date(4, daysAhead)] }] } };
+    const reply = (body, status = 200) => new Response(JSON.stringify(body), { status });
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (w.down) return reply({}, 503);
+      if (url.includes("cinemeta")) return reply({ meta: { imdbRating: "7.0" } });
+      if (url.includes("/find/")) return reply({ movie_results: [film] });
+      return reply(/\/movie\/55\b/.test(url) ? film : { results: [film] });
+    };
+    w.store.set("https://w.dev/__awards-cache/tmdb-awards-v1", { until: Infinity, res: reply({ oscarIds: [1], otherAwardIds: [2] }) });
+    await fn(w);
+  });
+}
+
+test("backup copies: a film loses the digital release date that has come, and keeps its cinema badge", async () => {
+  const LIST = "/catalog/movie/mov-top.json", PAGE = "/meta/movie/tt55.json";
+  for (const [daysAhead, kept] of [[1, false], [5, true]]) await withFilm(daysAhead, async (w) => {
+    const live = (await w.get(LIST)).item;
+    assert.match(live.description, /^سينما • قادم \d+ \S+ • Story\.$/);
+    assert.equal(badgeOf((await w.get(PAGE)).item), badgeOf(live));
+    await outageAfter(w, 20 * HOUR);
+    for (const path of [LIST, PAGE]) {
+      const { item, headers } = await w.get(path), at = `${path} in ${daysAhead} days`;
+      assert.equal(headers.get("X-Nuvio-Cache"), "STALE", at);
+      if (kept) assert.equal(item.poster, live.poster, at);
+      else assert.equal(badgeOf(item), "سينما", at);
+      if (path === LIST) assert.equal(item.description, kept ? live.description : "سينما • Story.", at);
+      else assert.match(item.description, kept ? /^في السينما • النسخة الرقمية: [^\n]+\nStory\.$/ : /^في السينما\nStory\.$/, at);
+    }
+  });
 });
 
 test("the next-page cursor lives two hours and its key does not depend on the snapshot", async () => {

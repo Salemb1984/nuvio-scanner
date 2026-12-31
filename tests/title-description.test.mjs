@@ -66,6 +66,10 @@ test("every other badge of a series in words", () => {
   assert.equal(series(list, "اليوم")[1], "اليوم: الحلقات 1 إلى 8", "a badge without a number");
   assert.equal(series([batch(1, 1, 3, "2026-12-20"), batch(1, 4, 1, "2026-12-28")], "جديد")[1], "جديد: الحلقة 4");
   assert.equal(series([batch(1, 1, 5, "2025-01-01"), batch(2, 1, 1, "2026-12-28"), batch(2, 2, 1, "2027-01-04")], "موسم جديد 2")[1], "جديد: الموسم 2 الحلقة 1 • القادمة: الاثنين 4 يناير");
+  // The words of a full season from its second day on, when the badge comes from the snapshot.
+  const twoSeasons = [batch(1, 1, 8, "2025-01-01"), batch(2, 1, 8, "2026-12-30")];
+  for (const label of ["موسم جديد 2", "موسم 2 جديد"]) assert.deepEqual(series(twoSeasons, label), ["مستمر • 16 حلقة", "جديد: الموسم 2 كامل", "Story."], label);
+  assert.equal(series([batch(1, 1, 8, "2026-12-30")], "موسم 1 جديد")[1], "جديد: الموسم كامل");
   const early = [batch(1, 1, 5, "2026-12-20"), batch(1, 6, 1, "2027-01-04")];
   assert.equal(series(early, "حلقة 6 مبكرة", { season: 1 })[1], "نسخة مبكرة: الحلقة 6");
   assert.equal(series(early, "حلقات 6-8 مبكرة", { season: 1 })[1], "نسخة مبكرة: الحلقات 6 إلى 8");

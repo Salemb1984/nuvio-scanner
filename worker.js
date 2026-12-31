@@ -212,6 +212,8 @@ function dropExpiredTimeBadge(item, savedDay) {
   const isPast = (text) => /قريباً|قادم/.test(text) && mentionsReached(text);
   if (isPast(label)) return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.join(" • ") };
   if (label === "مستمر" && rest.length && isPast(rest[0])) return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.slice(1).join(" • ") };
+  // A film whose digital release has come was still in cinemas: only the date goes.
+  if (label === "سينما" && rest.length && isPast(rest[0])) return { ...item, poster: item.poster?.replace(encodeURIComponent(` • ${rest[0]}`), ""), description: [label, ...rest.slice(1)].join(" • ") };
   return item;
 }
 function storeGood(ctx, cache, key, lastGoodKey, body, headers, ttl, lifetimeSec, lastGoodBody = body) {

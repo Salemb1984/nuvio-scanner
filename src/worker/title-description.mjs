@@ -52,8 +52,8 @@ function readBadge(label) {
   let m = /^(اليوم|جديد)(?: ح(\d+)(?:-(\d+))?)?$/.exec(label);
   if (m) return m[2] ? { when: m[1], numbers: range(m[2], m[3]) } : { when: m[1], isBare: true };
   if (label === "الموسم كامل") return { when: "اليوم", isWhole: true };
-  m = /^موسم جديد (\d+)$/.exec(label);
-  if (m) return { when: "جديد", newSeason: Number(m[1]) };
+  m = /^موسم (?:جديد (\d+)|(\d+) جديد)$/.exec(label);
+  if (m) return { when: "جديد", newSeason: Number(m[1] || m[2]) };
   if (label === "الموسم كامل مبكراً") return { when: "نسخة مبكرة", isWhole: true };
   m = /^حلق(?:ة|ات) (\d+)(?:-(\d+))? مبكرة$/.exec(label);
   if (m) return { when: "نسخة مبكرة", numbers: range(m[1], m[2]) };
