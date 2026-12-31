@@ -13,7 +13,8 @@ import { createSubrequestBudget, countCacheCalls, canAfford } from "./src/worker
 import { buildPersonMeta, describeDepartment, findPeople, selectWorks } from "./src/worker/person-search.mjs";
 import { isArabicText, tidyQuery } from "./src/shared/search-text.mjs";
 import { searchTitles, suggestTitles } from "./src/worker/title-search.mjs";
-import { UNRELEASED_STATUS, adaptMetaForMobile, buildAppExtras, describeEpisodes, describeMoney, dropPastEpisode, extractTrailers, refreshEpisodeLine, secondsToEpisodeChange, resolveMovieStatus, topWriters, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
+import { UNRELEASED_STATUS, adaptMetaForMobile, buildAppExtras, extractTrailers, resolveMovieStatus, topWriters, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
+import { UNVERIFIED_NOTE, describePage, readPageFacts, secondsToEpisodeChange } from "./src/worker/title-description.mjs";
 import { buildListItemsKey, readListItems, buildListItemsResponse } from "./src/worker/list-items-cache.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
 import { buildPosterDiagnosticReport } from "./src/worker/poster-debug.mjs";
@@ -200,11 +201,11 @@ function datesReachedSince(savedDay, todayStr = releaseDay()) {
 function dropExpiredTimeBadge(item, savedDay) {
   const reached = datesReachedSince(savedDay);
   const mentionsReached = (text) => reached.some((d) => ` ${text} `.includes(` ${d} `));
-  // The badge is on the first line. Of the last one, only a series' next episode can be outdated.
+  // The badge is on the first line; a story can have more of them.
   const [, line, tail] = /^([^\n]*)([^]*)$/.exec(String(item?.description || ""));
   if (tail) {
     const head = dropExpiredTimeBadge({ ...item, description: line }, savedDay);
-    return { ...head, description: (head.description + tail.split("\n").map((text) => dropPastEpisode(text, mentionsReached)).join("\n")).trim() };
+    return { ...head, description: (head.description + tail).trim() };
   }
   const [label, ...rest] = line.split(" • ");
   if (label.startsWith("اليوم") || label === "الموسم كامل") return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.join(" • ") };
@@ -213,7 +214,7 @@ function dropExpiredTimeBadge(item, savedDay) {
   if (label === "مستمر" && rest.length && isPast(rest[0])) return { ...item, poster: kURL(item.poster, "plain", "", {}), description: rest.slice(1).join(" • ") };
   return item;
 }
-function storeGood(ctx, cache, key, lastGoodKey, body, headers, ttl, lifetimeSec) {
+function storeGood(ctx, cache, key, lastGoodKey, body, headers, ttl, lifetimeSec, lastGoodBody = body) {
   cacheLater(ctx, cache, key, new Response(body, {headers}));
   // Bounded last-good snapshot. Never extend it on a failed refresh.
   const h = new Headers(headers);
@@ -221,7 +222,7 @@ function storeGood(ctx, cache, key, lastGoodKey, body, headers, ttl, lifetimeSec
   h.set("X-Nuvio-Snapshot-At", String(Date.now()));
   h.set("X-Nuvio-Lifetime", String(lifetimeSec));
   h.set("X-Nuvio-Day", releaseDay());
-  cacheLater(ctx, cache, lastGoodKey, new Response(body, {headers:h}));
+  cacheLater(ctx, cache, lastGoodKey, new Response(lastGoodBody, {headers:h}));
 }
 async function readLastGood(cache, lastGoodKey) {
   const copy = await safeCacheMatch(cache, lastGoodKey);
@@ -261,7 +262,7 @@ async function degradedCatalog(cache, lastGoodKey, headers, partial = [], { isTo
     return {
       ...item,
       poster: kURL(item.poster, "plain", "", {}),
-      description: ["بيانات غير محدثة — تعذر التحقق", item.description].filter(Boolean).join(" • ")
+      description: [UNVERIFIED_NOTE, item.description].filter(Boolean).join(" • ")
     };
   });
   return new Response(JSON.stringify({ metas, cacheMaxAge: 0, staleRevalidate: 60, staleError: 3600 }), {
@@ -1334,7 +1335,7 @@ const nuvioOriginal = {
     headers["X-Nuvio-Snapshot-Source"] = String(metaSnap?.source || "none");
     headers["X-Nuvio-Consistency"] = metaSnap?.consistent ? "verified" : "degraded";
     const cleanMetaCacheKey = buildMetaCacheKey({ origin: workerOrigin, version: ADDON_VERSION, generationId: metaGenTag, todayStr: metaTodayStr, mediaType, contentId: baseContentId });
-      const metaLastGoodKey = buildStaleKey(workerOrigin, "meta", [mediaType, baseContentId]);
+      const metaLastGoodKey = buildStaleKey(workerOrigin, "page", [mediaType, baseContentId]);
       const cachedMetaResp = await safeCacheMatch(cache, cleanMetaCacheKey);
       if (cachedMetaResp && !isBehindLedger(cachedMetaResp, metaLedger)) {
         const isDyn = cachedMetaResp.headers.get("X-Nuvio-Dynamic") === "1";
@@ -1366,16 +1367,20 @@ const nuvioOriginal = {
         if (health.failed) {
           const stale = await readLastGood(cache, metaLastGoodKey);
           if (stale) try {
-            const doc = await stale.json();
-            if (doc.meta) {
+            const { page, ...doc } = await stale.json();
+            if (doc.meta && page) {
               const savedDay = stale.headers.get("X-Nuvio-Day");
-              if (savedDay !== metaTodayStr) doc.meta = dropExpiredTimeBadge(doc.meta, savedDay);
-              else if (!isMovie) doc.meta.description = refreshEpisodeLine(doc.meta);
+              if (savedDay !== metaTodayStr) {
+                const badge = dropExpiredTimeBadge({ poster: doc.meta.poster, description: [page.label, page.secondaryLabel].filter(Boolean).join(" • ") }, savedDay);
+                doc.meta.poster = badge.poster;
+                [page.label, page.secondaryLabel] = badge.description.split(" • ");
+              }
               if (doc.meta.status === UNRELEASED_STATUS && String(doc.meta.released).slice(0, 10) <= metaTodayStr) delete doc.meta.status;
               if (isEarlyPosterUrl(doc.meta.poster)) {
                 doc.meta.poster = kURL(doc.meta.poster,"plain","",{});
-                doc.meta.description = ["بيانات غير محدثة — تعذر التحقق",doc.meta.description].filter(Boolean).join(" • ");
+                page.isUnverified = true;
               }
+              doc.meta.description = describePage(page, doc.meta.videos);
               if (Array.isArray(doc.meta.videos)) for (const v of doc.meta.videos) { if(v.earlySource) {delete v.earlySource; v.title=String(v.title||"").replace(/^نسخة مبكرة • /,""); v.overview=String(v.overview||"").replace(/^رُصد مصدر مطابق قبل موعد العرض الرسمي\. /,"");} }
               return new Response(JSON.stringify(doc),{headers:{...headers,"Cache-Control":"no-store","X-Nuvio-Cache":"STALE","X-Nuvio-Version":ADDON_VERSION}});
             }
@@ -1451,9 +1456,8 @@ const nuvioOriginal = {
       const cast = topCast(details).map((c) => c.name);
       const director = topDirectors(details).map((c) => c.name);
       const writer = topWriters(details).map((c) => c.name);
-      const overview = [statusFailed ? "بيانات غير محدثة — تعذر التحقق" : null, status.label, status.secondaryLabel, resolveArabicOrEnglishOverview(details)].filter(Boolean).join(" • ");
-      // With seasons missing, the counts and the next episode could be wrong.
-      const lastLine = isMovie ? describeMoney(details) : videosHealth.failed ? "" : describeEpisodes(videos, status.label);
+      const calendar = isMovie ? movieCalendar(details, metaTodayStr) : null;
+      const page = readPageFacts(details, status, { isMovie, isUnverified: statusFailed, overview: resolveArabicOrEnglishOverview(details), calendar });
       const runtimeMins = resolveRuntimeMinutes(details, isMovie);
 
       const metaObj = {
@@ -1464,10 +1468,11 @@ const nuvioOriginal = {
         poster: directPosterUrl,
         background: toBackground(details.backdrop_path),
         logo: extractBestLogoUrl(details),
-        description: [overview, lastLine].filter(Boolean).join("\n"),
+        // With seasons missing, the counts and the next episode could be wrong.
+        description: describePage(page, videosHealth.failed ? [] : videos),
         releaseInfo: year || undefined,
         released: releasedIso,
-        status: isMovie ? resolveMovieStatus(details, movieCalendar(details, metaTodayStr)) : details.status || undefined,
+        status: isMovie ? resolveMovieStatus(details, calendar) : details.status || undefined,
         lastAirDate: (!isMovie && details.last_air_date) || undefined,
         runtime: runtimeMins ? `${runtimeMins} min` : undefined,
         imdbRating: imdbRating || undefined,
@@ -1502,7 +1507,7 @@ const nuvioOriginal = {
         "X-Nuvio-Dynamic": isDynamicMeta ? "1" : "0"
       };
       const resp = new Response(body, { headers: cacheHeaders });
-      if (!statusFailed && !partialDegraded) storeGood(ctx, cache, cleanMetaCacheKey, metaLastGoodKey, body, cacheHeaders, metaTtl, lastGoodLifetimeSec([metaObj], isEarlyPosterUrl(directPosterUrl)));
+      if (!statusFailed && !partialDegraded) storeGood(ctx, cache, cleanMetaCacheKey, metaLastGoodKey, body, cacheHeaders, metaTtl, lastGoodLifetimeSec([{ description: status.label }], isEarlyPosterUrl(directPosterUrl)), `${body.slice(0, -1)},"page":${JSON.stringify(page)}}`);
       else if (!statusFailed) {
         cacheLater(ctx, cache, cleanMetaCacheKey, new Response(body, { headers: cacheHeaders }));
         if (videosHealth.failed) resp.headers.set("X-Nuvio-Degraded", "partial");

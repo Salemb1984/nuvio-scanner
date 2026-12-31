@@ -32,6 +32,7 @@ test("backup copies: an ongoing series lasts 24 hours, a finished one seven days
 test("backup copies: a date that has passed is not announced as upcoming, a later one still is", async () => {
   const nextEpisode = (day) => ({ next_episode_to_air: { season_number: 1, episode_number: 21, air_date: day } });
   const premiere = (day) => ({ first_air_date: day, last_air_date: null, last_episode_to_air: null, next_episode_to_air: { season_number: 1, episode_number: 1, air_date: day } });
+  const onPage = /القادمة: /; // the details page names the day of the week
   for (const [details, announced] of [[nextEpisode, /^مستمر • قادم \d/], [premiere, /^قريباً \d/]]) {
     for (const [daysAhead, kept] of [[1, false], [5, true]]) await withSeries(async (w) => {
       w.details = details(riyadhDay(w.now + daysAhead * DAY));
@@ -43,7 +44,7 @@ test("backup copies: a date that has passed is not announced as upcoming, a late
       for (const path of [SEARCH, META]) {
         const { item, headers } = await w.get(path);
         assert.equal(headers.get("X-Nuvio-Cache"), "STALE");
-        assert.equal(announced.test(item.description), kept, `${path} in ${daysAhead} days`);
+        assert.equal((path === META ? onPage : announced).test(item.description), kept, `${path} in ${daysAhead} days`);
         if (kept) assert.equal(item.poster, live.poster);
         else assert.match(item.poster, /^https:\/\/image\.tmdb\.org\//);
       }

@@ -3,6 +3,12 @@ import worker from "../../worker.js";
 import { SNAPSHOT_POINTER_KV_KEY, getSnapshotSlotKeys } from "../../src/shared/poster-state.mjs";
 import { resetSnapshotStoreCache } from "../../src/worker/snapshot-store.mjs";
 
+// The badge as the poster has it, or null for a poster without one.
+export function badgeOf(item) {
+  const [, encoded] = /\/p11\/\d+\/\w+\/([\w-]+)\//.exec(item?.poster || "") || [];
+  return encoded ? Buffer.from(encoded, "base64url").toString("utf8").split("|")[0] : null;
+}
+
 export const RealDate = Date;
 export const riyadhDay = (ms = Date.now()) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Riyadh" }).format(new RealDate(ms));
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -51,7 +57,7 @@ export async function withSeries(fn) {
       await Promise.allSettled(pending);
       return { status: res.status, headers: res.headers, bytes };
     },
-    async label(path) { return (await w.get(path)).item?.description?.split(/ • |\n/)[0] ?? null; }
+    async label(path) { return badgeOf((await w.get(path)).item); }
   };
   const env = { TMDB_API_KEY: "k", STATUS_KEY: "s", EARLY_KV: { async get(k) { return kv.has(k) ? structuredClone(kv.get(k)) : null; }, async put() { w.kvPuts++; } } };
   globalThis.caches = { default: {
