@@ -54,6 +54,18 @@ export function isComingDateDue(label, todayStr, writtenDay = null) {
   return date <= todayStr;
 }
 
+// The day in "قادم 7 يناير", "قريباً 7 يناير 2027" or "موسم 2 قريباً 7 يناير" if it is still ahead.
+// Without a year it is the first such day from today on.
+export function comingDay(label, todayStr) {
+  const [, day, month, year] = /(?:^قادم|قريباً) (\d{1,2}) (\S+)(?: (\d{4}))?$/.exec(label || "") || [];
+  const index = ARABIC_MONTHS.indexOf(month);
+  if (index < 0) return null;
+  const inYear = (y) => `${y}-${String(index + 1).padStart(2, "0")}-${day.padStart(2, "0")}`;
+  const thisYear = Number(todayStr.slice(0, 4)), found = inYear(year || thisYear);
+  if (found > todayStr) return found;
+  return year || found === todayStr ? null : inYear(thisYear + 1);
+}
+
 export function formatArabicComingDate(dateString, todayStr = releaseDay()) {
   if (!dateString) return "قريباً";
   const d = new Date(dateString + "T00:00:00Z");

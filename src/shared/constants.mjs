@@ -3,12 +3,12 @@
  * Used by both Cloudflare Worker (worker.js) and External Scanner (scanner.mjs).
  */
 
-export const ADDON_VERSION = "9.5.9";
-export const RENDER_VERSION = "9.5.9";
+export const ADDON_VERSION = "9.5.10";
+export const RENDER_VERSION = "9.5.10";
 // Identifies the drawing itself. Raise it only when a badge looks different: every other release
 // must keep the posters that are already drawn.
 export const POSTER_ART_VERSION = "2";
-export const SCANNER_VERSION = "9.5.9";
+export const SCANNER_VERSION = "9.5.10";
 export const STATIC_ADDON_ID = "com.nuvio.ultimate.tmdb.pro";
 
 export const LOCK_NAMESPACE = "v-lock-kv-v1";

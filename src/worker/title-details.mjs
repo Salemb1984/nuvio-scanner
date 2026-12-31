@@ -1,7 +1,6 @@
 // Fields of the details page that Nuvio reads besides the standard Stremio ones. All of them come
 // from the TMDB details document that the page already requests.
 import { MOVIE_WINDOW } from "../shared/constants.mjs";
-import { formatArabicDayMonth, releaseDay } from "../shared/calendar.mjs";
 
 const CAST_SIZE = 30;
 const LINKED_CAST_SIZE = 6; // names in the standard `cast` and `links` fields
@@ -156,120 +155,6 @@ export function resolveMovieStatus(details, calendar) {
   if (calendar.hasHomeRelease) return "صدر رقميًا";
   if (calendar.hasTheatrical && calendar.daysSinceRelease <= MOVIE_WINDOW) return "في السينما";
   return (!isOut && details?.status) || "Released";
-}
-
-const MIN_AMOUNT_USD = 1000; // smaller amounts on TMDB are mostly entry mistakes
-function formatDollars(amount) {
-  if (amount < 1e6) return `${amount.toLocaleString("en-US")} دولار`;
-  const millions = Math.round(amount / 1e5) / 10;
-  return millions < 1000 ? `${millions} مليون دولار` : `${Math.round(amount / 1e8) / 10} مليار دولار`;
-}
-
-// Neither app has a field for these, so they are the last line of the description.
-export function describeMoney(details) {
-  return [["التكلفة", details?.budget], ["الإيرادات", details?.revenue]]
-    .filter(([, amount]) => Number(amount) >= MIN_AMOUNT_USD)
-    .map(([label, amount]) => `${label}: ${formatDollars(Number(amount))}`)
-    .join(" • ");
-}
-
-// "3 مواسم" but "11 موسمًا": the form of an Arabic noun follows the last two digits.
-function countArabic(n, { one, two, few, many, hundred }) {
-  if (n === 1) return one;
-  if (n === 2) return two;
-  const rest = n % 100;
-  return `${n} ${rest >= 3 && rest <= 10 ? few : rest >= 11 ? many : hundred}`;
-}
-const SEASONS = { one: "موسم واحد", two: "موسمان", few: "مواسم", many: "موسمًا", hundred: "موسم" };
-const EPISODES = { one: "حلقة واحدة", two: "حلقتان", few: "حلقات", many: "حلقة", hundred: "حلقة" };
-const WEEKDAYS = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
-const NEXT_EPISODE = "القادمة: ";
-const TODAY_EPISODE = "اليوم: ";
-
-// "الحلقة 17", "الحلقتان 17 و18", "الحلقات 17 إلى 20" or "الحلقات 17 و19 و20".
-function nameEpisodes(numbers) {
-  if (numbers.length < 3) return `${numbers.length === 1 ? "الحلقة" : "الحلقتان"} ${numbers.join(" و")}`;
-  const isRun = numbers.at(-1) - numbers[0] === numbers.length - 1;
-  return `الحلقات ${isRun ? `${numbers[0]} إلى ${numbers.at(-1)}` : numbers.join(" و")}`;
-}
-
-// How many episodes are out, when only some are.
-function countEpisodes(aired, total) {
-  if (!aired || aired === total) return countArabic(total, EPISODES);
-  if (aired > 2) return `صدرت ${aired} من ${countArabic(total, EPISODES)}`;
-  return `صدرت ${countArabic(aired, EPISODES)} من ${total === 2 ? "حلقتين" : total}`;
-}
-
-// Whether "اليوم ح17-18" on the poster already names these episodes.
-function isOnTodayBadge(badge, numbers) {
-  const [, from, to = from] = /^اليوم ح(\d+)(?:-(\d+))?/.exec(badge || "") || [];
-  return numbers.every((number) => number >= Number(from) && number <= Number(to));
-}
-
-// The last line of a series: what comes out later today and next, and how many seasons and episodes the page lists.
-// `badge` is what the poster says; "موسم 2 قريباً 7 يناير" already announces the first episode.
-export function describeEpisodes(videos, badge, nowMs = Date.now()) {
-  const regular = (Array.isArray(videos) ? videos : []).filter((v) => v?.season > 0)
-    .sort((a, b) => a.season - b.season || a.episode - b.episode);
-  if (!regular.length) return "";
-  const today = releaseDay(nowMs), tomorrow = Date.parse(`${today}T21:00:00Z`); // midnight in Riyadh
-  const times = regular.map((v) => Date.parse(v.released));
-  // An episode without a date is out if a later one is.
-  const lastAired = times.findLastIndex((at) => at <= nowMs);
-  const aired = times.filter((at, i) => at <= nowMs || (Number.isNaN(at) && i < lastAired)).length;
-
-  // The first season among these episodes, and their numbers.
-  const group = (isIncluded) => {
-    const found = regular.filter((_, i) => isIncluded(times[i])), season = found[0]?.season;
-    return { season, numbers: found.filter((v) => v.season === season).map((v) => v.episode) };
-  };
-  const tonight = group((at) => at > nowMs && at < tomorrow);
-  // No hour is given: many sources know only the day.
-  const todayPart = tonight.numbers.length && !isOnTodayBadge(badge, tonight.numbers)
-    ? `${TODAY_EPISODE}الموسم ${tonight.season} ${nameEpisodes(tonight.numbers)}` : "";
-
-  const nextAt = Math.min(...times.filter((at) => at >= tomorrow));
-  let nextPart = "";
-  if (Number.isFinite(nextAt)) {
-    const day = releaseDay(nextAt), date = formatArabicDayMonth(day);
-    const { season, numbers } = group((at) => at >= tomorrow && releaseDay(at) === day);
-    if (!(numbers[0] === 1 && badge === `موسم ${season} قريباً ${date}`)) {
-      const weekday = WEEKDAYS[new Date(`${day}T00:00:00Z`).getUTCDay()], year = day.slice(0, 4);
-      nextPart = `${NEXT_EPISODE}الموسم ${season} ${nameEpisodes(numbers)}، ${weekday} ${date}${year === today.slice(0, 4) ? "" : ` ${year}`}`;
-    }
-  }
-  return [todayPart, nextPart, countArabic(new Set(regular.map((v) => v.season)).size, SEASONS), countEpisodes(aired, regular.length)].filter(Boolean).join(" • ");
-}
-
-// How long a page may be kept before its episode line is wrong: until the next episode, or until
-// midnight in Riyadh when it announces a day. A series with nothing to come has no such limit.
-const MIN_EPISODE_TTL_SEC = 60;
-export function secondsToEpisodeChange(videos, nowMs = Date.now()) {
-  const nextAt = Math.min(...(Array.isArray(videos) ? videos : []).filter((v) => v?.season > 0).map((v) => Date.parse(v.released)).filter((at) => at > nowMs));
-  if (!Number.isFinite(nextAt)) return Infinity;
-  const midnight = Date.parse(`${releaseDay(nowMs)}T21:00:00Z`);
-  return Math.max(MIN_EPISODE_TTL_SEC, Math.floor((Math.min(nextAt, midnight) - nowMs) / 1000));
-}
-
-// The description of a series page saved earlier today, with its episode line as of now.
-export function refreshEpisodeLine({ description, videos }, nowMs = Date.now()) {
-  const lines = String(description || "").split("\n");
-  const line = describeEpisodes(videos, lines[0].split(" • ")[0], nowMs);
-  const seasons = line.split(" • ").at(-2);
-  if (lines.length < 2 || !line || !lines.at(-1).split(" • ").includes(seasons)) return description;
-  return [...lines.slice(0, -1), line].join("\n");
-}
-
-// For a line saved on an earlier day. `isPast(text)` tells whether a text names a day that has come.
-// More episodes may be out since then, so only their total is kept.
-export function dropPastEpisode(line, isPast) {
-  const parts = line.split(" • ");
-  if (parts[0].startsWith(TODAY_EPISODE + "الموسم ")) parts.shift();
-  if (parts[0].startsWith(NEXT_EPISODE) && isPast(parts[0])) parts.shift();
-  return parts.map((part) => {
-    const total = part.match(/^صدرت (?:حلقة واحدة|حلقتان|\d+) من (\d+|حلقتين)/)?.[1];
-    return total ? countArabic(total === "حلقتين" ? 2 : Number(total), EPISODES) : part;
-  }).join(" • ");
 }
 
 // TMDB leaves episode_run_time empty for most series; the latest episode still has its length.

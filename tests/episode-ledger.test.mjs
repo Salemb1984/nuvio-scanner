@@ -10,7 +10,7 @@ test("home, search, details, home: every path shows the episode search discovere
     const found = (await w.get(search("abc"))).item;
     assert.match(found.description, /^اليوم ح20/);
     const details = (await w.get(META)).item;
-    assert.match(details.description, /^اليوم ح20/);
+    assert.match(details.description, /\nاليوم: الحلقة 20/);
     const before = w.calls.length;
     const home = await w.get(HOME);
     assert.match(home.item.description, /^اليوم ح20/);
