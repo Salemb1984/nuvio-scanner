@@ -14,6 +14,7 @@ import { buildPersonMeta, describeDepartment, findPeople, selectWorks } from "./
 import { isArabicText, tidyQuery } from "./src/shared/search-text.mjs";
 import { searchTitles, suggestTitles } from "./src/worker/title-search.mjs";
 import { UNRELEASED_STATUS, adaptMetaForMobile, buildAppExtras, extractTrailers, resolveMovieStatus, topWriters, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
+import { isUnwantedWork } from "./src/shared/content-filter.mjs";
 import { findArabicStory, translateQueuedStories } from "./src/worker/story-translator.mjs";
 import { RAMADAN_CATALOG_ID, beganInRamadan, isRamadanGenre, ramadanListUrl, sortRamadanFirst } from "./src/shared/ramadan.mjs";
 import { UNVERIFIED_NOTE, describePage, readPageFacts, secondsToEpisodeChange } from "./src/worker/title-description.mjs";
@@ -55,7 +56,6 @@ import {
   getBatchInfoFromSeason,
   isPureLatinEnglish,
   findArabicTitle,
-  isLowVoteLgbtWork,
   isTodayCatalogLabel,
   getTodayCatalogRank,
   resolveArabicOrEnglishOverview
@@ -1891,7 +1891,7 @@ const nuvioOriginal = {
           (Array.isArray(details.origin_country) && details.origin_country.includes("IN")) ||
           (Array.isArray(details.production_countries) && details.production_countries.some((c) => c.iso_3166_1 === "IN"));
 
-        if (isIndianBlocked || isLowVoteLgbtWork(details, item, isMovie)) {
+        if (isIndianBlocked || isUnwantedWork(details, item, isMovie)) {
           saveItem(item, { skip: true, reason: "blocked" }, cfg.ttlStable);
           return;
         }
@@ -2486,7 +2486,7 @@ async function buildEarlyCatalogLiveFallback(mediaType, apiKey, env, cache, work
       `https://api.themoviedb.org/3/${endpointType}/${tmdbId}?api_key=${apiKey}&language=en-US&append_to_response=${append}${season ? `,season/${season}` : ""}`,
       900, 4000, 0, itemHealth
     );
-    if (!details?.id || !details.poster_path) return null;
+    if (!details?.id || !details.poster_path || isUnwantedWork(details, null, isMovie)) return null;
     const status = isMovie
       ? await determineMovieStatusAndAwards(details, awardsDb, env)
       : await determineSeriesStatus(details, apiKey, env, undefined, itemHealth);

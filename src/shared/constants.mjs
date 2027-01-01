@@ -47,11 +47,6 @@ export const EXCLUDED_INDIAN_LANGS_PARAM = "hi|ta|ml|te|kn|mr|bn|pa|gu|or|as";
 export const EXCLUDED_TV_GENRES = new Set([10763, 10764, 10767]);
 export const EXCLUDED_TODAY_TV_GENRES = new Set([10763, 10764, 10766, 10767]);
 
-export const BLOCKED_LGBT_KEYWORDS = [
-  "boys' love", "girls' love", "lgbt", "lgbtq", "queer",
-  "same-sex romance", "gay romance", "lesbian romance"
-];
-
 export const GUARANTEED_OSCAR_IDS = new Set([
   597, 155, 27205, 157336, 129, 496243, 872585, 475557, 438631, 693134,
   238, 240, 424, 13, 122, 120, 121, 98, 680, 274, 769, 14, 857, 603, 197,
