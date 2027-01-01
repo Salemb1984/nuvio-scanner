@@ -1,6 +1,6 @@
-// Titles that the lists, the search and the works of a person leave out: works about a same-sex
-// relationship and works that live on sex, unless they are well known or Arabic. A title page that the app opens
-// from somewhere else still works.
+// Titles that the lists and the works of a person leave out: works about a same-sex relationship and
+// works that live on sex, unless they are well known or Arabic. A search by title still finds them,
+// and a title page that the app opens from somewhere else still works.
 
 // A title with fewer votes on TMDB than this is left out.
 const MIN_VOTES_SAME_SEX_STORY = { movie: 150, series: 100 };

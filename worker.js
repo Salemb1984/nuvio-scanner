@@ -1769,11 +1769,13 @@ const nuvioOriginal = {
       };
 
       const tvExcludeSet = isTodayCatalog ? EXCLUDED_TODAY_TV_GENRES : EXCLUDED_TV_GENRES;
+      // Whoever types a title wants it, also one that the lists leave out.
+      const isTitleSearch = catalogId === "mov-search" || catalogId === "tv-search";
       const isListable = (item) => {
         if (!item || !item.poster_path) return false;
         const itemIsMovie = item._resolvedType === "movie";
-        if (EXCLUDED_INDIAN_LANGS.has(item.original_language)) return false;
-        if (Array.isArray(item.origin_country) && item.origin_country.includes("IN")) return false;
+        if (!isTitleSearch && EXCLUDED_INDIAN_LANGS.has(item.original_language)) return false;
+        if (!isTitleSearch && Array.isArray(item.origin_country) && item.origin_country.includes("IN")) return false;
         if (extraFilter === "Animation" && item.original_language === "ja") return false;
         if (extraFilter === "Asian" && (item.original_language === "ko" || (Array.isArray(item.genre_ids) && item.genre_ids.includes(16)))) return false;
         if (!itemIsMovie && Array.isArray(item.genre_ids)) {
@@ -1891,7 +1893,7 @@ const nuvioOriginal = {
           (Array.isArray(details.origin_country) && details.origin_country.includes("IN")) ||
           (Array.isArray(details.production_countries) && details.production_countries.some((c) => c.iso_3166_1 === "IN"));
 
-        if (isIndianBlocked || isUnwantedWork(details, item, isMovie)) {
+        if (!isTitleSearch && (isIndianBlocked || isUnwantedWork(details, item, isMovie))) {
           saveItem(item, { skip: true, reason: "blocked" }, cfg.ttlStable);
           return;
         }
