@@ -69,14 +69,21 @@ test("a title without keywords can be left out by hand", () => {
   assert.ok(isUnwantedWork({ id: 1873175, vote_count: 3 }, null, true));
 });
 
-test("lists and the search leave such a series out, and its page still opens", async () => {
+test("lists leave such a series out, a search by title finds it, and its page opens", async () => {
   await withSeries(async (w) => {
     w.air(1, [1, 2], riyadhDay(w.now - 400 * 86400000));
     w.details = { status: "Ended", vote_count: 99, keywords: { results: [{ name: "boys' love (bl)" }] } };
-    for (const path of [search("test"), "/catalog/series/tv-popular/genre=Asian.json"]) assert.equal((await w.get(path)).body.metas.length, 0, path);
+    const LIST = "/catalog/series/tv-popular/genre=Asian.json";
+    assert.equal((await w.get(LIST)).body.metas.length, 0);
+    assert.equal((await w.get(search("test"))).body.metas.length, 1);
     assert.equal((await w.get(META)).item.name, "Test Drama");
     w.store.clear();
     w.details.vote_count = 100;
+    assert.equal((await w.get(LIST)).body.metas.length, 1);
+    // The same for a country that the lists leave out.
+    w.store.clear();
+    w.details = { origin_country: ["IN"], original_language: "hi" };
+    assert.equal((await w.get(LIST)).body.metas.length, 0);
     assert.equal((await w.get(search("test"))).body.metas.length, 1);
   });
 });

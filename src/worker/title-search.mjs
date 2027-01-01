@@ -13,7 +13,10 @@ const fold = (text) => foldName(String(text || "").replace(/&/g, " and "));
 const joined = (text) => fold(text).replace(/ /g, "");
 const withoutArticle = (text) => text.replace(/^(the|a|an) (?=.)/, "");
 const titlesOf = (item) => [item?.title, item?.name, item?.original_title, item?.original_name].filter(Boolean);
-const isShown = (item) => Boolean(item?.id && item.poster_path);
+const hasPoster = (item) => Boolean(item?.id && item.poster_path);
+// Everything that was found is shown; what has no poster comes after the rest.
+const postersFirst = (items) => items.filter((item) => item?.id).sort((a, b) => hasPoster(b) - hasPoster(a));
+const mergeWorks = (...lists) => postersFirst([...new Map(lists.flat().map((item) => [item?.id, item])).values()]);
 
 // The query starts the title, or all of its words are in it.
 export function matchesTitle(query, item) {
@@ -82,12 +85,13 @@ const fameOf = (items) => Math.max(0, ...items.map((item) => Number(item.popular
 // Everything the pages of a corrected search need, so that they agree on the order. `items` is null
 // when there is nothing better than TMDB's own answer.
 async function buildCorrection(query, original, { search, suggest }) {
+  const own = original.results || [];
   if (isArabicText(query)) {
     const plain = tidyQuery(query);
     for (const spelling of [...(plain === query ? [] : [plain]), ...titleSpellings(plain)]) {
       const doc = await search(spelling);
       if (!doc) return { items: null, isIncomplete: true };
-      if (doc.results?.some(isShown)) return { items: doc.results.filter(isShown), text: spelling, pages: doc.total_pages };
+      if (doc.results?.some(hasPoster)) return { items: mergeWorks(doc.results, own), text: spelling, pages: doc.total_pages };
     }
     return { items: null };
   }
@@ -95,16 +99,15 @@ async function buildCorrection(query, original, { search, suggest }) {
   const answers = await Promise.all(corrections.map(({ text }) => search(text)));
   const groups = answers.map((doc, i) => ({
     ...corrections[i], pages: doc?.total_pages,
-    items: (doc?.results || []).filter((item) => isShown(item) && matchesTitle(corrections[i].text, item))
-  })).filter((group) => group.items.length).sort((a, b) => fameOf(b.items) - fameOf(a.items));
+    items: (doc?.results || []).filter((item) => matchesTitle(corrections[i].text, item))
+  })).filter((group) => group.items.some(hasPoster)).sort((a, b) => fameOf(b.items) - fameOf(a.items));
   const isPartial = isIncomplete || answers.some((doc) => !doc);
   if (!groups.length) return { items: null, isIncomplete: isPartial };
 
-  const own = (original.results || []).filter(isShown);
-  const ownDistance = Math.min(Infinity, ...own.flatMap(titlesOf).map((title) => closestText(query, title)?.distance ?? Infinity));
+  const ownDistance = Math.min(Infinity, ...own.filter(hasPoster).flatMap(titlesOf).map((title) => closestText(query, title)?.distance ?? Infinity));
   const corrected = groups.flatMap((group) => group.items);
   const isOwnCloser = ownDistance < Math.min(...groups.map((group) => group.distance));
-  const items = [...new Map((isOwnCloser ? [...own, ...corrected] : [...corrected, ...own]).map((item) => [item.id, item])).values()];
+  const items = isOwnCloser ? mergeWorks(own, corrected) : mergeWorks(corrected, own);
   return { items, text: groups[0].text, pages: groups[0].pages, isStrict: true, isIncomplete: isPartial };
 }
 
@@ -118,7 +121,7 @@ export async function searchTitles(query, page, { search, suggest, load, save })
   let first = null;
   const asTyped = async (isIncomplete = false) => {
     const doc = page === 1 && first ? first : await search(query, page);
-    return Array.isArray(doc?.results) ? { results: doc.results, hasMore: page < doc.total_pages, isIncomplete } : null;
+    return Array.isArray(doc?.results) ? { results: postersFirst(doc.results), hasMore: page < doc.total_pages, isIncomplete } : null;
   };
   if (!isCorrectable) return asTyped();
 
@@ -130,7 +133,7 @@ export async function searchTitles(query, page, { search, suggest, load, save })
   }
   if (page === 1 || !correction) {
     if (!Array.isArray(first?.results)) return null;
-    if (first.results.some((item) => isShown(item) && (isArabic || matchesTitle(query, item)))) {
+    if (first.results.some((item) => hasPoster(item) && (isArabic || matchesTitle(query, item)))) {
       // TMDB has learned this title since the correction was saved: the later pages must not use it.
       if (correction?.items) save({ items: null });
       return asTyped();
@@ -151,5 +154,5 @@ export async function searchTitles(query, page, { search, suggest, load, save })
   const next = await search(text, tmdbPage);
   if (!Array.isArray(next?.results)) return null;
   const known = new Set(items.map((item) => item.id));
-  return { results: next.results.filter((item) => !known.has(item.id) && (!isStrict || matchesTitle(text, item))), hasMore, isIncomplete };
+  return { results: postersFirst(next.results).filter((item) => !known.has(item.id) && (!isStrict || matchesTitle(text, item))), hasMore, isIncomplete };
 }

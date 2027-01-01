@@ -10,10 +10,10 @@ const down = () => json({}, 503);
 const work = (id, title, extra = {}) => ({ id, title, name: title, poster_path: "/p.jpg", original_language: "en", genre_ids: [18], popularity: 10, vote_average: 8, release_date: "2014-01-01", first_air_date: "2014-01-01", overview: "Story.", ...extra });
 
 // `tmdb` maps a query to its results, `cinemeta` and `tvmaze` to the titles they suggest.
-async function withSearch({ tmdb = {}, cinemeta = {}, tvmaze = {} }, fn) {
+async function withSearch({ tmdb = {}, cinemeta = {}, tvmaze = {}, cinemetaMeta }, fn) {
   const prev = { fetch: globalThis.fetch, caches: globalThis.caches };
   const store = new Map(), byId = new Map(Object.values(tmdb).flat().map((item) => [item.id, item]));
-  const world = { calls: [], tmdb, cinemeta, tvmaze, store };
+  const world = { calls: [], tmdb, cinemeta, tvmaze, cinemetaMeta, store };
   let used = 0;
   globalThis.caches = { default: {
     async match(req) { used++; return store.get(req.url)?.clone(); },
@@ -27,6 +27,7 @@ async function withSearch({ tmdb = {}, cinemeta = {}, tvmaze = {} }, fn) {
       world.calls.push("cinemeta:" + text);
       return typeof world.cinemeta === "function" ? world.cinemeta() : json({ metas: (world.cinemeta[text] || []).map((name) => ({ name })) });
     }
+    if (hostname === "v3-cinemeta.strem.io" && world.cinemetaMeta) return world.cinemetaMeta();
     if (hostname === "api.tvmaze.com") {
       const text = searchParams.get("q");
       world.calls.push("tvmaze:" + text);
@@ -51,7 +52,7 @@ async function withSearch({ tmdb = {}, cinemeta = {}, tvmaze = {} }, fn) {
     const res = await worker.fetch(new Request("https://w.dev" + path), env, { waitUntil(p) { pending.push(p); } });
     const { metas } = await res.json();
     for (let i = 0; i < pending.length; i++) await pending[i];
-    return { names: metas.map((m) => m.name), ids: metas.map((m) => Number(m.id.slice(2))), calls: [...world.calls], used, status: res.status, degraded: res.headers.get("X-Nuvio-Degraded"), cacheControl: res.headers.get("Cache-Control") };
+    return { metas, names: metas.map((m) => m.name), ids: metas.map((m) => Number(m.id.slice(2))), calls: [...world.calls], used, status: res.status, degraded: res.headers.get("X-Nuvio-Degraded"), cacheControl: res.headers.get("Cache-Control") };
   };
   resetSnapshotStoreCache();
   try { return await fn(world); } finally { globalThis.fetch = prev.fetch; globalThis.caches = prev.caches; resetSnapshotStoreCache(); }
@@ -166,7 +167,7 @@ test("a match on a later page of TMDB's own answer does not interrupt a correcte
   // The query itself matches a title on its second page only.
   const latin = { tmdb: { "batmn": [...series(500, 20, "Alias"), work(600, "Batmn")], "Batman": series(100, 60, "Batman") }, cinemeta: { batmn: ["Batman"] } };
   const arabic = { tmdb: { "لعبه العروش": [...series(500, 20, "Alias").map((item) => ({ ...item, poster_path: null })), work(600, "لعبه العروش")], "لعبة العروش": series(100, 60, "Thrones") } };
-  for (const [query, world, count] of [["batmn", latin, 80], ["لعبه العروش", arabic, 60]]) {
+  for (const [query, world, count] of [["batmn", latin, 80], ["لعبه العروش", arabic, 80]]) {
     await withSearch(world, async (w) => {
       const { pages, ids } = await readPages(w, query);
       assert.equal(pages.length, count / 20, query);
@@ -282,44 +283,76 @@ test("letters, words and spellings are compared as people type them", () => {
   assert.deepEqual(titleSpellings("batman"), []);
 });
 
-const hidden = (from, count) => series(from, count, "Hidden").map((item) => ({ ...item, poster_path: null }));
-
+// In the later pages of a corrected search only the works that match the correction are kept.
 // Series, because a list of films needs the awards to count as complete.
 test("a page with nothing to show does not hide the pages after it", async () => {
-  const tmdb = { batman: [...series(100, 20, "Batman"), ...hidden(200, 20), ...series(300, 25, "Batman"), ...hidden(400, 35)] };
-  await withSearch({ tmdb }, async (w) => {
+  const corrected = [...series(100, 20, "Batman"), ...series(200, 20, "Unrelated"), ...series(300, 25, "Batman"), ...series(400, 35, "Unrelated")];
+  await withSearch({ tmdb: { Batman: corrected }, cinemeta: { batmn: ["Batman"] } }, async (w) => {
     const expected = [...series(100, 20, ""), ...series(300, 25, "")].map((item) => item.id);
-    const { ids, pages } = await readPages(w, "batman", undefined, "series");
+    const { ids, pages } = await readPages(w, "batmn", undefined, "series");
     assert.deepEqual(ids, expected);
-    assert.deepEqual(pages.map((page) => page.calls.at(-1)), ["tmdb:batman:1", "tmdb:batman:3", "tmdb:batman:4"], "the next page follows the last one that was read");
-    assert.deepEqual((await readPages(w, "batman", undefined, "series")).ids, expected, "from the cache as well");
+    assert.deepEqual(pages.slice(1).map((page) => page.calls), [["tmdb:Batman:2", "tmdb:Batman:3"], ["tmdb:Batman:4"]], "the next page follows the last one that was read, and the correction is read once");
+    assert.ok(pages.every((page) => page.used <= 45));
+    assert.deepEqual((await readPages(w, "batmn", undefined, "series")).ids, expected, "from the cache as well");
 
     // The saved pages are gone, only their last good copies are left, and TMDB is down.
     for (const key of [...w.store.keys()]) if (/__catalog-c/.test(key)) w.store.delete(key);
-    w.tmdb.batman = down;
-    assert.deepEqual((await readPages(w, "batman", undefined, "series")).ids, expected, "and from the last good copies");
+    w.tmdb.Batman = down;
+    assert.deepEqual((await readPages(w, "batmn", undefined, "series")).ids, expected, "and from the last good copies");
   });
 });
 
 test("at most two further pages are asked for, and none when one title is left", async () => {
-  await withSearch({ tmdb: { batman: [...hidden(100, 60), ...series(300, 5, "Batman")] } }, async (w) => {
-    const { ids, calls, status } = await w.search("batman");
-    assert.deepEqual([ids, status], [[], 200]);
-    assert.deepEqual(calls.filter((call) => /^tmdb:batman:/.test(call)), ["tmdb:batman:1", "tmdb:batman:2", "tmdb:batman:3"]);
-  });
-  await withSearch({ tmdb: { batman: [...series(100, 1, "Batman"), ...hidden(200, 39)] } }, async (w) => {
-    const { ids, calls } = await w.search("batman");
-    assert.deepEqual([ids, calls], [[100], ["tmdb:batman:1"]]);
+  const pagesOf = (...titles) => titles.flatMap((title, i) => series(100 * (i + 1), 20, title));
+  for (const [titles, left, calls] of [
+    [["Batman", "Unrelated", "Unrelated", "Unrelated", "Batman"], 0, ["tmdb:Batman:2", "tmdb:Batman:3", "tmdb:Batman:4"]],
+    [["Batman", "Unrelated", "Unrelated"], 1, ["tmdb:Batman:2"]]
+  ]) {
+    const corrected = pagesOf(...titles);
+    if (left) corrected[25] = work(999, "Batman Returns");
+    await withSearch({ tmdb: { Batman: corrected }, cinemeta: { batmn: ["Batman"] } }, async (w) => {
+      await w.search("batmn");
+      const second = await w.search("batmn", { skip: 20 });
+      assert.deepEqual([second.ids.length, second.status, second.calls], [left, 200, calls]);
+    });
+  }
+});
+
+test("a search by title leaves no work out: any genre, without a poster, and under its own name if it has no other", async () => {
+  const noPoster = { poster_path: null };
+  const tmdb = {
+    survivor: [work(1, "Survivor Lost", noPoster), work(2, "Survivor", { genre_ids: [10764] }), work(3, "Survivor News", { genre_ids: [10763] }), work(4, "Survivor Talk", { genre_ids: [10767] }), work(5, "生存者", { original_language: "ja" })],
+    "رامز": [work(6, "رامز القادم", { ...noPoster, original_language: "ar" })]
+  };
+  for (const type of ["series", "movie"]) {
+    await withSearch({ tmdb }, async (w) => {
+      const { names, metas } = await w.search("survivor", { type });
+      assert.deepEqual(names, ["Survivor", "Survivor News", "Survivor Talk", "生存者", "Survivor Lost"], "without a poster comes last");
+      assert.ok(metas.slice(0, 4).every((meta) => meta.poster) && !metas[4].poster, "and no broken picture address");
+      assert.deepEqual((await w.search("survivor", { type })).names, names, "from the cache as well");
+      assert.deepEqual((await w.search("رامز", { type })).names, ["رامز القادم"]);
+    });
+  }
+});
+
+test("a name that could not be looked up does not hide the work, and is asked for again soon", async () => {
+  await withSearch({ tmdb: { survivor: [work(1, "Survivor"), work(5, "生存者", { original_language: "ja" })] }, cinemetaMeta: down }, async (w) => {
+    const first = await w.search("survivor", { type: "series" });
+    assert.deepEqual(first.names, ["Survivor", "生存者"]);
+    const [, page] = [...w.store].find(([key]) => /__catalog-c/.test(key));
+    assert.equal(page.headers.get("Cache-Control"), "public, max-age=60");
+    for (const key of [...w.store.keys()]) if (/__catalog-c/.test(key)) w.store.delete(key);
+    w.cinemetaMeta = () => json({ meta: { name: "The Survivor" } });
+    assert.deepEqual((await w.search("survivor", { type: "series" })).names, ["Survivor", "The Survivor"]);
   });
 });
 
-test("a corrected search also goes past a page with nothing to show", async () => {
-  const corrected = [...series(100, 20, "Batman"), ...series(200, 20, "Unrelated"), ...hidden(300, 20), ...series(400, 5, "Batman")];
-  await withSearch({ tmdb: { Batman: corrected }, cinemeta: { batmn: ["Batman"] } }, async (w) => {
-    const { ids, pages } = await readPages(w, "batmn");
-    assert.deepEqual(ids, [...series(100, 20, ""), ...series(400, 5, "")].map((item) => item.id));
-    assert.deepEqual(pages[1].calls, ["tmdb:Batman:2", "tmdb:Batman:3", "tmdb:Batman:4"], "the correction is read once");
-    assert.ok(pages.every((page) => page.used <= 45));
+test("a corrected search keeps what TMDB found without a poster, and such a work does not stop a correction", async () => {
+  const noPoster = { poster_path: null };
+  const tmdb = { batmn: [work(1, "Batmn", noPoster)], Batman: [work(2, "Batman Lost", noPoster), work(3, "Batman")], "لعبه": [work(4, "لعبه", noPoster)], "لعبة": [work(5, "لعبة")] };
+  await withSearch({ tmdb, cinemeta: { batmn: ["Batman"] } }, async (w) => {
+    assert.deepEqual((await w.search("batmn", { type: "series" })).ids, [3, 2, 1]);
+    assert.deepEqual((await w.search("لعبه", { type: "series" })).ids, [5, 4]);
   });
 });
 

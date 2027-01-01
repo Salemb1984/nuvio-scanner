@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.6.1 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.6.2 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -1769,7 +1769,10 @@ const nuvioOriginal = {
       };
 
       const tvExcludeSet = isTodayCatalog ? EXCLUDED_TODAY_TV_GENRES : EXCLUDED_TV_GENRES;
+      // Whoever types a title wants it: a search by title leaves out nothing that TMDB found.
+      const isTitleSearch = catalogId === "mov-search" || catalogId === "tv-search";
       const isListable = (item) => {
+        if (isTitleSearch) return Boolean(item?.id);
         if (!item || !item.poster_path) return false;
         const itemIsMovie = item._resolvedType === "movie";
         if (EXCLUDED_INDIAN_LANGS.has(item.original_language)) return false;
@@ -1891,7 +1894,7 @@ const nuvioOriginal = {
           (Array.isArray(details.origin_country) && details.origin_country.includes("IN")) ||
           (Array.isArray(details.production_countries) && details.production_countries.some((c) => c.iso_3166_1 === "IN"));
 
-        if (isIndianBlocked || isUnwantedWork(details, item, isMovie)) {
+        if (!isTitleSearch && (isIndianBlocked || isUnwantedWork(details, item, isMovie))) {
           saveItem(item, { skip: true, reason: "blocked" }, cfg.ttlStable);
           return;
         }
@@ -1914,6 +1917,11 @@ const nuvioOriginal = {
         entry.title = titleRes.title;
         if (titleRes.lookedUp) foundNames[item.id] = titleRes.title;
         if (titleRes.title) return;
+        if (isTitleSearch) {
+          entry.title = [details.title, details.name, item.title, item.name].find(Boolean);
+          entry.isNamePending = Boolean(titleRes.deferred || titleRes.transientError);
+          return;
+        }
         if (titleRes.deferred) deferredItemsCount++;
         else if (titleRes.transientError) { failedItemsCount++; warnOnce("title-temporary"); }
         else { shortestItemTtl=Math.min(shortestItemTtl,3600); saveItem(item, { skip: true, cachedDay: catalogTodayStr, cachedGenerationId: catalogGenTag }, 3600); }
@@ -1921,11 +1929,13 @@ const nuvioOriginal = {
 
       // 3. Badges. Episode lookups use what is left of the budget, the most recent episodes first.
       const named = pending.filter((entry) => entry.title).sort((a, b) => daysToNearestEpisode(a.details) - daysToNearestEpisode(b.details));
-      await mapWithConcurrencyLimit(named, 6, async ({ item, itemMediaType, isMovie, details, itemHealth, title }) => {
+      await mapWithConcurrencyLimit(named, 6, async ({ item, itemMediaType, isMovie, details, itemHealth, title, isNamePending }) => {
         const awardsDb = isMovie ? await getAwardsLazy() : null;
         const status = isMovie
           ? await determineMovieStatusAndAwards(details, awardsDb, env, itemHealth)
           : await determineSeriesStatus(details, apiKey, env, undefined, itemHealth, catalogSnap?.posterState);
+        // Without an answer about its name the work is shown, but not saved.
+        if (isNamePending) itemHealth.deferred = true;
         if (itemHealth.season) neededSeasons[item.id] = itemHealth.season;
         if (itemHealth.failed) failedItemsCount++;
         else if (itemHealth.deferred) deferredItemsCount++;
@@ -2224,7 +2234,7 @@ const INCOMPLETE_SEARCH_TTL_SEC = 600; // a source did not answer: ask it again 
 function openTitleSearch(searchQuery, { mediaType, catalogId, genre, apiKey, cache, ctx, workerOrigin, health }) {
   const query = searchQuery.trim(), answers = new Map();
   let correction, isLoaded = false;
-  const key = new Request(`${workerOrigin}/__title-correction-v1/${mediaType}/${encodeURIComponent(query.toLowerCase())}`, { method: "GET" });
+  const key = new Request(`${workerOrigin}/__title-correction-v2/${mediaType}/${encodeURIComponent(query.toLowerCase())}`, { method: "GET" });
   // A failed correction leaves the search as TMDB answered it, so it does not count as a fault.
   const askTmdb = (text, tmdbPage, isOptional) => fetchTmdbJsonSafe(
     buildTmdbUrl(mediaType, catalogId, genre, text, tmdbPage, apiKey), 1800,
