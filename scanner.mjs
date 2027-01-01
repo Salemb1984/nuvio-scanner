@@ -35,12 +35,12 @@ import {
   getTrueOfficialAiredEpisodeFromSeason,
   isPureLatinEnglish,
   findArabicTitle,
-  isLowVoteLgbtWork,
   isTodayCatalogLabel,
   getTodayCatalogRank,
   resolveArabicOrEnglishOverview
 } from "./src/shared/calendar.mjs";
 
+import { isUnwantedWork } from "./src/shared/content-filter.mjs";
 import { RAMADAN_CATALOG_ID, beganInRamadan, isRamadanGenre, ramadanListUrl, sortRamadanFirst } from "./src/shared/ramadan.mjs";
 import { STORY_QUEUE_KV_KEY, needsArabicStory, shortenStory, storyKey } from "./src/shared/stories.mjs";
 import {
@@ -2210,7 +2210,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
       EXCLUDED_INDIAN_LANGS.has(details.original_language) ||
       (Array.isArray(details.origin_country) && details.origin_country.includes("IN")) ||
       (Array.isArray(details.production_countries) && details.production_countries.some((c) => c.iso_3166_1 === "IN"));
-    if (isIndianBlocked || isLowVoteLgbtWork(details, item, isMovie)) return null;
+    if (isIndianBlocked || isUnwantedWork(details, item, isMovie)) return null;
 
     if (isTodayCatalog && Array.isArray(details.genres) && details.genres.some((g) => Number(g.id) === 10766)) {
       return null;

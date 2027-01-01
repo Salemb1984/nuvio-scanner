@@ -3,12 +3,12 @@
  * Used by both Cloudflare Worker (worker.js) and External Scanner (scanner.mjs).
  */
 
-export const ADDON_VERSION = "9.6.0";
-export const RENDER_VERSION = "9.6.0";
+export const ADDON_VERSION = "9.6.1";
+export const RENDER_VERSION = "9.6.1";
 // Identifies the drawing itself. Raise it only when a badge looks different: every other release
 // must keep the posters that are already drawn.
 export const POSTER_ART_VERSION = "2";
-export const SCANNER_VERSION = "9.6.0";
+export const SCANNER_VERSION = "9.6.1";
 export const STATIC_ADDON_ID = "com.nuvio.ultimate.tmdb.pro";
 
 export const LOCK_NAMESPACE = "v-lock-kv-v1";
@@ -46,11 +46,6 @@ export const EXCLUDED_INDIAN_LANGS_PARAM = "hi|ta|ml|te|kn|mr|bn|pa|gu|or|as";
 
 export const EXCLUDED_TV_GENRES = new Set([10763, 10764, 10767]);
 export const EXCLUDED_TODAY_TV_GENRES = new Set([10763, 10764, 10766, 10767]);
-
-export const BLOCKED_LGBT_KEYWORDS = [
-  "boys' love", "girls' love", "lgbt", "lgbtq", "queer",
-  "same-sex romance", "gay romance", "lesbian romance"
-];
 
 export const GUARANTEED_OSCAR_IDS = new Set([
   597, 155, 27205, 157336, 129, 496243, 872585, 475557, 438631, 693134,

@@ -3,7 +3,7 @@
  * Unified Asia/Riyadh (UTC+3) daily calendar + Arabic/English overview & release rules.
  */
 
-import { ARABIC_MONTHS, BLOCKED_LGBT_KEYWORDS } from "./constants.mjs";
+import { ARABIC_MONTHS } from "./constants.mjs";
 
 export function safeDecode(str) {
   if (!str) return "";
@@ -188,17 +188,6 @@ export function isPureArabicOrLatin(str) {
   const hasArabicLetter = /[؀-ۿ]/.test(trimmed);
   const hasOtherNonLatin = /[^\u0000-ɏḀ-ỿ -⁯؀-ۿ]/.test(trimmed);
   return hasArabicLetter && !hasOtherNonLatin;
-}
-
-export function isLowVoteLgbtWork(details, item, isMovie) {
-  if (!details) return false;
-  const voteCount = Math.max(details.vote_count || 0, item?.vote_count || 0);
-  if (voteCount >= 20) return false;
-  const rawKeywords = isMovie
-    ? (details.keywords?.keywords || [])
-    : (details.keywords?.results || []);
-  const kwList = rawKeywords.map((k) => (k.name || "").toLowerCase());
-  return kwList.some((kw) => BLOCKED_LGBT_KEYWORDS.some((blocked) => kw.includes(blocked)));
 }
 
 // Arabic works go by their Arabic name; without one they keep the usual English or Latin name.
