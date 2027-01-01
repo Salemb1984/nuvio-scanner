@@ -99,7 +99,7 @@ test("nothing is published when every core list fails", async () => {
     const { published, snap, heartbeat, exitCode } = await runScan({ kv: publishedInA(NOW), intercept });
     assert.ok(!published);
     assert.equal(snap.generationId, "old");
-    assert.deepEqual([heartbeat.publishBlock, heartbeat.publishHealthy, heartbeat.catalogsFailed, exitCode], ["core_lists_failed", false, 8, 1]);
+    assert.deepEqual([heartbeat.publishBlock, heartbeat.publishHealthy, heartbeat.catalogsFailed, exitCode], ["core_lists_failed", false, 9, 1]);
     assert.deepEqual([heartbeat.servingHealthy, heartbeat.servingState], [true, "healthy"], "the snapshot of half an hour ago is still served");
   }
   const first = await runScan({ intercept: offline });

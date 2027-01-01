@@ -60,6 +60,7 @@ export async function withSeries(fn) {
     async label(path) { return badgeOf((await w.get(path)).item); }
   };
   const env = { TMDB_API_KEY: "k", STATUS_KEY: "s", EARLY_KV: { async get(k) { return kv.has(k) ? structuredClone(kv.get(k)) : null; }, async put() { w.kvPuts++; } } };
+  w.env = env;
   globalThis.caches = { default: {
     async match(req) {
       const hit = store.get(req.url);

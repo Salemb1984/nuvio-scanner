@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { describePage } from "../src/worker/title-description.mjs";
+import { describePage, readPageFacts } from "../src/worker/title-description.mjs";
 import { comingDay } from "../src/shared/calendar.mjs";
 import { withSeries, META, search, riyadhDay, DAY } from "./helpers/series-world.mjs";
 
@@ -106,6 +106,30 @@ test("a movie page: state and date, then the amounts, then the story", () => {
   // A saved page on the day that it announces.
   assert.deepEqual(movie("سينما", { nextHomeDay: "2027-01-07" }, "2027-01-07T09:00:00Z"), ["في السينما", "Story."]);
   assert.deepEqual(movie("قريباً 14 يناير 2027", { releaseDay: "2027-01-14" }, "2027-01-14T09:00:00Z"), ["Story."]);
+});
+
+test("the last episode of a season is marked, if TMDB says so and the list agrees", () => {
+  const old = "2025-01-01", two = [batch(1, 1, 6, old), batch(2, 1, 5, "2026-12-24")];
+  const finale = { season: 2, episode: 6 };
+  assert.equal(series([...two, batch(2, 6, 1, "2026-12-31T21:00:00.000Z")], "اليوم ح6", { season: 2, finale })[1], "اليوم: الموسم 2 الحلقة 6 (الأخيرة)");
+  assert.equal(series([...two, batch(2, 6, 1, "2027-01-07")], "جديد ح5", { season: 2, finale })[1], "جديد: الموسم 2 الحلقة 5 • القادمة: الأخيرة، الخميس 7 يناير");
+  assert.equal(series([...two, batch(2, 6, 1, "2027-01-07")], "مستمر", { finale })[1], "القادمة: الموسم 2 الحلقة 6 (الأخيرة)، الخميس 7 يناير");
+  assert.equal(series([...two, batch(2, 6, 2, "2027-01-07")], "جديد ح5", { season: 2, finale: { season: 2, episode: 7 } })[1], "جديد: الموسم 2 الحلقة 5 • القادمة: الحلقتان 6 و7 (الأخيرة)، الخميس 7 يناير");
+  assert.equal(series([...two, batch(2, 6, 1, "2026-12-31"), batch(2, 7, 1, "2027-01-07")], "اليوم ح6", { season: 2, finale })[1], "اليوم: الموسم 2 الحلقة 6 • القادمة: الخميس 7 يناير", "the list goes on after it");
+  assert.equal(series([batch(1, 1, 6, "2026-12-31")], "اليوم ح6", { season: 1, finale })[1], "اليوم: الحلقة 6", "another season");
+  const facts = (details) => readPageFacts(details, { label: "" }, {}).finale;
+  const episode = (episode_number, episode_type) => ({ season_number: 2, episode_number, episode_type });
+  assert.deepEqual(facts({ last_episode_to_air: episode(5, "standard"), next_episode_to_air: episode(6, "finale") }), { season: 2, episode: 6 });
+  assert.deepEqual(facts({ last_episode_to_air: episode(6, "finale"), next_episode_to_air: null }), { season: 2, episode: 6 });
+  assert.equal(facts({ last_episode_to_air: episode(4, "mid_season"), next_episode_to_air: episode(5) }), undefined);
+});
+
+test("a film with a scene after the end says so once it is out", () => {
+  const facts = (...names) => readPageFacts({ keywords: { keywords: names.map((name) => ({ name })) } }, { label: "متوفر" }, { isMovie: true, calendar: {}, overview: "Story." });
+  assert.equal(describePage(facts("space", "aftercreditsstinger")), "متوفر • مشهد بعد النهاية\nStory.");
+  assert.equal(describePage(facts("duringcreditsstinger")), "متوفر • مشهد بعد النهاية\nStory.");
+  assert.equal(describePage(facts("space")), "متوفر\nStory.");
+  assert.deepEqual(movie("قريباً 14 يناير 2027", { releaseDay: "2027-01-14", hasSceneAfter: true }), ["قريباً • يصدر الخميس 14 يناير", "Story."]);
 });
 
 test("the day in a badge is the first such day that is still ahead", () => {

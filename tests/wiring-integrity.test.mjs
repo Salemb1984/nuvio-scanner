@@ -40,14 +40,14 @@ test("npm run check covers every module of src/", () => {
   assert.deepEqual(modules.filter((file) => !checked.has(file)), []);
 });
 
-test("project housekeeping: versions synced to 9.5.10, npm run check covers shared modules, and TVMaze attribution is present", () => {
-  assert.equal(ADDON_VERSION, "9.5.10");
-  assert.equal(RENDER_VERSION, "9.5.10");
-  assert.equal(SCANNER_VERSION, "9.5.10");
+test("project housekeeping: versions synced to 9.6.0, npm run check covers shared modules, and TVMaze attribution is present", () => {
+  assert.equal(ADDON_VERSION, "9.6.0");
+  assert.equal(RENDER_VERSION, "9.6.0");
+  assert.equal(SCANNER_VERSION, "9.6.0");
   assert.ok(DATA_SOURCES_ATTRIBUTION.some((s) => s.name === "TVMaze" && s.url.includes("tvmaze.com")));
 
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-  assert.equal(pkg.version, "9.5.10");
+  assert.equal(pkg.version, "9.6.0");
   for (const mod of [
     "src/shared/cinemeta-client.mjs",
     "src/shared/cinemeta-series.mjs",
@@ -60,8 +60,8 @@ test("project housekeeping: versions synced to 9.5.10, npm run check covers shar
 
   const workerHead = fs.readFileSync("worker.js", "utf8").split("\n").slice(0, 5).join("\n");
   const readmeText = fs.readFileSync("README.md", "utf8");
-  assert.ok(workerHead.includes("9.5.10"), "worker.js header should reference 9.5.10");
-  assert.ok(readmeText.split("\n").slice(0, 5).join("\n").includes("9.5.10"), "README.md header should reference 9.5.10");
+  assert.ok(workerHead.includes("9.6.0"), "worker.js header should reference 9.6.0");
+  assert.ok(readmeText.split("\n").slice(0, 5).join("\n").includes("9.6.0"), "README.md header should reference 9.6.0");
   assert.ok(readmeText.includes("https://www.tvmaze.com"), "README.md must include TVMaze attribution URL");
   assert.ok(readmeText.includes("CC BY-SA"), "README.md must mention TVMaze CC BY-SA license");
 

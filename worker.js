@@ -1,4 +1,4 @@
-// Nuvio Ultimate Cinematic Pro 9.5.10 (Modular Production Build)
+// Nuvio Ultimate Cinematic Pro 9.6.0 (Modular Production Build)
 // Single Source of Truth on GitHub -> Automated CI Tests -> Wrangler Deployment.
 // Zero-Cloudinary Local Posters: TV SVG (w342) + iPad/iOS JPEG (w342 default, w185 auto-rescue).
 
@@ -14,6 +14,8 @@ import { buildPersonMeta, describeDepartment, findPeople, selectWorks } from "./
 import { isArabicText, tidyQuery } from "./src/shared/search-text.mjs";
 import { searchTitles, suggestTitles } from "./src/worker/title-search.mjs";
 import { UNRELEASED_STATUS, adaptMetaForMobile, buildAppExtras, extractTrailers, resolveMovieStatus, topWriters, resolveCountryAndLanguage, resolveRuntimeMinutes, topCast, topDirectors } from "./src/worker/title-details.mjs";
+import { findArabicStory, translateQueuedStories } from "./src/worker/story-translator.mjs";
+import { RAMADAN_CATALOG_ID, beganInRamadan, isRamadanGenre, ramadanListUrl, sortRamadanFirst } from "./src/shared/ramadan.mjs";
 import { UNVERIFIED_NOTE, describePage, readPageFacts, secondsToEpisodeChange } from "./src/worker/title-description.mjs";
 import { buildListItemsKey, readListItems, buildListItemsResponse } from "./src/worker/list-items-cache.mjs";
 import { buildSyncDiagnosticReport } from "./src/worker/sync-debug.mjs";
@@ -52,7 +54,7 @@ import {
   getTrueOfficialAiredEpisodeFromSeason,
   getBatchInfoFromSeason,
   isPureLatinEnglish,
-  isPureArabicOrLatin,
+  findArabicTitle,
   isLowVoteLgbtWork,
   isTodayCatalogLabel,
   getTodayCatalogRank,
@@ -370,6 +372,7 @@ const CATALOGS = [
   { type: "series", id: "tv-popular", name: "Popular", filterType: "genres" },
   { type: "series", id: "tv-new", name: "New Releases", filterType: "genres" },
   { type: "series", id: "tv-today", name: "Today", filterType: "genres" },
+  { type: "series", id: RAMADAN_CATALOG_ID, name: "رمضان", extra: [{ name: "skip", isRequired: false }] },
   { type: "series", id: "tv-now", name: "Airing Now", filterType: "genres" },
   { type: "series", id: "tv-top", name: "Top Rated", filterType: "genres" },
   { type: "series", id: "tv-soon", name: "Coming Soon", filterType: "genres" }
@@ -631,8 +634,8 @@ async function lookUpImdbRating(mediaType, imdbId) {
 
 async function resolveGlobalEnglishOrArabicTitle(details, fallbackItem = null, isMovie = true, health = null) {
   const candidates = [];
-  const origLang = (details?.original_language || fallbackItem?.original_language || "").toLowerCase();
-  const isArabicWork = origLang === "ar";
+  const arabicTitle = findArabicTitle(details, fallbackItem);
+  if (arabicTitle) return { title: arabicTitle, transientError: false };
 
   if (isMovie) {
     if (details?.title) candidates.push(details.title);
@@ -682,17 +685,6 @@ async function resolveGlobalEnglishOrArabicTitle(details, fallbackItem = null, i
     const cinemetaRes = await fetchCinemetaEnglishTitle(imdbId, isMovie ? "movie" : "series");
     if (cinemetaRes.title) return { title: cinemetaRes.title, transientError: false, lookedUp: true };
     transientError = cinemetaRes.transientError;
-  }
-
-  if (isArabicWork) {
-    const arabicTitle = cleanCandidates.find((t) => isPureArabicOrLatin(t));
-    if (arabicTitle) return { title: arabicTitle, transientError: false };
-    for (const tr of details?.translations?.translations || []) {
-      if (tr.iso_639_1 === "ar") {
-        const arName = isMovie ? tr.data?.title : tr.data?.name;
-        if (arName && isPureArabicOrLatin(arName)) return { title: arName.trim(), transientError: false };
-      }
-    }
   }
 
   return { title: null, transientError };
@@ -1406,6 +1398,10 @@ const nuvioOriginal = {
         ? baseContentId
         : (resolvedImdbId || baseContentId);
 
+      // Started now, so that a first translation runs while the episodes are fetched.
+      const rawTitle = findArabicTitle(details) || (isMovie ? (details.title || details.original_title) : (details.name || details.original_name));
+      const storyLookup = findArabicStory(resolveArabicOrEnglishOverview(details), rawTitle, { env, cache, ctx, origin: workerOrigin });
+
       const seasonSnapshot = new Map();
       const videosHealth = { failed: false };
       const statusHealth = { failed: false };
@@ -1449,7 +1445,6 @@ const nuvioOriginal = {
             )
         : undefined;
 
-      const rawTitle = isMovie ? (details.title || details.original_title) : (details.name || details.original_name);
       const finalTitle = (rawTitle && rawTitle.trim()) ? rawTitle.trim() : `TMDB #${tmdbId}`;
       const dateStr = isMovie ? details.release_date : details.first_air_date;
       const year = dateStr ? dateStr.split("-")[0] : "";
@@ -1459,7 +1454,8 @@ const nuvioOriginal = {
       const director = topDirectors(details).map((c) => c.name);
       const writer = topWriters(details).map((c) => c.name);
       const calendar = isMovie ? movieCalendar(details, metaTodayStr) : null;
-      const page = readPageFacts(details, status, { isMovie, isUnverified: statusFailed, overview: resolveArabicOrEnglishOverview(details), calendar });
+      const story = await storyLookup;
+      const page = readPageFacts(details, status, { isMovie, isUnverified: statusFailed, overview: story.text, calendar });
       const runtimeMins = resolveRuntimeMinutes(details, isMovie);
 
       const metaObj = {
@@ -1498,7 +1494,7 @@ const nuvioOriginal = {
           ? 86400
           : (!isMovie && (details.status === "Returning Series" || details.in_production) ? 900 : 3600);
       // Cinemeta did not answer: the page is good, but ask for the rating again soon.
-      const metaTtl = Math.min(settledMetaTtl, imdbRating === undefined ? RATING_RETRY_TTL_SEC : Infinity, isMovie ? Infinity : secondsToEpisodeChange(videos));
+      const metaTtl = Math.min(settledMetaTtl, story.retryAfterSec ?? Infinity, imdbRating === undefined ? RATING_RETRY_TTL_SEC : Infinity, isMovie ? Infinity : secondsToEpisodeChange(videos));
 
       const metaJsonCacheMaxAge = isDynamicMeta ? 0 : metaTtl;
       const body = JSON.stringify({ meta: metaObj, cacheMaxAge: metaJsonCacheMaxAge, staleRevalidate: 300, staleError: 86400 });
@@ -1678,6 +1674,7 @@ const nuvioOriginal = {
       const cacheKey = new Request(canonicalCacheUrl.toString(), { method: "GET" });
 
       const isEarlyCatalog = catalogId === "mov-early" || catalogId === "tv-early";
+      const isRamadanCatalog = catalogId === RAMADAN_CATALOG_ID;
       const isDefaultFirstPage = skip === 0 && (!extraFilter || extraFilter === "All") && !searchQuery;
 
       const cachedResponse = await safeCacheMatch(cache, cacheKey);
@@ -1687,10 +1684,15 @@ const nuvioOriginal = {
         return clientResponse(cachedResponse, isDyn, true);
       }
 
+      const prebuiltKey = `${mediaType}:${catalogId}`;
+      // The published Ramadan list is complete: nothing follows it.
+      if (isRamadanCatalog && skip > 0 && catalogSnap?.prebuilt?.catalogs?.[prebuiltKey]?.length && isPrebuiltListFresh(catalogSnap.prebuilt, prebuiltKey)) {
+        return new Response(JSON.stringify({ metas: [], cacheMaxAge: 300 }), { headers: { ...headers, "Cache-Control": "no-store", "X-Nuvio-Count": "0", "X-Nuvio-Version": ADDON_VERSION } });
+      }
+
       // 1. Instant Pre-Built Catalog fast-path from EARLY_KV (zero TMDB subrequests)
       if (isDefaultFirstPage) {
         const prebuiltBundle = catalogSnap?.prebuilt || null;
-        const prebuiltKey = `${mediaType}:${catalogId}`;
         const prebuiltRows = prebuiltBundle?.catalogs?.[prebuiltKey];
         if (Array.isArray(prebuiltRows) && (prebuiltRows.length > 0 || isEarlyCatalog) && isPrebuiltListFresh(prebuiltBundle, prebuiltKey)) {
           recordTelemetry("catalogPrebuiltHits");
@@ -1775,7 +1777,7 @@ const nuvioOriginal = {
         if (extraFilter === "Animation" && item.original_language === "ja") return false;
         if (extraFilter === "Asian" && (item.original_language === "ko" || (Array.isArray(item.genre_ids) && item.genre_ids.includes(16)))) return false;
         if (!itemIsMovie && Array.isArray(item.genre_ids)) {
-          if (item.genre_ids.some((gid) => tvExcludeSet.has(gid))) return false;
+          if (isRamadanCatalog ? !isRamadanGenre(item.genre_ids) : item.genre_ids.some((gid) => tvExcludeSet.has(gid))) return false;
         }
         if (isComingSoon) {
           if (!item.overview || item.overview.trim().length < 10) return false;
@@ -1897,6 +1899,10 @@ const nuvioOriginal = {
         if (isTodayCatalog && Array.isArray(details.genres) && details.genres.some((g) => Number(g.id) === 10766)) {
           return;
         }
+        if (isRamadanCatalog && !beganInRamadan(details, catalogTodayStr)) {
+          saveItem(item, { skip: true, cachedDay: catalogTodayStr, cachedGenerationId: catalogGenTag }, 3600);
+          return;
+        }
         pending.push({ item, itemMediaType, isMovie, details, itemHealth });
       }, mapperHealth);
 
@@ -1992,6 +1998,7 @@ const nuvioOriginal = {
         metas.sort((a, b) => (a._todayRank || 0) - (b._todayRank || 0));
         metas = metas.map(({ _todayRank, ...clean }) => clean);
       }
+      if (isRamadanCatalog) metas = sortRamadanFirst(metas, (meta) => meta.description);
       const majorityFailed = items.length > 0 && (failedItemsCount > Math.floor(items.length / 2) || (metas.length === 0 && failedItemsCount > 0));
       if (health.failed || majorityFailed) return degraded(metas);
       const partialDegraded = Boolean(failedItemsCount > 0 || mapperHealth.failed || health.awardsDegraded);
@@ -2986,6 +2993,7 @@ function buildTmdbUrl(mediaType, catalogId, extraFilter, searchQuery, page, apiK
 
   const now = new Date();
   const today = releaseDay(now);
+  if (catalogId === RAMADAN_CATALOG_ID) return ramadanListUrl(today, apiKey, page);
   const tomorrow = releaseDay(now.getTime() + 24 * 60 * 60 * 1000);
   const nextYear = releaseDay(now.getTime() + 365 * 24 * 60 * 60 * 1000);
   const past45Days = releaseDay(now.getTime() - 45 * 24 * 60 * 60 * 1000);
@@ -3058,7 +3066,12 @@ function makeRequestId() {
 
 export default {
   async scheduled(event, env, ctx) {
-    const job = handleScheduledCron(event, env);
+    const job = Promise.all([
+      handleScheduledCron(event, env),
+      translateQueuedStories(env)
+        .then(({ translated, unusable }) => { if (translated || unusable) console.log(`[STORIES] translated=${translated}, unusable=${unusable}`); })
+        .catch((error) => console.warn(`[STORIES] stopped: ${safeErrorText(error)}`))
+    ]);
     if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(job);
     else await job;
   },

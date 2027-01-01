@@ -10,10 +10,13 @@ compatibility_date = "2026-12-01"
 binding = "EARLY_KV"
 id = "REPLACE_WITH_CF_KV_NAMESPACE_ID"
 
-# سجلات الخادم في لوحة Cloudflare. بدون هذا القسم يوقفها كل نشر.
+# ترجمة القصص (src/worker/story-translator.mjs). الحصة المجانية اليومية تكفي، وعند نفادها تبقى القصص بالإنجليزية.
+[ai]
+binding = "AI"
+
+# السجلات التفصيلية متوقفة لأنها تحفظ نصوص البحث. للتشخيص شغّلها مؤقتًا.
 [observability]
-enabled = true
-head_sampling_rate = 1
+enabled = false
 
 [triggers]
 crons = ["*/30 * * * *"]

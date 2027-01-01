@@ -34,13 +34,15 @@ import {
   getBatchInfoFromSeason,
   getTrueOfficialAiredEpisodeFromSeason,
   isPureLatinEnglish,
-  isPureArabicOrLatin,
+  findArabicTitle,
   isLowVoteLgbtWork,
   isTodayCatalogLabel,
   getTodayCatalogRank,
   resolveArabicOrEnglishOverview
 } from "./src/shared/calendar.mjs";
 
+import { RAMADAN_CATALOG_ID, beganInRamadan, isRamadanGenre, ramadanListUrl, sortRamadanFirst } from "./src/shared/ramadan.mjs";
+import { STORY_QUEUE_KV_KEY, needsArabicStory, shortenStory, storyKey } from "./src/shared/stories.mjs";
 import {
   validateMovieLock,
   validateSeriesLock,
@@ -109,6 +111,11 @@ const AWARDS_REFRESH_MS = 24 * 3600 * 1000;
 const AWARDS_PARTIAL_REFRESH_MS = 2 * 3600 * 1000;
 const KV_RETRY_DELAYS_MS = [500, 1500];
 const PREBUILT_TTL_SEC = 4 * 3600;
+const KV_BULK_KEYS = 100;
+const STORY_QUEUE_TTL_SEC = 2 * 3600;
+const RAMADAN_KEY = `series:${RAMADAN_CATALOG_ID}`;
+const RAMADAN_PAGES = 3;
+const MAX_RAMADAN_ROWS = 60;
 const DEBUG_LOGS = String(process.env.DEBUG_LOGS || "").toLowerCase() === "true";
 
 const CONFIRM_HITS_REQUIRED = 2;
@@ -260,6 +267,8 @@ const stats = {
   prebuiltItems: 0,
   prebuiltWritten: false,
   publishBlock: null,
+  storiesTranslated: 0,
+  storiesMissing: 0,
   catalogsFailed: 0,
   catalogsCarried: 0,
   moviesSkippedMetadata: 0,
@@ -419,6 +428,15 @@ function findPublishBlock(unreadable) {
   if (unreadable.includes(SNAPSHOT_POINTER_KV_KEY)) return "pointer_unreadable";
   const slotKeys = ["a", "b"].flatMap((slot) => Object.values(getSnapshotSlotKeys(slot)));
   return unreadable.some((key) => slotKeys.includes(key)) ? "slot_unreadable" : null;
+}
+
+// Up to 100 JSON documents at once; a key that does not exist has the value null.
+async function kvGetMany(keys) {
+  const res = await kvValueRequest(`${kvBaseUrl()}/bulk/get`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keys, type: "json" })
+  });
+  if (!res.ok) throw new Error(`KV bulk GET ${res.status}`);
+  return (await res.json())?.result?.values || {};
 }
 
 async function kvPutJson(fullKey, valueObj, expirationTtlSec = null) {
@@ -1788,8 +1806,8 @@ async function fetchCinemetaEnglishTitle(imdbId, mediaType) {
 
 async function resolvePrebuiltTitle(details, fallbackItem, isMovie) {
   const candidates = [];
-  const origLang = (details?.original_language || fallbackItem?.original_language || "").toLowerCase();
-  const isArabicWork = origLang === "ar";
+  const arabicTitle = findArabicTitle(details, fallbackItem);
+  if (arabicTitle) return arabicTitle;
 
   if (isMovie) {
     if (details?.title) candidates.push(details.title);
@@ -1833,16 +1851,6 @@ async function resolvePrebuiltTitle(details, fallbackItem, isMovie) {
     if (cmTitle) return cmTitle;
   }
 
-  if (isArabicWork) {
-    const ar = clean.find((t) => isPureArabicOrLatin(t));
-    if (ar) return ar;
-    for (const tr of details?.translations?.translations || []) {
-      if (tr.iso_639_1 === "ar") {
-        const arName = isMovie ? tr.data?.title : tr.data?.name;
-        if (arName && isPureArabicOrLatin(arName)) return arName.trim();
-      }
-    }
-  }
   return null;
 }
 
@@ -2174,7 +2182,9 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
     return data;
   };
 
-  const buildItemRow = async (mediaType, item, isTodayCatalog = false, requireEarlyOnly = false) => {
+  // The whole story of a row whose story is not in Arabic.
+  const englishStories = new Map();
+  const buildItemRow = async (mediaType, item, isTodayCatalog = false, requireEarlyOnly = false, isWanted = () => true) => {
     const isMovie = mediaType === "movie";
     const tmdbId = String(item.id);
     const details = await getDetails(mediaType, tmdbId);
@@ -2194,7 +2204,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
       }
       return null;
     }
-    if (!details.poster_path) return null;
+    if (!details.poster_path || !isWanted(details)) return null;
 
     const isIndianBlocked =
       EXCLUDED_INDIAN_LANGS.has(details.original_language) ||
@@ -2258,7 +2268,9 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
     const imdbRating = ratingVal > 0 ? ratingVal.toFixed(1) : undefined;
     const dateStr = isMovie ? (item.release_date || details.release_date) : (item.first_air_date || details.first_air_date);
     const year = dateStr ? dateStr.split("-")[0] : "";
-    const overview = resolveArabicOrEnglishOverview(details, item.overview).slice(0, 500);
+    const story = resolveArabicOrEnglishOverview(details, item.overview);
+    if (needsArabicStory(story)) englishStories.set(contentId, story);
+    const overview = shortenStory(story);
 
     const row = {
       id: contentId,
@@ -2353,13 +2365,14 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
       key: "series:tv-now",
       type: "series",
       url: `https://api.themoviedb.org/3/discover/tv?api_key=${ENV.TMDB_API_KEY}&sort_by=popularity.desc&air_date.gte=${todayStr}&air_date.lte=${next14Days}&without_original_language=${EXCLUDED_INDIAN_LANGS_PARAM}&without_genres=10763,10764,10767&page=1&language=en-US`
-    }
+    },
+    { key: RAMADAN_KEY, type: "series", isRamadan: true }
   ];
 
   const failedKeys = [], catalogsFetchedAt = {};
   const fetchedLists = await mapWithConcurrency(coreDefs, 4, async (def) => ({
     def,
-    data: await fetchJsonSafe(def.url)
+    data: def.isRamadan ? await fetchRamadanList(todayStr) : await fetchJsonSafe(def.url)
   }));
 
   for (const { def, data } of fetchedLists) {
@@ -2369,22 +2382,24 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
       if (!item?.id || !item.poster_path) return false;
       if (EXCLUDED_INDIAN_LANGS.has(item.original_language)) return false;
       if (Array.isArray(item.origin_country) && item.origin_country.includes("IN")) return false;
+      if (def.isRamadan) return isRamadanGenre(item.genre_ids);
       if (def.type === "series" && Array.isArray(item.genre_ids) && item.genre_ids.some((g) => tvEx.has(g))) {
         return false;
       }
       return true;
     });
 
-    let rows = (await mapWithConcurrency(filtered, 6, (it) => buildItemRow(def.type, it, Boolean(def.isToday), false))).filter(Boolean);
+    let rows = (await mapWithConcurrency(filtered, 6, (it) => buildItemRow(def.type, it, Boolean(def.isToday), false, def.isRamadan ? (details) => beganInRamadan(details, todayStr) : undefined))).filter(Boolean);
     const unanswered = filtered.filter((item) => !detailsCache.get(`${def.type}:${item.id}`)?.id).length;
     if (unanswered * 2 > filtered.length) { failedKeys.push(def.key); continue; }
     if (def.isToday) {
       rows.sort((a, b) => (a._todayRank || 0) - (b._todayRank || 0));
       rows = rows.map(({ _todayRank, ...clean }) => clean);
     }
-    // Only "Today" can really be empty. For the others, no title to show means that TMDB did not answer properly.
+    if (def.isRamadan) rows = sortRamadanFirst(rows, (row) => row.label).slice(0, MAX_RAMADAN_ROWS);
+    // Only "Today" and Ramadan, before its series are announced, can really be empty. For the others, no title to show means that TMDB did not answer properly.
     if (rows.length > 0) { catalogs[def.key] = rows; catalogsFetchedAt[def.key] = now.toISOString(); }
-    else if (!def.isToday) failedKeys.push(def.key);
+    else if (!def.isToday && !def.isRamadan) failedKeys.push(def.key);
   }
 
   // 3. Lists that failed come from the previous snapshot, while they are recent.
@@ -2399,6 +2414,7 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
     catalogs[key] = previous.catalogs[key].map((row) => builtRows.get(row.id) || refreshCarriedRow(row, previous.day, todayStr));
     catalogsFetchedAt[key] = previous.catalogsFetchedAt?.[key] || previous.generatedAt;
   }
+  await addArabicStories(Object.values(catalogs).flat(), englishStories);
   stats.catalogsFailed = failedKeys.length;
   stats.catalogsCarried = carriedKeys.length;
   const isNoneBuilt = !coreDefs.some(({ key }) => catalogs[key]?.length && !carriedKeys.includes(key));
@@ -2414,6 +2430,43 @@ async function buildPrebuiltCatalogsBundle(activeMovieLocks, activeSeriesLocks, 
     catalogsFetchedAt,
     catalogs
   };
+}
+
+// Puts the translated stories into the rows, and leaves the missing ones to the Worker.
+async function addArabicStories(rows, englishStories) {
+  const waiting = rows.filter((row) => englishStories.has(row.id));
+  const texts = new Map(waiting.map((row) => [storyKey(englishStories.get(row.id)), { text: englishStories.get(row.id), title: row.name }]));
+  const keys = [...texts.keys()];
+  if (!keys.length) return;
+  const stored = {};
+  try {
+    for (let i = 0; i < keys.length; i += KV_BULK_KEYS) Object.assign(stored, await kvGetMany(keys.slice(i, i + KV_BULK_KEYS)));
+  } catch (err) {
+    console.warn(`[STORIES] translations could not be read: ${err?.message || err}`);
+    return;
+  }
+  for (const row of waiting) {
+    const ar = stored[storyKey(englishStories.get(row.id))]?.ar;
+    if (ar) { row.overview = shortenStory(ar); stats.storiesTranslated++; }
+  }
+  const missing = keys.filter((key) => !stored[key]).map((key) => texts.get(key));
+  stats.storiesMissing = missing.length;
+  if (missing.length) await kvPutJson(STORY_QUEUE_KV_KEY, { schema: 1, stories: missing.slice(0, KV_BULK_KEYS) }, STORY_QUEUE_TTL_SEC);
+}
+
+// New series by their first day, and every series with an episode in that month: an older one can
+// have a new season in Ramadan. The most popular come first.
+async function fetchRamadanList(todayStr) {
+  const found = new Map();
+  for (const dateField of ["air_date", "first_air_date"]) {
+    for (let page = 1; page <= RAMADAN_PAGES; page++) {
+      const data = await fetchJsonSafe(ramadanListUrl(todayStr, ENV.TMDB_API_KEY, page, dateField));
+      if (!Array.isArray(data?.results)) return null;
+      for (const item of data.results) if (item?.id && !found.has(item.id)) found.set(item.id, item);
+      if (page >= Number(data.total_pages || 1)) break;
+    }
+  }
+  return { results: [...found.values()].sort((a, b) => (b.popularity || 0) - (a.popularity || 0)) };
 }
 
 // -------------------- Entry Point --------------------
