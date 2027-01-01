@@ -1769,13 +1769,14 @@ const nuvioOriginal = {
       };
 
       const tvExcludeSet = isTodayCatalog ? EXCLUDED_TODAY_TV_GENRES : EXCLUDED_TV_GENRES;
-      // Whoever types a title wants it, also one that the lists leave out.
+      // Whoever types a title wants it: a search by title leaves out nothing that TMDB found.
       const isTitleSearch = catalogId === "mov-search" || catalogId === "tv-search";
       const isListable = (item) => {
+        if (isTitleSearch) return Boolean(item?.id);
         if (!item || !item.poster_path) return false;
         const itemIsMovie = item._resolvedType === "movie";
-        if (!isTitleSearch && EXCLUDED_INDIAN_LANGS.has(item.original_language)) return false;
-        if (!isTitleSearch && Array.isArray(item.origin_country) && item.origin_country.includes("IN")) return false;
+        if (EXCLUDED_INDIAN_LANGS.has(item.original_language)) return false;
+        if (Array.isArray(item.origin_country) && item.origin_country.includes("IN")) return false;
         if (extraFilter === "Animation" && item.original_language === "ja") return false;
         if (extraFilter === "Asian" && (item.original_language === "ko" || (Array.isArray(item.genre_ids) && item.genre_ids.includes(16)))) return false;
         if (!itemIsMovie && Array.isArray(item.genre_ids)) {
@@ -1916,6 +1917,11 @@ const nuvioOriginal = {
         entry.title = titleRes.title;
         if (titleRes.lookedUp) foundNames[item.id] = titleRes.title;
         if (titleRes.title) return;
+        if (isTitleSearch) {
+          entry.title = [details.title, details.name, item.title, item.name].find(Boolean);
+          entry.isNamePending = Boolean(titleRes.deferred || titleRes.transientError);
+          return;
+        }
         if (titleRes.deferred) deferredItemsCount++;
         else if (titleRes.transientError) { failedItemsCount++; warnOnce("title-temporary"); }
         else { shortestItemTtl=Math.min(shortestItemTtl,3600); saveItem(item, { skip: true, cachedDay: catalogTodayStr, cachedGenerationId: catalogGenTag }, 3600); }
@@ -1923,11 +1929,13 @@ const nuvioOriginal = {
 
       // 3. Badges. Episode lookups use what is left of the budget, the most recent episodes first.
       const named = pending.filter((entry) => entry.title).sort((a, b) => daysToNearestEpisode(a.details) - daysToNearestEpisode(b.details));
-      await mapWithConcurrencyLimit(named, 6, async ({ item, itemMediaType, isMovie, details, itemHealth, title }) => {
+      await mapWithConcurrencyLimit(named, 6, async ({ item, itemMediaType, isMovie, details, itemHealth, title, isNamePending }) => {
         const awardsDb = isMovie ? await getAwardsLazy() : null;
         const status = isMovie
           ? await determineMovieStatusAndAwards(details, awardsDb, env, itemHealth)
           : await determineSeriesStatus(details, apiKey, env, undefined, itemHealth, catalogSnap?.posterState);
+        // Without an answer about its name the work is shown, but not saved.
+        if (isNamePending) itemHealth.deferred = true;
         if (itemHealth.season) neededSeasons[item.id] = itemHealth.season;
         if (itemHealth.failed) failedItemsCount++;
         else if (itemHealth.deferred) deferredItemsCount++;
@@ -2226,7 +2234,7 @@ const INCOMPLETE_SEARCH_TTL_SEC = 600; // a source did not answer: ask it again 
 function openTitleSearch(searchQuery, { mediaType, catalogId, genre, apiKey, cache, ctx, workerOrigin, health }) {
   const query = searchQuery.trim(), answers = new Map();
   let correction, isLoaded = false;
-  const key = new Request(`${workerOrigin}/__title-correction-v1/${mediaType}/${encodeURIComponent(query.toLowerCase())}`, { method: "GET" });
+  const key = new Request(`${workerOrigin}/__title-correction-v2/${mediaType}/${encodeURIComponent(query.toLowerCase())}`, { method: "GET" });
   // A failed correction leaves the search as TMDB answered it, so it does not count as a fault.
   const askTmdb = (text, tmdbPage, isOptional) => fetchTmdbJsonSafe(
     buildTmdbUrl(mediaType, catalogId, genre, text, tmdbPage, apiKey), 1800,
