@@ -201,6 +201,15 @@ export function isLowVoteLgbtWork(details, item, isMovie) {
   return kwList.some((kw) => BLOCKED_LGBT_KEYWORDS.some((blocked) => kw.includes(blocked)));
 }
 
+// Arabic works go by their Arabic name; without one they keep the usual English or Latin name.
+export function findArabicTitle(details, item = null) {
+  if ((details?.original_language || item?.original_language) !== "ar") return null;
+  const translated = (details?.translations?.translations || []).filter((tr) => tr?.iso_639_1 === "ar").map((tr) => tr.data?.title || tr.data?.name);
+  const others = (details?.alternative_titles?.titles || details?.alternative_titles?.results || []).map((alt) => alt?.title);
+  return [details?.original_title, details?.original_name, item?.original_title, item?.original_name, ...translated, ...others]
+    .map((title) => (title || "").trim()).find((title) => /[\u0600-\u06FF]/.test(title) && isPureArabicOrLatin(title)) || null;
+}
+
 export function resolveArabicOrEnglishOverview(details, fallbackOverview = "") {
   const translations = details?.translations?.translations;
   if (Array.isArray(translations)) {

@@ -77,7 +77,10 @@ function describeSeries(page, videos, nowMs) {
   const premiere = Number(/^موسم (\d+) قريباً/.exec(label)?.[1]) || null;
   const hasSeasons = new Set(episodes.map((e) => e.season)).size > 1 || badgeSeason > 1 || premiere > 1;
   const nameSeason = (season) => (hasSeasons && season ? `الموسم ${season}` : "");
-  const name = (season, numbers) => [nameSeason(season), nameEpisodes(numbers)].filter(Boolean).join(" ");
+  // TMDB says which episode ends its season. Sources can number differently: it must be the last one here too.
+  const isFinale = (season, number) => page.finale?.episode === number && page.finale.season === (season || page.finale.season)
+    && !episodes.some((e) => e.season === page.finale.season && e.episode > number);
+  const name = (season, numbers) => [nameSeason(season), nameEpisodes(numbers), isFinale(season, numbers.at(-1)) && "(الأخيرة)"].filter(Boolean).join(" ");
   // The episodes of the first season among these, all of one day.
   const groupOf = (list) => list.length ? { day: list[0].day, season: list[0].season, numbers: list.filter((e) => e.season === list[0].season).map((e) => e.episode) } : null;
 
@@ -113,8 +116,9 @@ function describeSeries(page, videos, nowMs) {
   if (next) {
     const isSameSeason = Boolean(numbers.length) && next.season === (badgeSeason ?? next.season);
     const isFollowing = isSameSeason && next.numbers.length === 1 && next.numbers[0] === numbers.at(-1) + 1;
-    const which = next.numbers.length ? (isSameSeason ? nameEpisodes(next.numbers) : name(next.season, next.numbers)) : "";
-    upcoming = next.day === today ? `اليوم: ${which}` : `القادمة: ${[isFollowing ? "" : which, nameDay(next.day, today)].filter(Boolean).join("، ")}`;
+    const isLast = Boolean(next.numbers.length) && isFinale(next.season, next.numbers.at(-1));
+    const which = !next.numbers.length ? "" : isSameSeason ? `${nameEpisodes(next.numbers)}${isLast ? " (الأخيرة)" : ""}` : name(next.season, next.numbers);
+    upcoming = next.day === today ? `اليوم: ${which}` : `القادمة: ${[isFollowing ? isLast && "الأخيرة" : which, nameDay(next.day, today)].filter(Boolean).join("، ")}`;
   }
 
   const isAhead = !badge.when && (label.startsWith("قريباً") || (!out.length && Boolean(ahead.length)));
@@ -144,7 +148,8 @@ function describeMovie(page, nowMs) {
     // Without a date left, the film was due on a day that has come.
     state = date || label === "قريباً" ? joinParts("قريباً", date) : "";
   }
-  return joinLines(state, describeMoney(page), page.overview);
+  const scene = page.hasSceneAfter && state && !label.startsWith("قريباً") && "مشهد بعد النهاية";
+  return joinLines(joinParts(state, scene), describeMoney(page), page.overview);
 }
 
 export const UNVERIFIED_NOTE = "بيانات غير محدثة — تعذر التحقق";
@@ -152,12 +157,20 @@ export function describePage(page, videos, nowMs = Date.now()) {
   return joinLines(page.isUnverified && UNVERIFIED_NOTE, page.isMovie ? describeMovie(page, nowMs) : describeSeries(page, videos, nowMs));
 }
 
+// The last episode of the current season, if TMDB marks the previous or the next one as such.
+function findFinale(details) {
+  const found = [details.next_episode_to_air, details.last_episode_to_air].find((episode) => episode?.episode_type === "finale");
+  return found ? { season: Number(found.season_number), episode: Number(found.episode_number) } : undefined;
+}
+// Tags that TMDB users give to films with a scene during or after the credits.
+const SCENE_KEYWORDS = new Set(["aftercreditsstinger", "duringcreditsstinger"]);
+
 // The facts of a page, kept with its saved copy.
 export function readPageFacts(details, status, { isMovie, isUnverified, overview, calendar }) {
   const common = { isMovie, isUnverified: isUnverified || undefined, label: status.label || "", secondaryLabel: status.secondaryLabel || undefined, overview };
   return isMovie
-    ? { ...common, releaseDay: details.release_date || undefined, homeDay: calendar.earliestHomeDate || undefined, nextHomeDay: calendar.upcomingHome || undefined, budget: details.budget, revenue: details.revenue }
-    : { ...common, season: Number(status.season) || undefined, sourceStatus: details.status };
+    ? { ...common, releaseDay: details.release_date || undefined, homeDay: calendar.earliestHomeDate || undefined, nextHomeDay: calendar.upcomingHome || undefined, budget: details.budget, revenue: details.revenue, hasSceneAfter: (details.keywords?.keywords || []).some((keyword) => SCENE_KEYWORDS.has(keyword?.name)) || undefined }
+    : { ...common, season: Number(status.season) || undefined, sourceStatus: details.status, finale: findFinale(details) };
 }
 
 // How long a page may be kept before its episode line is wrong: until the next episode, or until
