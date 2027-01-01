@@ -47,7 +47,7 @@ test("the cron translates a few waiting stories, each of them once", async () =>
   const stories = Array.from({ length: 9 }, (_, i) => ({ text: `${STORY} ${i}`, title: "T" }));
   const kv = makeKv({ [STORY_QUEUE_KV_KEY]: { stories: [{ text: ARABIC }, null, ...stories] }, [storyKey(stories[0].text)]: { ar: ARABIC } });
   const ai = makeAi((n) => answer(n === 2 ? "العنوان: خطأ" : ARABIC));
-  assert.deepEqual(await translateQueuedStories({ AI: ai, EARLY_KV: kv }), { translated: 5, unusable: 1 });
+  assert.deepEqual(await translateQueuedStories({ AI: ai, EARLY_KV: kv }, 0), { translated: 5, unusable: 1 });
   assert.equal(kv.reads, 2, "one read for the queue and one for all stories");
   assert.deepEqual(ai.calls, stories.slice(1, 7).map((s) => s.text));
   assert.deepEqual([kv.data.get(storyKey(stories[1].text)), kv.data.get(storyKey(stories[2].text))], [{ ar: ARABIC }, { ar: "" }]);
@@ -58,7 +58,7 @@ test("the cron translates a few waiting stories, each of them once", async () =>
 });
 
 test("a failing translation stops neither the cron nor the dispatch of the scanner", async () => {
-  const kv = makeKv({ [STORY_QUEUE_KV_KEY]: { stories: [{ text: STORY }, { text: STORY + " 2" }] } });
+  const kv = makeKv({ [STORY_QUEUE_KV_KEY]: { stories: [1, 2, 3, 4].map((n) => ({ text: `${STORY} ${n}` })) } });
   const ai = makeAi(() => { throw new Error("4006: you have used up your daily free allocation"); });
   const prev = { fetch: globalThis.fetch, log: console.log, warn: console.warn }, requests = [];
   globalThis.fetch = async (input) => { requests.push(String(input)); return new Response(null, { status: 204 }); };
@@ -66,9 +66,19 @@ test("a failing translation stops neither the cron nor the dispatch of the scann
   try { await worker.scheduled({ cron: "*/30 * * * *" }, { AI: ai, EARLY_KV: kv, GH_DISPATCH_TOKEN: "t" }); } finally {
     Object.assign(globalThis, { fetch: prev.fetch }); Object.assign(console, { log: prev.log, warn: prev.warn });
   }
-  assert.equal(ai.calls.length, 1, "it does not go on asking");
+  assert.equal(ai.calls.length, 2, "it does not go on asking");
   assert.ok(requests.some((url) => url.includes("/dispatches")));
-  assert.equal(kv.data.has(storyKey(STORY)), false);
+  assert.ok([1, 2, 3, 4].every((n) => !kv.data.has(storyKey(`${STORY} ${n}`))), "nothing is stored");
+});
+
+test("stories that fail every time do not hold up the others", async () => {
+  const CRON_MS = 1800000, stories = Array.from({ length: 20 }, (_, i) => ({ text: `${STORY} ${i}` }));
+  for (const failing of [[0], [3], [0, 1], [0, 1, 2], [19, 0]]) {
+    const kv = makeKv({ [STORY_QUEUE_KV_KEY]: { stories } }), bad = failing.map((i) => stories[i].text);
+    const ai = { async run(model, input) { if (bad.includes(input.messages.at(-1).content)) throw new Error("3040"); return answer(ARABIC); } };
+    for (let run = 0; run < 20; run++) await translateQueuedStories({ AI: ai, EARLY_KV: kv }, run * CRON_MS).catch(() => {});
+    assert.deepEqual(stories.filter(({ text }) => !kv.data.has(storyKey(text))).map(({ text }) => text).sort(), [...bad].sort(), `failing: ${failing}`);
+  }
 });
 
 test("a page shows the Arabic story, translates it once and never writes it to KV", async () => {

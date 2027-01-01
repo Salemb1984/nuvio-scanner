@@ -21,6 +21,7 @@ const FAILED = "failed"; // kept in place of a story until the next try
 const PAGE_WAIT_MS = 2500;
 // Every stored translation is a KV write, and the free plan has 1000 a day: at most 288 of them go here.
 const STORIES_PER_RUN = 6;
+const CRON_INTERVAL_MS = 30 * 60 * 1000;
 const KV_KEYS_PER_READ = 100;
 
 // The translation in an answer of the model, or "" if it cannot be shown.
@@ -47,7 +48,9 @@ async function translate(ai, text, title) {
 }
 
 // Runs with the cron: translates what the scanner found without an Arabic story in the lists.
-export async function translateQueuedStories(env) {
+// A story can fail every time. So that it does not hold up the others, every run starts at another
+// story and passes over one failure. After a second one the service or the allowance is the reason.
+export async function translateQueuedStories(env, nowMs = Date.now()) {
   const counts = { translated: 0, unusable: 0 };
   const kv = env?.EARLY_KV;
   if (!env?.AI || !kv) return counts;
@@ -55,8 +58,16 @@ export async function translateQueuedStories(env) {
   const stories = (Array.isArray(queue?.stories) ? queue.stories : []).filter((story) => needsArabicStory(story?.text)).slice(0, KV_KEYS_PER_READ);
   if (!stories.length) return counts;
   const stored = await kv.get(stories.map(({ text }) => storyKey(text)), "json"); // one call for all of them
-  for (const { text, title } of stories.filter(({ text }) => !stored.get(storyKey(text))).slice(0, STORIES_PER_RUN)) {
-    const ar = await translate(env.AI, text, title); // a failure ends the run: the next one goes on from here
+  const waiting = stories.filter(({ text }) => !stored.get(storyKey(text)));
+  const start = Math.floor(nowMs / CRON_INTERVAL_MS) % (waiting.length || 1);
+  let hasFailed = false;
+  for (const { text, title } of [...waiting.slice(start), ...waiting.slice(0, start)].slice(0, STORIES_PER_RUN)) {
+    let ar;
+    try { ar = await translate(env.AI, text, title); } catch (error) {
+      if (hasFailed) throw error;
+      hasFailed = true;
+      continue;
+    }
     await kv.put(storyKey(text), JSON.stringify({ ar }), { expirationTtl: ar ? KEEP_SEC : KEEP_UNUSABLE_SEC });
     counts[ar ? "translated" : "unusable"]++;
   }
