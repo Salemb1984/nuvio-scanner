@@ -44,6 +44,17 @@ test("the works of a company that makes only such films are always left out", ()
   assert.ok(!film(0, { release_dates: { results: [{ release_dates: [{ type: 4, note: "Netflix" }, {}] }, null] } }));
 });
 
+test("an Arabic work is not left out for its votes, its keywords or its story", () => {
+  const original_language = "ar";
+  for (const votes of [0, 42, 76]) {
+    for (const name of ["gay theme", "lgbt", "erotic movie"]) assert.ok(!film(votes, { original_language, keywords: [name] }) && !series(votes, { original_language, keywords: [name] }), name);
+    assert.ok(!film(votes, { original_language, overview: "Three friends are determined to watch a porno video." }));
+  }
+  assert.ok(!isUnwantedWork({ id: 1, vote_count: 0, keywords: { keywords: [{ name: "gay theme" }] } }, { original_language }, true));
+  assert.ok(film(42, { original_language: "en", keywords: ["gay theme"] }), "other languages keep the rule");
+  assert.ok(film(0, { original_language, adult: true }) && film(0, { original_language, external_ids: { imdb_id: "tt50731160" } }), "an adult film and a title left out by hand");
+});
+
 test("ordinary works are left alone, however few votes they have", () => {
   for (const keywords of [["yuri gagarin", "space"], ["ballet", "gaylord"], ["romance", "love triangle"], ["sex education"], ["sexual abuse"]]) assert.ok(!film(0, { keywords }), keywords[0]);
   for (const overview of [

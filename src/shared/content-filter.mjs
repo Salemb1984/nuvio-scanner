@@ -1,5 +1,5 @@
 // Titles that the lists, the search and the works of a person leave out: works about a same-sex
-// relationship and works that live on sex, unless they are well known. A title page that the app opens
+// relationship and works that live on sex, unless they are well known or Arabic. A title page that the app opens
 // from somewhere else still works.
 
 // A title with fewer votes on TMDB than this is left out.
@@ -46,8 +46,11 @@ function isFromSexCompany(details) {
 // `details` is the TMDB document with its keywords; `item` is the same title in a TMDB list.
 export function isUnwantedWork(details, item, isMovie) {
   if (!details) return false;
-  if (details.adult || item?.adult || isFromSexCompany(details)) return true;
+  if (details.adult || item?.adult) return true;
   if (BLOCKED_TITLES.has(details.external_ids?.imdb_id) || BLOCKED_TITLES.has(`tmdb:${details.id}`)) return true;
+  // Few people rate Arabic works on TMDB, so that their votes do not tell whether they are well known.
+  if ((details.original_language || item?.original_language) === "ar") return false;
+  if (isFromSexCompany(details)) return true;
   const votes = Math.max(details.vote_count || 0, item?.vote_count || 0), type = isMovie ? "movie" : "series";
   const keywords = ((isMovie ? details.keywords?.keywords : details.keywords?.results) || []).map((keyword) => clean(keyword?.name));
   const has = (pattern) => keywords.some((keyword) => pattern.test(keyword));
